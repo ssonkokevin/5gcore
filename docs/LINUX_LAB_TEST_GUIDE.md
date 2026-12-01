@@ -20,7 +20,7 @@ their bearer and tunnel semantics are compatible.
 
 | Node or function | In the target? | Current repository status |
 |---|---|---|
-| 5G AMF | Yes | Custom SBI/location proxy exists; NGAP/N2, NAS, AKA signaling, and UE attach are not implemented. |
+| 5G AMF | Yes | Custom SBI/location proxy and an NG Setup APER codec/handler exist; SCTP/N2 association, NAS, AKA signaling, and UE attach are not implemented. |
 | 4G MME | Yes | SLg/LCS functions and an S1AP/LPPa lab association path exist. The lab path can read a plain EPS Attach Request; it is not a complete S1AP/NAS attach, and S11/S6a are not complete. |
 | 2G/3G SGSN | Yes, as a later interworking phase | Not implemented as a network function. |
 | 5G UPF | Yes | Custom PFCP association and in-memory session/PDR/FAR/QER control are implemented and covered with the SMF client in local integration tests. Session state is volatile; GTP-U/N3 and N6 packet forwarding are not implemented. |
@@ -119,6 +119,7 @@ Useful focused suites:
 
 ```bash
 python -m unittest tests.test_s1ap_codec tests.test_s1_link tests.test_lab_enb -v
+python -m unittest tests.test_ngap_codec -v
 python -m unittest tests.test_lcsap_codec tests.test_lpp_codec \
   tests.test_lppa_codec tests.test_sls -v
 python -m unittest tests.test_mme_location tests.test_mme_failure_modes \
@@ -127,7 +128,9 @@ python -m unittest tests.test_diameter_codec tests.test_diameter_framing \
   tests.test_golden_slg tests.test_pfcp_codec tests.test_upf_pfcp_server -v
 ```
 
-These are codec, in-process, or simulator tests. A passing result is not proof
+These are codec, in-process, or simulator tests. The NGAP tests cover APER
+decoding and NG Setup response/failure encoding only; they do not exercise an
+SCTP association or independent gNB. A passing result is not proof
 that a remote 3GPP peer, real SCTP association, radio, or packet datapath works.
 In particular, the S1 lab path uses the repository's lab transport abstraction;
 do not label it an over-the-wire SCTP attach.

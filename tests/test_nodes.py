@@ -222,8 +222,14 @@ class AMF(unittest.TestCase):
 
     def test_health_is_honest_about_n2(self):
         body = self.client.get("/health").json()
-        self.assertEqual(body["n2_ngap"], "not implemented")
+        self.assertIn("NG Setup APER codec", body["n2_ngap"])
         self.assertFalse(body["ue_attach"])
+
+    def test_n2_status_does_not_claim_a_live_sctp_listener(self):
+        body = self.client.get("/n2/status").json()
+        self.assertFalse(body["listening"])
+        self.assertEqual(body["ngap_codec"], "APER")
+        self.assertIn("SCTP", body["reason"])
 
     def test_provide_loc_info_without_lmf(self):
         response = self.client.post(

@@ -4,11 +4,13 @@ Scope of this service, stated honestly:
 
   implemented   NRF registration/heartbeat with NF type AMF
                 Namf_Location ProvideLocationInfo proxied to the LMF
-                Explicit 501 causes where the procedure needs NGAP or NAS
+                NGAP APER codec and NG Setup request/response/failure handling
+                Explicit 501 causes where the procedure needs NAS
 
-  not built     N2/NGAP (SCTP, ASN.1), N1/NAS security, N11/N14/N15 signalling,
-                UE context storage. A UE cannot attach through this process.
-                For attach testing use the free5gc profile, or finish NGAP here.
+  not built     N2/SCTP association management, N1/NAS security,
+                N11/N14/N15 signalling, UE context storage. A UE cannot attach
+                through this process. For attach testing use the free5gc
+                profile, or continue implementing the custom AMF.
 
 The value of this service today is the service-based side: GMLC -> AMF ->
 LMF discovery and location request forwarding, with failure causes that do not
@@ -34,6 +36,7 @@ for _p in (os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")),
         sys.path.insert(0, _p)
 from corelib.http import TransportError, request_json  # noqa: E402
 from corelib.nrf_client import NrfClient, service as nf_service  # noqa: E402
+from lib.codecs.ngap import NGSetupConfig, plmn_identity  # noqa: E402
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
@@ -50,6 +53,15 @@ PLMN = {
     "mcc": os.getenv("PLMN_MCC", "641"),
     "mnc": os.getenv("PLMN_MNC", "020"),
 }
+AMF_NG_SETUP = NGSetupConfig(
+    plmn=plmn_identity(PLMN["mcc"], PLMN["mnc"]),
+    sst=bytes.fromhex(os.getenv("AMF_SST", "01")),
+    sd=bytes.fromhex(os.getenv("AMF_SD", "")) or None,
+    name=os.getenv("AMF_NAME", "hamiltel-amf"),
+    region_id=int(os.getenv("AMF_REGION_ID", "1")),
+    set_id=int(os.getenv("AMF_SET_ID", "1")),
+    pointer=int(os.getenv("AMF_POINTER", "0")),
+)
 LMF_TIMEOUT = float(os.getenv("AMF_LMF_TIMEOUT", "5"))
 DISCOVERY_TTL = float(os.getenv("AMF_DISCOVERY_TTL", "10"))
 
@@ -125,8 +137,8 @@ def health():
     return {
         "status": "ok" if nf.registered else "degraded",
         "service": "amf",
-        "mode": "service-based only",
-        "n2_ngap": "not implemented",
+        "mode": "service-based APIs and NGAP NG Setup codec",
+        "n2_ngap": "NG Setup APER codec; SCTP listener not implemented",
         "n1_nas": "not implemented",
         "ue_attach": False,
         "plmn": PLMN,
@@ -139,7 +151,9 @@ def n2_status():
     return {
         "transport": "sctp",
         "listening": False,
-        "reason": "NGAP ASN.1 and SCTP association management are not implemented in this process",
+        "ngap_codec": "APER",
+        "procedure": "NG Setup request validation and response/failure encoding",
+        "reason": "SCTP association management is not implemented in this process",
     }
 
 

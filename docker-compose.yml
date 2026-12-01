@@ -977,10 +977,17 @@ services:
       - NRF_HEARTBEAT_TIMER=${NRF_HEARTBEAT_TIMER:-30}
       - PLMN_MCC=${PLMN_MCC:-641}
       - PLMN_MNC=${PLMN_MNC:-020}
+      - AMF_NAME=${AMF_NAME:-hamiltel-amf}
+      - AMF_SST=${AMF_SST:-01}
+      - AMF_SD=${AMF_SD:-}
+      - AMF_REGION_ID=${AMF_REGION_ID:-1}
+      - AMF_SET_ID=${AMF_SET_ID:-1}
+      - AMF_POINTER=${AMF_POINTER:-0}
       - LOG_LEVEL=${LOG_LEVEL:-info}
     volumes:
       - ./amf/src:/app/src
       - ./corelib:/app/corelib:ro
+      - ./lib:/app/lib:ro
     ports:
       - "${AMF_HOST_PORT:-8001}:8001/tcp"
     healthcheck:
