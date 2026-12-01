@@ -133,8 +133,8 @@ services, never started with the custom stack.
 | 13 | `custom-udr` | 8006 | Built | Nudr authentication subscription (ETag/If-Match, CAS SQN); other Nudr resources absent |
 | 14 | `custom-udm` | 8007 | Built | See §1.4 |
 | 15 | `custom-pcf` | 8004, 3873, 3874 | Built | N7 policy decisions from JSON profiles; no N15/CHF |
-| 16 | `custom-smf` | 8002, 8806 | Partial | N11-style HTTP + real PFCP encode + GTPv2-C server; N4 peer is a stub; GTP-C 2123 not published |
-| 17 | `custom-upf` | 2152, 8805, 42050 | **Stub** | Logs `UPF STUB` at start; receives UDP and forwards nothing |
+| 16 | `custom-smf` | 8002, 8806 | Partial | N11-style HTTP + PFCP client and GTPv2-C server; local SMF/UPF control-plane integration tests; no Linux peer interoperability evidence |
+| 17 | `custom-upf` | 2152, 8805, 42050 | Partial | PFCP association and in-memory PDR/FAR/QER session control; GTP-U listener discards packets; no N3/N6 datapath |
 | 18 | `gmlc` | 8082 | Partial | Front end only; see §1.1 |
 | 19 | `oam` | 8081 | Partial | Django O&M shell; no NF lifecycle control |
 | 20 | `oam-frontend` | 3001 | Built | Static UI |
@@ -233,9 +233,11 @@ AUSF rather than UDM.
 - Complete SIDF (SUCI scheme 0/NAI) or document NAI as out of scope.
 - `Nudm_MT` transport once SMSF exists (Phase 2).
 
-### WP1.5 — UPF: replace the stub with a real datapath
+### WP1.5 — UPF: implement the N3/N6 datapath
 
-This is the second-long pole and a buy/build decision.
+PFCP control now creates, modifies, and deletes in-memory session rules.
+The UPF still has no user-plane forwarding; this remains a buy/build decision
+and a major implementation phase.
 
 - Minimum viable: GTP-U decapsulation/encapsulation on N3 and N9, PDR/FAR/QER
   installation from PFCP, UE IP pool, ICMP-first forwarding. N6 is plain IP
@@ -250,11 +252,22 @@ increment; session deletion removes state.
 
 ### WP1.6 — SMF: N4 and N11 completion
 
-- PFCP association setup/heartbeat with the UPF, node-id reporting.
-- Session Establishment/Modification/Deletion with correct SEID handling and
-  cause mapping (the encoders already exist in `PFCPClient`).
+Current checkpoint (2026-12-01): the SMF and custom UPF exchange PFCP v1
+association, session establishment, FAR modification, and deletion messages
+in local integration tests. Session PDR/FAR/QER groups and key F-TEID, UE-IP,
+Network Instance, MBR, Gate Status, and Outer Header Creation encodings are
+covered; the UPF returns its allocated N3 F-TEID and stores rules in memory.
+Malformed rules are rejected and retransmissions are idempotent. No independent
+Linux PFCP peer test has run, the state is volatile, and GTP-U packets are
+still discarded. This is not yet a complete or externally interoperable N4
+implementation.
+
+- SMF-initiated heartbeat/liveness and association recovery.
+- Broader PFCP rule coverage, charging/URRs, and interoperable cause/error
+  handling.
+- Linux peer test of association and session lifecycle.
 - Publish GTP-C 2123 only if PGW-C function is used; otherwise leave closed.
-- N2 SM information returned to the AMF (tunnel info after WP1.1).
+- Complete N2 SM information exchange with the AMF after WP1.1.
 - IP pool release on session release; duplicate-session handling.
 
 ### WP1.7 — PCF

@@ -16,7 +16,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install test dependencies
-        run: pip install pyyaml fastapi httpx cryptography pycryptodome pydantic python-multipart uvicorn
+        run: pip install pyyaml fastapi httpx cryptography pycryptodome pydantic python-multipart uvicorn requests==2.32.3
 
       - name: Stack contract checks
         run: python scripts/check_stack.py

@@ -1,0 +1,147 @@
+import os
+import sys
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from corelib.pfcp import decode_header, decode_ies, encode_f_seid, encode_header, encode_ie  # noqa: E402
+from smf.src.smf_server import PFCPClient, UPFSelector  # noqa: E402
+from upf.src.pfcp_server import PFCPServer  # noqa: E402
+
+
+class LocalPFCPTransport:
+    def __init__(self, server, peer):
+        self.server = server
+        self.peer = peer
+        self.sent = None
+        self.response = None
+
+    def getsockname(self):
+        return self.peer
+
+    def send(self, packet):
+        self.sent = packet
+        self.response = self.server.handle_packet(packet, self.peer)
+
+    def recv(self, _size):
+        if self.response is None:
+            raise TimeoutError("UPF did not answer the PFCP request")
+        return self.response
+
+
+class UPFPFCPIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self.server = PFCPServer(
+            node_id="upf.test.local",
+            n4_address="192.0.2.20",
+            n3_address="192.0.2.21",
+        )
+        self.transport = LocalPFCPTransport(self.server, ("192.0.2.10", 8805))
+        self.client = PFCPClient({})
+        self.client._get_socket = lambda _ip, _port: self.transport
+        self.assertTrue(self.client.association_setup("192.0.2.20", 8805))
+        self.context = SimpleNamespace(
+            cp_f_seid=0,
+            up_f_seid=0,
+            qos_flows=[],
+            ue_ipv4="10.60.0.2",
+            dnn="internet",
+            pdr_counter=1,
+            far_counter=1,
+            qer_counter=1,
+            urr_counter=1,
+            session_ambr={"uplink": "1000000", "downlink": "2000000"},
+            charging_id=None,
+        )
+
+    def test_compose_address_overrides_select_the_custom_upf(self):
+        topology = ROOT / "smf" / "config" / "upf_topology.json"
+        with patch.dict(
+            os.environ,
+            {
+                "N4_SMF_UPF_ADDR": "custom-upf",
+                "PFCP_PORT": "8805",
+                "N3_UPF_ADDR": "192.0.2.21",
+            },
+        ):
+            selector = UPFSelector(str(topology))
+
+        selected = selector.select_upf("internet", {})
+        self.assertEqual(selected["ipv4"], "custom-upf")
+        self.assertEqual(selected["n3_ipv4"], "192.0.2.21")
+        self.assertEqual(selected["n4_port"], 8805)
+        self.assertEqual(len(selector.topology["upfs"]), 1)
+
+    def test_create_modify_and_delete_pfcp_session(self):
+        success, response = self.client.session_establishment(
+            "192.0.2.20", 8805, self.context
+        )
+
+        self.assertTrue(success)
+        self.assertIn("up_f_seid", response)
+        self.assertEqual(self.context.upf_n3_ipv4, "192.0.2.21")
+        self.assertEqual(self.context.upf_n3_teid, "1")
+        session = self.server.sessions[self.context.up_f_seid]
+        self.assertEqual(set(session.pdrs), {1, 2})
+        self.assertEqual(set(session.fars), {1, 2})
+        self.assertEqual(set(session.qers), {1, 2})
+        self.assertEqual(session.pdrs[1]["local_fteid"]["teid"], 1)
+
+        self.assertTrue(
+            self.client.session_modification(
+                "192.0.2.20", 8805, self.context, "0x01020304", "192.0.2.30"
+            )
+        )
+        downlink_far = self.server.sessions[self.context.up_f_seid].fars[2]
+        self.assertEqual(downlink_far["apply_action"], 2)
+        forwarding = downlink_far["forwarding_parameters"]
+        outer_header = next(ie for ie in forwarding if ie["type"] == 84)
+        self.assertEqual(outer_header["data"], bytes.fromhex("010001020304c000021e"))
+
+        self.assertTrue(
+            self.client.session_deletion("192.0.2.20", 8805, self.context)
+        )
+        self.assertNotIn(self.context.up_f_seid, self.server.sessions)
+
+    def test_retransmitted_establishment_reuses_cached_response(self):
+        success, _ = self.client.session_establishment(
+            "192.0.2.20", 8805, self.context
+        )
+        self.assertTrue(success)
+        first_response = self.transport.response
+
+        retry_response = self.server.handle_packet(
+            self.transport.sent, self.transport.peer
+        )
+
+        self.assertEqual(retry_response, first_response)
+        self.assertEqual(len(self.server.sessions), 1)
+
+    def test_malformed_rule_is_rejected_without_creating_session(self):
+        cp_seid = 0x0102030405060708
+        payload = (
+            encode_ie(57, encode_f_seid(cp_seid, "192.0.2.10"))
+            + encode_ie(1, encode_ie(56, b"\x00"))
+            + encode_ie(
+                3,
+                encode_ie(108, (1).to_bytes(4, "big")) + encode_ie(44, b"\x01"),
+            )
+        )
+        request = encode_header(50, 77, len(payload), seid=0) + payload
+
+        response = self.server.handle_packet(request, self.transport.peer)
+
+        self.assertIsNotNone(response)
+        response_header = decode_header(response)
+        response_ies = decode_ies(response[response_header["header_length"]:])
+        self.assertEqual(response_header["seid"], cp_seid)
+        self.assertEqual(next(ie["data"] for ie in response_ies if ie["type"] == 19), b"\x40")
+        self.assertFalse(self.server.sessions)
+
+
+if __name__ == "__main__":
+    unittest.main()

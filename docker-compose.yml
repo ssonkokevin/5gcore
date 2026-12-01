@@ -580,7 +580,9 @@ services:
       - SMF_REALM=${SMF_REALM:-core.local}
       - SMF_DNN=${SMF_DNN:-internet}
       - SMF_UE_SUBNET=${SMF_UE_SUBNET:-10.60.0.0/16}
+      - SMF_PFCP_NODE_ID=${SMF_PFCP_NODE_ID:-smf.core.local}
       - N4_SMF_UPF_ADDR=custom-upf
+      - N3_UPF_ADDR=${N3_UPF_ADDR:-}
       - PFCP_PORT=8805
       - NRF_ADDR=custom-nrf
       - NRF_PORT=8000
@@ -611,6 +613,9 @@ services:
       - UPF_CONFIG_DIR=/app/config
       - PFCP_PORT=8805
       - GTPU_PORT=2152
+      - UPF_PFCP_NODE_ID=${UPF_PFCP_NODE_ID:-upf.core.local}
+      - UPF_N4_ADDRESS=${UPF_N4_ADDRESS:-}
+      - UPF_N3_ADDRESS=${N3_UPF_ADDR:-}
       - DATA_PATH_MODE=${DATA_PATH_MODE:-kernel}
       - DPDK_ENABLED=${DPDK_ENABLED:-false}
       - DPI_ENABLED=${DPI_ENABLED:-false}

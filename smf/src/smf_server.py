@@ -8,6 +8,7 @@ UE IP allocation, UPF selection, DHCPv4/v6, N10/N40/NRF clients
 """
 
 import json
+import ipaddress
 import logging
 import os
 import signal
@@ -25,6 +26,17 @@ from urllib.parse import parse_qs, urlparse
 
 import requests
 import yaml
+from corelib.pfcp import (
+    decode_header as decode_pfcp_header,
+    decode_f_seid,
+    decode_ies as decode_pfcp_ies,
+    encode_f_seid,
+    encode_header as encode_pfcp_header,
+    encode_ie as encode_pfcp_ie,
+    encode_node_id_fqdn,
+    encode_network_instance,
+    has_accepted_cause,
+)
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO"),
@@ -34,7 +46,7 @@ log = logging.getLogger("smf")
 
 CONFIG_PATH = os.getenv("SMF_CONFIG", "/app/config/smf.yaml")
 UPF_TOPOLOGY_PATH = os.getenv("SMF_UPF_TOPOLOGY", "/app/config/upf_topology.json")
-
+PFCP_NODE_ID = os.getenv("SMF_PFCP_NODE_ID", "smf.core.local")
 
 class RequestType(Enum):
     INITIAL_REQUEST = "INITIAL_REQUEST"
@@ -186,9 +198,11 @@ class SmContext:
     upf_ipv4: Optional[str] = None
     upf_n4_port: int = 8805
     upf_n3_ipv4: Optional[str] = None
+    upf_n3_teid: Optional[str] = None
     upf_n3_port: int = 2152
     cp_f_seid: int = 0
     up_f_seid: int = 0
+    dl_far_id: int = 0
     upf_teid_allocated: bool = False
     ue_ipv4: Optional[str] = None
     ue_ipv6_prefix: Optional[str] = None
@@ -314,6 +328,18 @@ class UPFSelector:
     def __init__(self, topology_file: str):
         with open(topology_file, "r") as f:
             self.topology = json.load(f)
+        n4_address = os.getenv("N4_SMF_UPF_ADDR")
+        if n4_address:
+            upfs = self.topology.get("upfs", [])
+            if not upfs:
+                raise ValueError("UPF topology has no entries for N4_SMF_UPF_ADDR")
+            custom_upf = upfs[0]
+            custom_upf["ipv4"] = n4_address
+            custom_upf["n4_port"] = int(os.getenv("PFCP_PORT", custom_upf.get("n4_port", 8805)))
+            n3_address = os.getenv("N3_UPF_ADDR")
+            if n3_address:
+                custom_upf["n3_ipv4"] = n3_address
+            self.topology["upfs"] = [custom_upf]
     
     def select_upf(self, dnn: str, s_nssai: Dict, ue_location: Optional[Dict] = None) -> Optional[Dict]:
         candidates = []
@@ -376,6 +402,7 @@ class PFCPClient:
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             sock.settimeout(5)
             sock.bind(("0.0.0.0", 0))
+            sock.connect((upf_ip, upf_port))
             self.sockets[key] = sock
         return self.sockets[key]
     
@@ -386,35 +413,33 @@ class PFCPClient:
             return seq
     
     def _build_header(self, msg_type: int, seid: int, sequence: int, flags: int = 0) -> bytes:
-        version = 1
-        header = struct.pack("!BBHQ3s", 
-            (version << 5) | flags,
-            msg_type,
-            0,  # length placeholder
-            seid,
-            sequence.to_bytes(3, "big")
+        has_seid = bool(flags & 0x01)
+        return encode_pfcp_header(
+            msg_type, sequence, 0, seid=seid if has_seid else None
         )
-        return header
     
     def _encode_ie(self, ie_type: int, data: bytes) -> bytes:
-        return struct.pack("!HH", ie_type, len(data)) + data
+        return encode_pfcp_ie(ie_type, data)
     
     def _encode_fteid(self, fteid: Dict) -> bytes:
-        # IE 21: F-TEID
-        choose = fteid.get("choose", 0)
-        v4 = 1 if fteid.get("ipv4") else 0
-        v6 = 1 if fteid.get("ipv6") else 0
-        interface = fteid.get("interface", 0)
-        teid = fteid.get("teid", 0)
-        
-        data = struct.pack("!BBBBI", (choose << 7) | (v4 << 6) | (v6 << 5) | interface, 0, 0, 0, teid)
-        if v4:
-            ip_parts = [int(x) for x in fteid["ipv4"].split(".")]
-            data += bytes(ip_parts)
-        if v6:
-            # Simplified IPv6 encoding
-            data += bytes(16)
-        return self._encode_ie(21, data)
+        if fteid.get("choose"):
+            return self._encode_ie(21, b"\x05")
+
+        flags = 0
+        data = bytearray()
+        teid = int(fteid.get("teid", 0))
+        if not 0 <= teid <= 0xFFFFFFFF:
+            raise ValueError("PFCP F-TEID TEID must fit in four octets")
+        data.extend(teid.to_bytes(4, "big"))
+        if fteid.get("ipv4"):
+            flags |= 0x01
+            data.extend(ipaddress.IPv4Address(fteid["ipv4"]).packed)
+        if fteid.get("ipv6"):
+            flags |= 0x02
+            data.extend(ipaddress.IPv6Address(fteid["ipv6"]).packed)
+        if not fteid.get("ipv4") and not fteid.get("ipv6"):
+            raise ValueError("PFCP F-TEID requires an IPv4 or IPv6 address")
+        return self._encode_ie(21, bytes((flags,)) + bytes(data))
     
     def _encode_pdi(self, pdi: Dict) -> bytes:
         # IE 2: PDI
@@ -424,57 +449,94 @@ class PFCPClient:
         if "local_fteid" in pdi:
             data += self._encode_fteid(pdi["local_fteid"])
         if "ue_ipv4" in pdi:
-            ip_parts = [int(x) for x in pdi["ue_ipv4"].split(".")]
-            data += self._encode_ie(17, bytes(ip_parts))
+            flags = 0x02 | (0x20 if pdi.get("ue_ip_is_destination") else 0)
+            data += self._encode_ie(93, bytes((flags,)) + ipaddress.IPv4Address(pdi["ue_ipv4"]).packed)
         if "network_instance" in pdi:
-            data += self._encode_ie(22, pdi["network_instance"].encode())
-        if "sdf_filter" in pdi:
-            # IE 23: SDF Filter - simplified
-            filter_data = pdi["sdf_filter"].encode()
-            data += self._encode_ie(23, struct.pack("!B", len(filter_data)) + filter_data)
+            data += self._encode_ie(22, encode_network_instance(pdi["network_instance"]))
         if "qfi" in pdi:
             data += self._encode_ie(124, struct.pack("!B", pdi["qfi"]))
         if "application_id" in pdi:
             data += self._encode_ie(24, pdi["application_id"].encode())
         return self._encode_ie(2, data)
     
-    def _encode_far(self, far: Dict) -> bytes:
-        # IE 3: FAR
-        data = b""
-        data += self._encode_ie(44, struct.pack("!B", far.get("apply_action", 2)))  # FORW
+    def _encode_far(self, far: Dict, ie_type: int = 3) -> bytes:
+        data = self._encode_ie(108, int(far["far_id"]).to_bytes(4, "big"))
+        data += self._encode_ie(44, struct.pack("!B", far.get("apply_action", 2)))
         if "forwarding_params" in far:
             fp = far["forwarding_params"]
             fp_data = b""
             if "destination_interface" in fp:
                 fp_data += self._encode_ie(42, struct.pack("!B", fp["destination_interface"]))
             if "network_instance" in fp:
-                fp_data += self._encode_ie(22, fp["network_instance"].encode())
+                fp_data += self._encode_ie(22, encode_network_instance(fp["network_instance"]))
             if "outer_header" in fp:
-                fp_data += self._encode_fteid(fp["outer_header"])
-            if "redirect_info" in fp:
-                ri = fp["redirect_info"]
-                ri_data = struct.pack("!B", ri.get("type", 0))
-                if "addr" in ri:
-                    ri_data += ri["addr"].encode()
-                fp_data += self._encode_ie(38, ri_data)
+                outer = fp["outer_header"]
+                if not outer.get("ipv4") or "teid" not in outer:
+                    raise ValueError("PFCP GTP-U Outer Header Creation needs IPv4 and TEID")
+                outer_data = (
+                    b"\x01\x00"
+                    + int(outer["teid"]).to_bytes(4, "big")
+                    + ipaddress.IPv4Address(outer["ipv4"]).packed
+                )
+                fp_data += self._encode_ie(84, outer_data)
             data += self._encode_ie(4, fp_data)
-        return self._encode_ie(3, data)
+        return self._encode_ie(ie_type, data)
     
-    def _encode_qer(self, qer: Dict) -> bytes:
-        # IE 7: QER
-        data = b""
-        data += self._encode_ie(25, struct.pack("!B", qer.get("gate_status", 2)))  # OPEN
+    def _encode_qer(self, qer: Dict, qer_id: int) -> bytes:
+        data = self._encode_ie(109, qer_id.to_bytes(4, "big"))
+        data += self._encode_ie(25, b"\x00")
         if "mbr" in qer:
             mbr = qer["mbr"]
-            data += self._encode_ie(26, struct.pack("!QQ", int(mbr.get("ul", 0)), int(mbr.get("dl", 0))))
-        if "gbr" in qer:
-            gbr = qer["gbr"]
-            data += self._encode_ie(27, struct.pack("!QQ", int(gbr.get("ul", 0)), int(gbr.get("dl", 0))))
+            ul = int(mbr.get("ul", 0))
+            dl = int(mbr.get("dl", 0))
+            if ul or dl:
+                data += self._encode_ie(
+                    26,
+                    ((ul + 999) // 1000).to_bytes(5, "big")
+                    + ((dl + 999) // 1000).to_bytes(5, "big"),
+                )
         if "qfi" in qer:
             data += self._encode_ie(124, struct.pack("!B", qer["qfi"]))
-        if "precedence" in qer:
-            data += self._encode_ie(29, struct.pack("!B", qer["precedence"]))
         return self._encode_ie(7, data)
+
+    def _encode_pdr(
+        self, pdr_id: int, precedence: int, pdi: Dict, far_id: int, qer_id: int
+    ) -> bytes:
+        data = self._encode_ie(56, pdr_id.to_bytes(2, "big"))
+        data += self._encode_ie(29, struct.pack("!I", precedence))
+        data += self._encode_pdi(pdi)
+        data += self._encode_ie(108, far_id.to_bytes(4, "big"))
+        data += self._encode_ie(109, qer_id.to_bytes(4, "big"))
+        return self._encode_ie(1, data)
+
+    @staticmethod
+    def _decode_created_fteid(data: bytes) -> Dict:
+        if len(data) < 5:
+            raise ValueError("PFCP Created PDR F-TEID is truncated")
+        flags = data[0]
+        if flags & 0xF0 or flags & 0x04 or flags & 0x08:
+            raise ValueError("PFCP Created PDR F-TEID has unsupported flags")
+        has_v4 = bool(flags & 0x01)
+        has_v6 = bool(flags & 0x02)
+        if not has_v4 and not has_v6:
+            raise ValueError("PFCP Created PDR F-TEID has no IP address")
+        offset = 1
+        teid = int.from_bytes(data[offset:offset + 4], "big")
+        offset += 4
+        result = {"teid": teid}
+        if has_v4:
+            if len(data) < offset + 4:
+                raise ValueError("PFCP Created PDR F-TEID lacks IPv4 address")
+            result["ipv4"] = str(ipaddress.IPv4Address(data[offset:offset + 4]))
+            offset += 4
+        if has_v6:
+            if len(data) < offset + 16:
+                raise ValueError("PFCP Created PDR F-TEID lacks IPv6 address")
+            result["ipv6"] = str(ipaddress.IPv6Address(data[offset:offset + 16]))
+            offset += 16
+        if offset != len(data):
+            raise ValueError("PFCP Created PDR F-TEID has trailing bytes")
+        return result
     
     def _encode_urr(self, urr: Dict) -> bytes:
         # IE 6: URR
@@ -497,136 +559,93 @@ class PFCPClient:
         
         # Build Session Establishment Request
         msg = bytearray()
-        msg += self._encode_ie(56, struct.pack("!Q", cp_f_seid))  # Node ID
-        msg += self._encode_ie(57, struct.pack("!Q", cp_f_seid))  # CP F-SEID
-        
-        # Create PDRs
-        # UL PDR
+        msg += self._encode_ie(60, encode_node_id_fqdn(PFCP_NODE_ID))
+        msg += self._encode_ie(57, encode_f_seid(cp_f_seid, sock.getsockname()[0]))
+
+        ul_pdr_id = sm_context.pdr_counter
+        dl_pdr_id = ul_pdr_id + 1
+        ul_far_id = sm_context.far_counter
+        dl_far_id = ul_far_id + 1
+        ul_qer_id = sm_context.qer_counter
+        dl_qer_id = ul_qer_id + 1
+        qfi = sm_context.qos_flows[0].qfi if sm_context.qos_flows else 9
+
         ul_pdi = {
-            "source_interface": 0,  # Access
-            "local_fteid": {"interface": 5, "choose": 1},  # UPF N3, choose TEID
+            "source_interface": 0,
+            "local_fteid": {"choose": True},
             "ue_ipv4": sm_context.ue_ipv4,
             "network_instance": sm_context.dnn,
-            "qfi": sm_context.qos_flows[0].qfi if sm_context.qos_flows else 9,
+            "qfi": qfi,
         }
-        if sm_context.pcc_rules:
-            for rule_id, rule in sm_context.pcc_rules.items():
-                if rule.get("flowInfos"):
-                    ul_pdi["sdf_filter"] = rule["flowInfos"][0].get("flowDescription", "")
-                    break
-        
-        msg += self._encode_ie(1, self._encode_pdi(ul_pdi))  # Create PDR
-        msg += self._encode_ie(108, struct.pack("!H", sm_context.pdr_counter))  # PDR ID
-        msg += self._encode_ie(109, struct.pack("!H", sm_context.far_counter))  # FAR ID
-        msg += self._encode_ie(109, struct.pack("!H", sm_context.qer_counter))  # QER ID
-        if sm_context.urr_counter > 0:
-            msg += self._encode_ie(109, struct.pack("!H", sm_context.urr_counter))  # URR ID
-        sm_context.pdr_counter += 1
-        
-        # UL FAR
-        ul_far = {
-            "apply_action": 2,  # FORW
-            "forwarding_params": {
-                "destination_interface": 0,  # Access
-                "network_instance": sm_context.dnn,
-            }
-        }
-        msg += self._encode_ie(1, self._encode_far(ul_far))  # Create FAR
-        msg += self._encode_ie(108, struct.pack("!H", sm_context.far_counter))
-        sm_context.far_counter += 1
-        
-        # UL QER
-        ul_qer = {
-            "gate_status": 2,  # OPEN
-            "mbr": {"ul": 0, "dl": 0},
-            "qfi": sm_context.qos_flows[0].qfi if sm_context.qos_flows else 9,
-            "precedence": 255,
-        }
-        if sm_context.session_ambr:
-            ul_qer["mbr"] = {
-                "ul": int(sm_context.session_ambr.get("uplink", 0)),
-                "dl": int(sm_context.session_ambr.get("downlink", 0)),
-            }
-        msg += self._encode_ie(1, self._encode_qer(ul_qer))  # Create QER
-        msg += self._encode_ie(109, struct.pack("!H", sm_context.qer_counter))
-        sm_context.qer_counter += 1
-        
-        # DL PDR
         dl_pdi = {
-            "source_interface": 1,  # Core
+            "source_interface": 1,
             "ue_ipv4": sm_context.ue_ipv4,
+            "ue_ip_is_destination": True,
             "network_instance": sm_context.dnn,
-            "qfi": sm_context.qos_flows[0].qfi if sm_context.qos_flows else 9,
+            "qfi": qfi,
         }
-        if sm_context.pcc_rules:
-            for rule_id, rule in sm_context.pcc_rules.items():
-                if rule.get("flowInfos"):
-                    dl_pdi["sdf_filter"] = rule["flowInfos"][0].get("flowDescription", "")
-                    break
-        
-        msg += self._encode_ie(1, self._encode_pdi(dl_pdi))
-        msg += self._encode_ie(108, struct.pack("!H", sm_context.pdr_counter))
-        msg += self._encode_ie(109, struct.pack("!H", sm_context.far_counter))
-        msg += self._encode_ie(109, struct.pack("!H", sm_context.qer_counter))
-        if sm_context.urr_counter > 0:
-            msg += self._encode_ie(109, struct.pack("!H", sm_context.urr_counter))
-        sm_context.pdr_counter += 1
-        
-        # DL FAR
-        dl_far = {
-            "apply_action": 2,  # FORW
+
+        msg += self._encode_pdr(ul_pdr_id, 100, ul_pdi, ul_far_id, ul_qer_id)
+        msg += self._encode_pdr(dl_pdr_id, 100, dl_pdi, dl_far_id, dl_qer_id)
+        msg += self._encode_far({
+            "far_id": ul_far_id,
+            "apply_action": 2,
             "forwarding_params": {
-                "destination_interface": 1,  # Core/N6
+                "destination_interface": 1,
                 "network_instance": sm_context.dnn,
-            }
-        }
-        msg += self._encode_ie(1, self._encode_far(dl_far))
-        msg += self._encode_ie(108, struct.pack("!H", sm_context.far_counter))
-        sm_context.far_counter += 1
-        
-        # DL QER
-        dl_qer = {
-            "gate_status": 2,
-            "qfi": sm_context.qos_flows[0].qfi if sm_context.qos_flows else 9,
-            "precedence": 255,
-        }
-        msg += self._encode_ie(1, self._encode_qer(dl_qer))
-        msg += self._encode_ie(109, struct.pack("!H", sm_context.qer_counter))
-        sm_context.qer_counter += 1
-        
-        # URR for charging
-        if sm_context.charging_id:
-            urr = {
-                "reporting_triggers": 0x1E,  # VOLQU|TIMQU|PERIO|L2C
-                "volume_threshold": 1073741824,
-                "time_threshold": 3600,
-                "measurement_method": 3,  # Volume + Duration
-            }
-            msg += self._encode_ie(1, self._encode_urr(urr))
-            msg += self._encode_ie(109, struct.pack("!H", sm_context.urr_counter))
-            sm_context.urr_counter += 1
+            },
+        })
+        msg += self._encode_far({
+            "far_id": dl_far_id,
+            "apply_action": 1,
+        })
+
+        ambr = {
+            "ul": int(sm_context.session_ambr.get("uplink", 0)),
+            "dl": int(sm_context.session_ambr.get("downlink", 0)),
+        } if sm_context.session_ambr else {}
+        msg += self._encode_qer(
+            {"qfi": qfi, "mbr": ambr},
+            ul_qer_id,
+        )
+        msg += self._encode_qer(
+            {"qfi": qfi, "mbr": ambr},
+            dl_qer_id,
+        )
+        sm_context.pdr_counter = dl_pdr_id + 1
+        sm_context.far_counter = dl_far_id + 1
+        sm_context.qer_counter = dl_qer_id + 1
+        sm_context.dl_far_id = dl_far_id
         
         # Finalize message
-        msg_len = len(msg) + 16  # header is 16 bytes
-        header = struct.pack("!BBHQ3s", 
-            (1 << 5) | 0,  # version 1, no flags
-            50,  # Session Establishment Request
-            msg_len,
-            cp_f_seid,
-            sequence.to_bytes(3, "big")
-        )
-        full_msg = header + msg
+        full_msg = encode_pfcp_header(50, sequence, len(msg), seid=0) + msg
         
         try:
-            sock.sendto(full_msg, (upf_ip, upf_port))
-            data, addr = sock.recvfrom(4096)
-            
-            # Parse response
-            if len(data) >= 16:
-                resp_msg_type = data[1]
-                if resp_msg_type == 51:  # Session Establishment Response
-                    # Parse UP F-SEID, created PDRs, etc.
-                    sm_context.up_f_seid = int.from_bytes(data[8:16], "big")
+            sock.send(full_msg)
+            data = sock.recv(4096)
+            response = decode_pfcp_header(data)
+            if (
+                response["message_type"] == 51
+                and response["sequence"] == sequence
+                and response["seid"] == cp_f_seid
+            ):
+                response_payload = data[response["header_length"]:]
+                if not has_accepted_cause(response_payload):
+                    return False, {}
+                ies = decode_pfcp_ies(response_payload)
+                up_f_seid = next((ie["data"] for ie in ies if ie["type"] == 57), None)
+                if up_f_seid is not None:
+                    sm_context.up_f_seid = decode_f_seid(up_f_seid)
+                    for created_pdr in (ie for ie in ies if ie["type"] == 8):
+                        created_fields = decode_pfcp_ies(created_pdr["data"])
+                        fteid_ie = next(
+                            (ie for ie in created_fields if ie["type"] == 21), None
+                        )
+                        if fteid_ie is not None:
+                            allocated_fteid = self._decode_created_fteid(fteid_ie["data"])
+                            if allocated_fteid.get("ipv4"):
+                                sm_context.upf_n3_ipv4 = allocated_fteid["ipv4"]
+                            sm_context.upf_n3_teid = str(allocated_fteid["teid"])
                     log.info("PFCP Session established with UPF %s, UP F-SEID=%d", upf_ip, sm_context.up_f_seid)
                     return True, {"up_f_seid": sm_context.up_f_seid}
         except Exception as e:
@@ -640,10 +659,9 @@ class PFCPClient:
         sequence = self._next_sequence(upf_ip)
         
         msg = bytearray()
-        msg += self._encode_ie(57, struct.pack("!Q", sm_context.cp_f_seid))  # CP F-SEID
-        
         # Update DL FAR with gNB F-TEID
         dl_far = {
+            "far_id": sm_context.dl_far_id or 2,
             "apply_action": 2,
             "forwarding_params": {
                 "destination_interface": 0,
@@ -651,22 +669,23 @@ class PFCPClient:
                 "outer_header": {
                     "ipv4": n3_ipv4,
                     "teid": int(n3_teid, 16) if isinstance(n3_teid, str) and n3_teid.startswith("0x") else int(n3_teid),
-                    "interface": 5,
-                    "choose": 0,
                 }
             }
         }
-        msg += self._encode_ie(2, self._encode_far(dl_far))  # Update FAR
-        msg += self._encode_ie(108, struct.pack("!H", 2))  # FAR ID for DL
+        msg += self._encode_far(dl_far, ie_type=10)
         
-        msg_len = len(msg) + 16
-        header = struct.pack("!BBHQ3s", (1 << 5) | 0, 52, msg_len, sm_context.cp_f_seid, sequence.to_bytes(3, "big"))
-        full_msg = header + msg
+        full_msg = encode_pfcp_header(52, sequence, len(msg), seid=sm_context.up_f_seid) + msg
         
         try:
-            sock.sendto(full_msg, (upf_ip, upf_port))
-            data, addr = sock.recvfrom(4096)
-            if len(data) >= 16 and data[1] == 53:
+            sock.send(full_msg)
+            data = sock.recv(4096)
+            response = decode_pfcp_header(data)
+            if (
+                response["message_type"] == 53
+                and response["sequence"] == sequence
+                and response["seid"] == sm_context.up_f_seid
+                and has_accepted_cause(data[response["header_length"]:])
+            ):
                 log.info("PFCP Session Modification successful")
                 return True
         except Exception as e:
@@ -678,16 +697,18 @@ class PFCPClient:
         sequence = self._next_sequence(upf_ip)
         
         msg = bytearray()
-        msg += self._encode_ie(57, struct.pack("!Q", sm_context.cp_f_seid))
-        
-        msg_len = len(msg) + 16
-        header = struct.pack("!BBHQ3s", (1 << 5) | 0, 54, msg_len, sm_context.cp_f_seid, sequence.to_bytes(3, "big"))
-        full_msg = header + msg
+        full_msg = encode_pfcp_header(54, sequence, len(msg), seid=sm_context.up_f_seid) + msg
         
         try:
-            sock.sendto(full_msg, (upf_ip, upf_port))
-            data, addr = sock.recvfrom(4096)
-            if len(data) >= 16 and data[1] == 55:
+            sock.send(full_msg)
+            data = sock.recv(4096)
+            response = decode_pfcp_header(data)
+            if (
+                response["message_type"] == 55
+                and response["sequence"] == sequence
+                and response["seid"] == sm_context.up_f_seid
+                and has_accepted_cause(data[response["header_length"]:])
+            ):
                 log.info("PFCP Session Deletion successful")
                 return True
         except Exception as e:
@@ -699,17 +720,20 @@ class PFCPClient:
         sequence = self._next_sequence(upf_ip)
         
         msg = bytearray()
-        msg += self._encode_ie(56, b"smf.example.com")  # Node ID
-        msg += self._encode_ie(43, struct.pack("!Q", 0xFFFFFFFFFFFFFFFF))  # UP Function Features - all
+        msg += self._encode_ie(60, encode_node_id_fqdn(PFCP_NODE_ID))
         
-        msg_len = len(msg) + 16
-        header = struct.pack("!BBHQ3s", (1 << 5) | 0, 5, msg_len, 0, sequence.to_bytes(3, "big"))
-        full_msg = header + msg
+        full_msg = encode_pfcp_header(5, sequence, len(msg)) + msg
         
         try:
-            sock.sendto(full_msg, (upf_ip, upf_port))
-            data, addr = sock.recvfrom(4096)
-            if len(data) >= 16 and data[1] == 6:
+            sock.send(full_msg)
+            data = sock.recv(4096)
+            response = decode_pfcp_header(data)
+            if (
+                response["message_type"] == 6
+                and response["sequence"] == sequence
+                and response["seid"] is None
+                and has_accepted_cause(data[response["header_length"]:])
+            ):
                 log.info("PFCP Association established with UPF %s", upf_ip)
                 self.associations[upf_ip] = {"established": True}
                 return True
@@ -1093,7 +1117,10 @@ class SMFEngine:
         
         # Setup PFCP association
         if not self.pfcp_client.associations.get(ctx.upf_ipv4):
-            self.pfcp_client.association_setup(ctx.upf_ipv4, ctx.upf_n4_port)
+            if not self.pfcp_client.association_setup(ctx.upf_ipv4, ctx.upf_n4_port):
+                self.ip_pools.release(ip_pools[0], ctx.ue_ipv4)
+                self.upf_selector.release_upf(ctx.upf_node_id)
+                return {"cause": "PFCP_ASSOCIATION_SETUP_FAILED"}, 502, {}
         
         # Establish PFCP session
         success, pfcp_resp = self.pfcp_client.session_establishment(ctx.upf_ipv4, ctx.upf_n4_port, ctx)
@@ -1252,7 +1279,7 @@ class SMFEngine:
             ],
             "cnTunnelInfo": {
                 "ipv4Addr": ctx.upf_n3_ipv4,
-                "teid": ctx.n3_teid or "0",
+                "teid": ctx.upf_n3_teid or "0",
             },
             "sNssai": ctx.s_nssai,
             "sessionAmbr": ctx.session_ambr,

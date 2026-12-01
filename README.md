@@ -21,12 +21,12 @@ talk over standard 3GPP interfaces only.
 | UDR | REST + MariaDB | 8006 | Nudr authentication subscription with ETag/If-Match conditional writes |
 | HSS | Python, Diameter + MAP | 3868 | S6a and MAP answering for 4G/3G/2G access |
 | PCF/PCRF | Python stub + PCC configs | 7777, 3873/3874 | Policy/charging scaffold (Npcf/Gx/Gy template) |
-| SMF | Python stub + PFCP profile | 8002, 8806 | Session control scaffold (N4 PFCP) |
-| UPF/PGW | Python datapath stub + DPE/CPE configs | 2152, 8805, 42050 | Unified PGW/UPF datapath scaffold |
+| SMF | Python + PFCP profile | 8002, 8806 | Partial session control; standards-based PFCP messages with local UPF control-plane integration tests |
+| UPF/PGW | Python PFCP control plane + DPE/CPE configs | 2152, 8805, 42050 | In-memory PFCP session rules; GTP-U/N3 and N6 forwarding absent; PGW/GGSN not implemented |
 | AMF | Python SBI proxy | 8001 | NRF registration, Namf_Location to the LMF; no NGAP |
 | LMF | Python SBI | 8003 | Nlmf_Location to a configured provider; 501 without one |
 | MME | Python Diameter SLg + S1 | 3875, 8075, 36412 | LCS function: SLg/SLs, S1 association with an LPPa relay (E-CID); no handover, S11 or S6a |
-| E-SMLC | - | 9082 | **Not built yet** - this is the current work |
+| E-SMLC | Python lab simulator | 9082 | LPP/LPPa simulator; synthetic responses, not a radio-connected E-SMLC |
 | GMLC | Java/Spring, separate repo | 8082 | Le API, MAP and Diameter towards HLR/HSS/MME |
 | OAM | Placeholder service | 8081 | Operations & maintenance |
 | DB | MariaDB | 3306 | Core database |
@@ -45,15 +45,18 @@ There is no UE attach on the custom stack until the AMF gains NGAP/N2 and NAS.
 | UDR (`udr/`) | Nudr subscription data with ETag handling and SQN concurrency |
 | MAP/SCCP (`map_sccp/`) | Lab answering only; responses are hand-built byte strings, **not** ASN.1-conformant |
 | Diameter S6a/Cx (`diameter/`) | Lab answering only; no SLh, SLg or Sh |
-| PCF, SMF, UPF, CAMEL, OCS | Scaffolds |
+| PCF, SMF, UPF, CAMEL, OCS | Mixed: PCF has policy APIs; SMF/UPF cover partial PFCP control; UPF does not forward traffic; CAMEL/OCS are incomplete |
 | AMF / LMF | Thin SBI services; no NGAP, no positioning engine |
-| MME | SLg stub only; no UE attach |
-| E-SMLC | **Not built yet** |
+| MME | SLg/LCS plus a lab S1AP/LPPa association; no complete NAS attach, S11, or S6a |
+| SGSN / SGW / PGW / GGSN | Not implemented |
+| E-SMLC | Lab simulator only; no measured positioning source |
 | Tests | pytest suites for crypto, HSS/UDM auth, SUCI, UDR, signalling headers, stack contract and the location schema; no protocol conformance suite |
 
 Everything labelled a stub is a stub. Do not present it as a network function
 that has passed an acceptance test. Service-by-service detail and the phased
 plan are in [docs/PHASE1_IMPLEMENTATION_GAPS.md](docs/PHASE1_IMPLEMENTATION_GAPS.md).
+For Linux deployment checks, current testable flows, and explicit future
+signaling/traffic gates, see [docs/LINUX_LAB_TEST_GUIDE.md](docs/LINUX_LAB_TEST_GUIDE.md).
 
 ## Quick start
 
