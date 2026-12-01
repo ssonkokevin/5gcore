@@ -4,8 +4,9 @@ DECISIONS.md D5 says every SIGTRAN-facing component talks through a transport
 with two implementations. This module is that interface:
 
   * ``carrier="sctp"`` - one-to-one SCTP, message boundaries preserved by the
-    association. Written against ``socket.IPPROTO_SCTP`` and **unverified**:
-    no host in this repository has AF_SCTP, so it has never run.
+    association. Written against ``socket.IPPROTO_SCTP``; a server can set a
+    default SCTP PPID for its messages. This path remains **unverified** on
+    this Windows development host, which has no AF_SCTP.
   * ``carrier="tcp"`` - a four-octet big-endian length followed by the PDU.
     This is the lab carrier for the Windows development host, not a
     standards claim.
@@ -28,6 +29,8 @@ logger = logging.getLogger("wire")
 
 MAX_FRAME = 1 << 20
 HEADER = struct.Struct("!I")
+SCTP_DEFAULT_SEND_PARAM = 10
+_SCTP_SNDRCVINFO = struct.Struct("=HHH2xIIIIIi")
 
 CARRIER_TCP = "tcp"
 CARRIER_SCTP = "sctp"
@@ -59,6 +62,19 @@ def socket_kind(carrier: str):
             raise WireError("this Python build has no SCTP support")
         return socket.AF_INET, socket.SOCK_STREAM, proto
     raise WireError(f"unknown carrier {carrier!r}")
+
+
+def _configure_sctp_ppid(sock: socket.socket, ppid: int) -> None:
+    if not isinstance(ppid, int) or isinstance(ppid, bool) or not 0 <= ppid <= 0xFFFFFFFF:
+        raise WireError("an SCTP PPID must be an unsigned 32-bit integer")
+    proto = getattr(socket, "IPPROTO_SCTP", None)
+    if proto is None:
+        raise WireError("this Python build has no SCTP support")
+    # Linux sctp_sndrcvinfo; sinfo_ppid is stored in network byte order.
+    send_info = _SCTP_SNDRCVINFO.pack(
+        0, 0, 0, socket.htonl(ppid), 0, 0, 0, 0, 0,
+    )
+    sock.setsockopt(proto, SCTP_DEFAULT_SEND_PARAM, send_info)
 
 
 def frame(payload: bytes) -> bytes:
@@ -116,24 +132,35 @@ class Connection:
     expect.
     """
 
-    def __init__(self, sock: socket.socket, carrier: str = CARRIER_TCP):
+    def __init__(self, sock: socket.socket, carrier: str = CARRIER_TCP,
+                 sctp_ppid: Optional[int] = None):
+        if sctp_ppid is not None:
+            if carrier != CARRIER_SCTP:
+                raise WireError("an SCTP PPID can only be set for the SCTP carrier")
+            _configure_sctp_ppid(sock, sctp_ppid)
         self.sock = sock
         self.carrier = carrier
+        self.sctp_ppid = sctp_ppid
         self.peer = None
         self._lock = threading.Lock()
 
     @classmethod
     def connect(cls, host: str, port: int, timeout: float = 5.0,
-                carrier: str = CARRIER_TCP) -> "Connection":
+                carrier: str = CARRIER_TCP,
+                sctp_ppid: Optional[int] = None) -> "Connection":
         if carrier == CARRIER_TCP:
             sock = socket.create_connection((host, port), timeout=timeout)
         else:
             family, kind, proto = socket_kind(carrier)
             sock = socket.socket(family, kind, proto)
+        try:
+            connection = cls(sock, carrier, sctp_ppid=sctp_ppid)
             sock.settimeout(timeout)
-            sock.connect((host, port))
-        sock.settimeout(timeout)
-        connection = cls(sock, carrier)
+            if carrier != CARRIER_TCP:
+                sock.connect((host, port))
+        except Exception:
+            sock.close()
+            raise
         try:
             connection.peer = sock.getpeername()
         except OSError:
@@ -182,13 +209,21 @@ class Server:
     """
 
     def __init__(self, host: str, port: int, handler, name: str = "server",
-                 carrier: str = CARRIER_TCP, on_close=None):
+                 carrier: str = CARRIER_TCP, on_close=None,
+                 sctp_ppid: Optional[int] = None):
+        if sctp_ppid is not None:
+            if carrier != CARRIER_SCTP:
+                raise WireError("an SCTP PPID can only be set for the SCTP carrier")
+            if (not isinstance(sctp_ppid, int) or isinstance(sctp_ppid, bool)
+                    or not 0 <= sctp_ppid <= 0xFFFFFFFF):
+                raise WireError("an SCTP PPID must be an unsigned 32-bit integer")
         self.host = host
         self.port = port
         self.handler = handler
         self.name = name
         self.carrier = carrier
         self.on_close = on_close
+        self.sctp_ppid = sctp_ppid
         self._listener: Optional[socket.socket] = None
         self._thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
@@ -202,10 +237,16 @@ class Server:
     def start(self) -> None:
         family, kind, proto = socket_kind(self.carrier)
         listener = socket.socket(family, kind, proto)
-        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        listener.bind((self.host, self.port))
-        listener.listen(8)
-        listener.settimeout(0.5)
+        try:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if self.sctp_ppid is not None:
+                _configure_sctp_ppid(listener, self.sctp_ppid)
+            listener.bind((self.host, self.port))
+            listener.listen(8)
+            listener.settimeout(0.5)
+        except Exception:
+            listener.close()
+            raise
         self.port = listener.getsockname()[1]
         self._listener = listener
         self._thread = threading.Thread(target=self._accept_loop, daemon=True,
@@ -237,6 +278,15 @@ class Server:
             except (socket.timeout, OSError):
                 continue
             sock.settimeout(10.0)
+            if self.sctp_ppid is not None:
+                try:
+                    _configure_sctp_ppid(sock, self.sctp_ppid)
+                except (WireError, OSError) as exc:
+                    sock.close()
+                    self.errors += 1
+                    logger.error("%s: could not set SCTP PPID %s for %s: %s",
+                                 self.name, self.sctp_ppid, peer, exc)
+                    continue
             with self._active_lock:
                 self._active.add(sock)
             self.connections += 1
@@ -281,6 +331,7 @@ class Server:
             active = len(self._active)
         return {
             "carrier": self.carrier,
+            "sctp_ppid": self.sctp_ppid,
             "connections": self.connections,
             "active_connections": active,
             "messages_in": self.messages_in,

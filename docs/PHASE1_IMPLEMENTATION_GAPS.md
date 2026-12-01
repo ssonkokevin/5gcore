@@ -140,7 +140,7 @@ services, never started with the custom stack.
 | 20 | `oam-frontend` | 3001 | Built | Static UI |
 | 21 | `prometheus` | 9090 | Built | Scrape config only |
 | 22 | `grafana` | 3000 | Built | Dashboards |
-| 23 | `custom-amf` | 8001 | **Partial** | Namf_Location proxy and NG Setup APER codec/handler; **no SCTP listener, NAS, or attach** |
+| 23 | `custom-amf` | 8001, 38412/sctp | **Partial** | Namf_Location proxy and NG Setup APER/SCTP listener; **no NAS or attach; SCTP peer interop unverified** |
 | 24 | `custom-lmf` | 8003 | Partial | Forwarder; no measurement source |
 | 25 | `custom-mme` | 3875, 8075 | Stub | Diameter SLg only; PLR answered `5012`; no S1AP/S11/S6a/SGs |
 
@@ -173,12 +173,11 @@ The gate is a real UE attach. Everything else in Phase 1 serves that.
 
 ### WP1.1 — AMF: NGAP / N2 (long pole)
 
-- SCTP server on 38412 (host mapping to be added; keep 38412 free, the free5GC
-  profile already moved off it). The listener and association management are
-  still pending.
-- Initial milestone implemented: NG Setup Request APER decoding and NG Setup
-  Response/Failure encoding using pycrate's generated NGAP ASN.1 module. No
-  hand-written PER encoding is used.
+- SCTP server on 38412 using the shared transport and NGAP PPID 60. The listener
+  and association lifecycle are implemented; an independent gNB exchange has
+  not yet been verified on Linux.
+- NG Setup Request APER decoding and NG Setup Response/Failure encoding use
+  pycrate's generated NGAP ASN.1 module. No hand-written PER encoding is used.
 - Procedures: NG Setup, NG Reset, Error Indication, Initial UE Message,
   Downlink/Uplink NAS Transport, Initial Context Setup, UE Context Release,
   Paging, Handover Preparation (later).

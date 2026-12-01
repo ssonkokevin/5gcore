@@ -128,10 +128,10 @@ class TestStaticContracts(unittest.TestCase):
             self.assertIn("NRF_ADDR=custom-nrf", services[name]["environment"])
             self.assertIn("custom-nrf", services[name]["depends_on"])
 
-    def test_custom_amf_does_not_publish_an_ngap_port(self):
+    def test_custom_amf_publishes_the_n2_sctp_port(self):
         services = load_compose()["services"]
         ports = [str(p) for p in services["custom-amf"].get("ports", [])]
-        self.assertFalse(any("38412" in p for p in ports), "NGAP is not implemented; do not publish it")
+        self.assertIn("${AMF_N2_HOST_PORT:-38412}:38412/sctp", ports)
 
     def test_mme_is_slg_only(self):
         services = load_compose()["services"]

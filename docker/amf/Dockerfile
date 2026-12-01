@@ -13,5 +13,5 @@ COPY ./corelib/ /app/corelib/
 COPY ./lib/ /app/lib/
 COPY ./amf/src/ /app/src/
 
-EXPOSE 8001/tcp
+EXPOSE 8001/tcp 38412/sctp
 CMD ["python", "/app/src/amf_server.py"]

@@ -4,13 +4,13 @@ Scope of this service, stated honestly:
 
   implemented   NRF registration/heartbeat with NF type AMF
                 Namf_Location ProvideLocationInfo proxied to the LMF
-                NGAP APER codec and NG Setup request/response/failure handling
+                NGAP APER codec and NG Setup over SCTP when supported
                 Explicit 501 causes where the procedure needs NAS
 
-  not built     N2/SCTP association management, N1/NAS security,
-                N11/N14/N15 signalling, UE context storage. A UE cannot attach
-                through this process. For attach testing use the free5gc
-                profile, or continue implementing the custom AMF.
+  not built     N1/NAS security, N11/N14/N15 signalling, UE context storage,
+                and the remaining UE-associated NGAP procedures. A UE cannot
+                attach through this process. For attach testing use the
+                free5gc profile, or continue implementing the custom AMF.
 
 The value of this service today is the service-based side: GMLC -> AMF ->
 LMF discovery and location request forwarding, with failure causes that do not
@@ -34,9 +34,22 @@ from pydantic import BaseModel, Field
 for _p in (os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")), "/app"):
     if _p not in sys.path:
         sys.path.insert(0, _p)
+from corelib import wire  # noqa: E402
 from corelib.http import TransportError, request_json  # noqa: E402
 from corelib.nrf_client import NrfClient, service as nf_service  # noqa: E402
-from lib.codecs.ngap import NGSetupConfig, plmn_identity  # noqa: E402
+from lib.codecs import ngap as ngap_codec  # noqa: E402
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    normalized = value.strip().lower()
+    if normalized in ("1", "true", "yes", "on"):
+        return True
+    if normalized in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"{name} must be a boolean value")
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
@@ -46,6 +59,10 @@ logger = logging.getLogger("amf")
 
 HOST = os.getenv("AMF_HOST", "0.0.0.0")
 PORT = int(os.getenv("AMF_PORT", "8001"))
+N2_HOST = os.getenv("AMF_N2_HOST", "0.0.0.0")
+N2_PORT = int(os.getenv("AMF_N2_PORT", "38412"))
+N2_ENABLED = _env_bool("AMF_N2_ENABLED", True)
+NGAP_PPID = 60
 PUBLIC_HOST = os.getenv("AMF_PUBLIC_HOST", "amf.core.local")
 IPV4 = os.getenv("AMF_IPV4", "")
 NRF_URL = f"http://{os.getenv('NRF_ADDR', 'custom-nrf')}:{os.getenv('NRF_PORT', '8000')}"
@@ -53,8 +70,8 @@ PLMN = {
     "mcc": os.getenv("PLMN_MCC", "641"),
     "mnc": os.getenv("PLMN_MNC", "020"),
 }
-AMF_NG_SETUP = NGSetupConfig(
-    plmn=plmn_identity(PLMN["mcc"], PLMN["mnc"]),
+AMF_NG_SETUP = ngap_codec.NGSetupConfig(
+    plmn=ngap_codec.plmn_identity(PLMN["mcc"], PLMN["mnc"]),
     sst=bytes.fromhex(os.getenv("AMF_SST", "01")),
     sd=bytes.fromhex(os.getenv("AMF_SD", "")) or None,
     name=os.getenv("AMF_NAME", "hamiltel-amf"),
@@ -81,6 +98,39 @@ nf = NrfClient(
 
 _lmf_cache: Dict[str, Any] = {"url": None, "at": 0.0}
 _cache_lock = threading.Lock()
+_n2_server: Optional[wire.Server] = None
+_n2_unavailable_reason: Optional[str] = None
+
+
+def handle_n2_pdu(pdu: bytes, connection: wire.Connection) -> Optional[bytes]:
+    try:
+        response = ngap_codec.handle_ng_setup_request(pdu, AMF_NG_SETUP)
+    except ngap_codec.NgapError as exc:
+        peer = getattr(connection, "peer", None)
+        logger.warning("NGAP PDU from %s was not handled: %s", peer, exc)
+        return None
+    logger.info("answered NG Setup request from %s", getattr(connection, "peer", None))
+    return response
+
+
+def _start_n2_server() -> tuple[Optional[wire.Server], Optional[str]]:
+    if not N2_ENABLED:
+        return None, "disabled by AMF_N2_ENABLED"
+    if not wire.sctp_available():
+        reason = "this host cannot open an SCTP socket"
+        logger.warning("custom AMF N2 listener not started: %s", reason)
+        return None, reason
+
+    server = wire.Server(
+        N2_HOST,
+        N2_PORT,
+        handle_n2_pdu,
+        name="amf-n2",
+        carrier=wire.CARRIER_SCTP,
+        sctp_ppid=NGAP_PPID,
+    )
+    server.start()
+    return server, None
 
 
 class LocationQoS(BaseModel):
@@ -123,10 +173,17 @@ def discover_lmf_url() -> Optional[str]:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    global _n2_server, _n2_unavailable_reason
     nf.start()
     logger.info("AMF service-based API on %s:%s", HOST, PORT)
-    yield
-    nf.stop()
+    try:
+        _n2_server, _n2_unavailable_reason = _start_n2_server()
+        yield
+    finally:
+        if _n2_server is not None:
+            _n2_server.stop()
+            _n2_server = None
+        nf.stop()
 
 
 app = FastAPI(title="Hamiltel AMF", version="0.1.0", lifespan=lifespan)
@@ -137,8 +194,13 @@ def health():
     return {
         "status": "ok" if nf.registered else "degraded",
         "service": "amf",
-        "mode": "service-based APIs and NGAP NG Setup codec",
-        "n2_ngap": "NG Setup APER codec; SCTP listener not implemented",
+        "mode": "service-based APIs and NG Setup",
+        "n2_ngap": (
+            "NG Setup over SCTP"
+            if _n2_server is not None
+            else "NG Setup APER codec; SCTP not listening"
+        ),
+        "n2_sctp_listening": _n2_server is not None,
         "n1_nas": "not implemented",
         "ue_attach": False,
         "plmn": PLMN,
@@ -148,13 +210,20 @@ def health():
 
 @app.get("/n2/status")
 def n2_status():
-    return {
+    body = {
         "transport": "sctp",
-        "listening": False,
+        "enabled": N2_ENABLED,
+        "listening": _n2_server is not None,
+        "host": N2_HOST,
+        "port": N2_PORT,
+        "ppid": NGAP_PPID,
         "ngap_codec": "APER",
         "procedure": "NG Setup request validation and response/failure encoding",
-        "reason": "SCTP association management is not implemented in this process",
+        "reason": _n2_unavailable_reason,
     }
+    if _n2_server is not None:
+        body.update(_n2_server.stats())
+    return body
 
 
 @app.post("/namf-loc/v1/{supi}/provide-loc-info")

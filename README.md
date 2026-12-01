@@ -23,7 +23,7 @@ talk over standard 3GPP interfaces only.
 | PCF/PCRF | Python stub + PCC configs | 7777, 3873/3874 | Policy/charging scaffold (Npcf/Gx/Gy template) |
 | SMF | Python + PFCP profile | 8002, 8806 | Partial session control; standards-based PFCP messages with local UPF control-plane integration tests |
 | UPF/PGW | Python PFCP control plane + DPE/CPE configs | 2152, 8805, 42050 | In-memory PFCP session rules; GTP-U/N3 and N6 forwarding absent; PGW/GGSN not implemented |
-| AMF | Python SBI proxy + NGAP codec | 8001 | NRF and Namf_Location; NG Setup APER decode/response/failure; no SCTP listener, NAS, or UE attach |
+| AMF | Python SBI proxy + NGAP/SCTP | 8001, 38412/sctp | NRF and Namf_Location; NG Setup over SCTP; no NAS or UE attach |
 | LMF | Python SBI | 8003 | Nlmf_Location to a configured provider; 501 without one |
 | MME | Python Diameter SLg + S1 | 3875, 8075, 36412 | LCS function: SLg/SLs, S1 association with an LPPa relay (E-CID); no handover, S11 or S6a |
 | E-SMLC | Python lab simulator | 9082 | LPP/LPPa simulator; synthetic responses, not a radio-connected E-SMLC |
@@ -36,8 +36,9 @@ talk over standard 3GPP interfaces only.
 ## Status, stated plainly
 
 The stack is a **signalling and data-layer testbed**, not yet a deployable core.
-There is no UE attach on the custom stack until the AMF gains an N2/SCTP listener,
-NAS, authentication, and the remaining registration procedures.
+There is no UE attach on the custom stack until the AMF gains NAS, authentication,
+and the remaining registration procedures. The new N2 listener has not yet been
+verified against an independent gNB.
 
 | Area | State |
 |---|---|
@@ -47,7 +48,7 @@ NAS, authentication, and the remaining registration procedures.
 | MAP/SCCP (`map_sccp/`) | Lab answering only; responses are hand-built byte strings, **not** ASN.1-conformant |
 | Diameter S6a/Cx (`diameter/`) | Lab answering only; no SLh, SLg or Sh |
 | PCF, SMF, UPF, CAMEL, OCS | Mixed: PCF has policy APIs; SMF/UPF cover partial PFCP control; UPF does not forward traffic; CAMEL/OCS are incomplete |
-| AMF / LMF | Thin SBI services; AMF has NG Setup APER codec only (no SCTP/NAS); no positioning engine |
+| AMF / LMF | Thin SBI services; AMF has NG Setup APER/SCTP only (no NAS); no positioning engine |
 | MME | SLg/LCS plus a lab S1AP/LPPa association; no complete NAS attach, S11, or S6a |
 | SGSN / SGW / PGW / GGSN | Not implemented |
 | E-SMLC | Lab simulator only; no measured positioning source |
@@ -95,7 +96,7 @@ tests.
 ├── udm/            # Tri-mode UDM/HSS/HLR reference service
 ├── udr/            # Nudr data repository with conditional writes
 ├── hss/            # S6a/MAP HSS face
-├── amf/            # AMF SBI proxy and NG Setup codec (no SCTP/NAS)
+├── amf/            # AMF SBI proxy and NG Setup over SCTP (no NAS)
 ├── mme/            # LTE MME with the LCS function
 ├── lmf/            # 5G LMF
 ├── esmlc/          # E-SMLC: LCS-AP, LPP, LPPa (new)

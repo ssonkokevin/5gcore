@@ -10,11 +10,13 @@ import socket
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from corelib import diameter as d  # noqa: E402
+from corelib import diameter as d, wire  # noqa: E402
+from lib.codecs import ngap as ngap_codec  # noqa: E402
 
 try:
     from fastapi.testclient import TestClient
@@ -222,14 +224,66 @@ class AMF(unittest.TestCase):
 
     def test_health_is_honest_about_n2(self):
         body = self.client.get("/health").json()
-        self.assertIn("NG Setup APER codec", body["n2_ngap"])
+        self.assertEqual(body["n2_sctp_listening"], self.mod._n2_server is not None)
         self.assertFalse(body["ue_attach"])
 
-    def test_n2_status_does_not_claim_a_live_sctp_listener(self):
+    def test_n2_status_reports_listener_state_and_ppid(self):
         body = self.client.get("/n2/status").json()
-        self.assertFalse(body["listening"])
+        self.assertEqual(body["enabled"], self.mod.N2_ENABLED)
         self.assertEqual(body["ngap_codec"], "APER")
-        self.assertIn("SCTP", body["reason"])
+        self.assertEqual(body["ppid"], 60)
+        if body["listening"]:
+            self.assertEqual(body["carrier"], wire.CARRIER_SCTP)
+            self.assertEqual(body["sctp_ppid"], 60)
+        else:
+            self.assertTrue(body["reason"])
+
+    def test_n2_listener_uses_sctp_and_ngap_ppid(self):
+        with mock.patch.object(self.mod, "N2_ENABLED", True), \
+                mock.patch.object(self.mod.wire, "sctp_available", return_value=True), \
+                mock.patch.object(self.mod.wire, "Server") as server_factory:
+            server, reason = self.mod._start_n2_server()
+
+        self.assertIsNone(reason)
+        self.assertIs(server, server_factory.return_value)
+        server_factory.assert_called_once_with(
+            self.mod.N2_HOST,
+            self.mod.N2_PORT,
+            self.mod.handle_n2_pdu,
+            name="amf-n2",
+            carrier=wire.CARRIER_SCTP,
+            sctp_ppid=60,
+        )
+        server.start.assert_called_once_with()
+
+    def test_ng_setup_request_is_dispatched_to_the_response_builder(self):
+        request = bytes.fromhex(
+            "00150025000003001b00080000f11000048d140066000d00000000010000f110"
+            "000000080015400140"
+        ).replace(b"\x00\xf1\x10", self.mod.AMF_NG_SETUP.plmn)
+        response = self.mod.handle_n2_pdu(request, None)
+        if response is None:
+            self.fail("NG Setup request did not produce a response")
+        message = ngap_codec.parse(response)
+        self.assertEqual(message.kind, ngap_codec.SUCCESSFUL)
+        self.assertEqual(message.name, "NGSetupResponse")
+
+    @unittest.skipUnless(wire.sctp_available(), "AF_SCTP is not available on this host")
+    def test_ng_setup_exchange_over_sctp(self):
+        status = self.client.get("/n2/status").json()
+        if not status["listening"]:
+            self.skipTest(status["reason"])
+        request = bytes.fromhex(
+            "00150025000003001b00080000f11000048d140066000d00000000010000f110"
+            "000000080015400140"
+        ).replace(b"\x00\xf1\x10", self.mod.AMF_NG_SETUP.plmn)
+        with wire.Connection.connect(
+                "127.0.0.1", self.mod.N2_PORT, carrier=wire.CARRIER_SCTP,
+                sctp_ppid=self.mod.NGAP_PPID) as connection:
+            response = connection.exchange(request, timeout=3.0)
+        message = ngap_codec.parse(response)
+        self.assertEqual(message.kind, ngap_codec.SUCCESSFUL)
+        self.assertEqual(message.name, "NGSetupResponse")
 
     def test_provide_loc_info_without_lmf(self):
         response = self.client.post(

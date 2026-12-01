@@ -12,11 +12,12 @@ import sys
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from corelib import sls  # noqa: E402
+from corelib import sls, wire  # noqa: E402
 
 
 def wait_until(predicate, seconds=2.0):
@@ -143,6 +144,28 @@ class CarrierSelection(unittest.TestCase):
     def test_tcp_is_the_default(self):
         server = sls.SlsServer("127.0.0.1", 0, lambda pdu, conn: None)
         self.assertEqual(server.carrier, sls.CARRIER_TCP)
+
+    def test_sctp_ppid_uses_the_kernel_default_send_parameter(self):
+        sock = Mock()
+        with patch.object(wire.socket, "IPPROTO_SCTP", 132, create=True):
+            wire._configure_sctp_ppid(sock, 60)
+
+        level, option, payload = sock.setsockopt.call_args.args
+        self.assertEqual((level, option), (132, wire.SCTP_DEFAULT_SEND_PARAM))
+        self.assertEqual(len(payload), wire._SCTP_SNDRCVINFO.size)
+        fields = wire._SCTP_SNDRCVINFO.unpack(payload)
+        self.assertEqual(fields[3], socket.htonl(60))
+
+    def test_sctp_ppid_cannot_be_set_on_the_tcp_carrier(self):
+        with self.assertRaises(wire.WireError):
+            wire.Server(
+                "127.0.0.1", 0, lambda pdu, conn: None,
+                carrier=wire.CARRIER_TCP, sctp_ppid=60,
+            )
+
+    def test_sctp_ppid_must_fit_the_unsigned_32_bit_field(self):
+        with self.assertRaises(wire.WireError):
+            wire._configure_sctp_ppid(Mock(), 1 << 32)
 
 
 if __name__ == "__main__":

@@ -21,6 +21,7 @@
 #   8006  custom-udr ${UDR_HOST_PORT}
 #   8081  oam ${OAM_HOST_PORT}                8001  custom-amf http ${AMF_HOST_PORT}
 #   8003  custom-lmf ${LMF_HOST_PORT}         8075  custom-mme http ${MME_HTTP_HOST_PORT}
+#   38412 custom-amf N2/sctp ${AMF_N2_HOST_PORT}
 #   3875  custom-mme SLg ${MME_SLG_HOST_PORT} 8090  hss ${HSS_HOST_PORT}
 #   9082  esmlc-sim SLs ${ESMLC_SLS_HOST_PORT}
 #   3001  oam-frontend ${OAM_FRONTEND_PORT}
@@ -31,8 +32,8 @@
 #   42050 custom-upf mgmt ${UPF_MGMT_HOST_PORT}
 #   9090  prometheus ${PROMETHEUS_HOST_PORT}  3000  grafana ${GRAFANA_HOST_PORT}
 #
-# free5gc profile host ports are moved to the 18xxx range so that a future custom
-# AMF NGAP listener can claim 38412 without a collision: 18000 nrf, 18080/38413 amf, 18081/18085 smf,
+# free5gc profile host ports are moved to the 18xxx range so custom AMF N2 can
+# claim 38412 without a collision: 18000 nrf, 18080/38413 amf, 18081/18085 smf,
 # 18152/18086 upf, 18082 ausf, 18083 udm, 18084 pcf, 18087 chf, 27017 mongo
 # (F5G_*_HOST_PORT and MONGO_HOST_PORT).
 #
@@ -968,6 +969,9 @@ services:
     environment:
       - AMF_HOST=0.0.0.0
       - AMF_PORT=8001
+      - AMF_N2_HOST=0.0.0.0
+      - AMF_N2_PORT=38412
+      - AMF_N2_ENABLED=${AMF_N2_ENABLED:-true}
       - AMF_PUBLIC_HOST=${AMF_PUBLIC_HOST:-amf.core.local}
       - AMF_IPV4=${AMF_IPV4:-}
       - AMF_LMF_TIMEOUT=${AMF_LMF_TIMEOUT:-5}
@@ -990,6 +994,7 @@ services:
       - ./lib:/app/lib:ro
     ports:
       - "${AMF_HOST_PORT:-8001}:8001/tcp"
+      - "${AMF_N2_HOST_PORT:-38412}:38412/sctp"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8001/health',timeout=2)"]
       interval: 15s
