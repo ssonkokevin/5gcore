@@ -54,6 +54,12 @@ class TestStaticContracts(unittest.TestCase):
             self.assertTrue((context / source).exists(), f"missing PCF build input: {source}")
             self.assertIn(f"COPY {source}", dockerfile.read_text(encoding="utf-8"))
 
+    def test_dra_dockerfile_omits_unused_unavailable_dependency(self):
+        dockerfile = (ROOT / "docker" / "dra" / "Dockerfile").read_text(encoding="utf-8")
+        source = "\n".join(path.read_text(encoding="utf-8") for path in (ROOT / "dra" / "src").glob("*.py"))
+        self.assertNotIn("asyncio-diameter", dockerfile)
+        self.assertNotIn("asyncio_diameter", source)
+
     def test_free5gc_ports_leave_38412_free(self):
         services = load_compose()["services"]
         for name, svc in services.items():

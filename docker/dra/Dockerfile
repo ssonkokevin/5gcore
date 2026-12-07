@@ -13,7 +13,6 @@ RUN pip install --no-cache-dir \
     redis==5.0.1 \
     aiofiles==23.2.1 \
     python-dotenv==1.0.0 \
-    asyncio-diameter==0.3.0 \
     aiomysql==0.1.1 \
     pyyaml==6.0.1
 
