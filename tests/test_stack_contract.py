@@ -64,6 +64,10 @@ class TestStaticContracts(unittest.TestCase):
         script = (ROOT / "scripts" / "bootstrap.sh").read_bytes()
         self.assertNotIn(b"\r\n", script)
 
+    def test_space_delimited_stp_remote_points_are_shell_quoted(self):
+        env_example = ENV_EXAMPLE.read_text(encoding="utf-8")
+        self.assertRegex(env_example, r'(?m)^STP_REMOTE_PCS="[^"]+"\s*$')
+
     def test_free5gc_ports_leave_38412_free(self):
         services = load_compose()["services"]
         for name, svc in services.items():
