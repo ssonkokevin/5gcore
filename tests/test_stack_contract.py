@@ -44,6 +44,16 @@ class TestStaticContracts(unittest.TestCase):
             env = services[name]["environment"]
             self.assertIn("NRF_ADDR=custom-nrf", env, f"{name} points at the wrong NRF")
 
+    def test_pcf_dockerfile_sources_match_repository_build_context(self):
+        build = load_compose()["services"]["custom-pcf"]["build"]
+        context = (ROOT / build["context"]).resolve()
+        dockerfile = context / build["dockerfile"]
+        source_paths = ("pcf/requirements.txt", "pcf/src", "pcf/config")
+
+        for source in source_paths:
+            self.assertTrue((context / source).exists(), f"missing PCF build input: {source}")
+            self.assertIn(f"COPY {source}", dockerfile.read_text(encoding="utf-8"))
+
     def test_free5gc_ports_leave_38412_free(self):
         services = load_compose()["services"]
         for name, svc in services.items():
