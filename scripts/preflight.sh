@@ -7,7 +7,7 @@
 #
 # Checks: RAM, disk, every published host port from docker-compose.yml (with
 # .env overrides), SCTP kernel support, Docker/Compose versions, hugepages,
-# and overlap with the 172.20.0.0/16 core network.
+# and overlap with the configurable CORE_SUBNET network.
 
 set -uo pipefail
 
@@ -18,6 +18,8 @@ ENV_FILE="$ROOT/.env"
 STRICT=0
 [[ "${1:-}" == "--strict" ]] && STRICT=1
 
+port_re='\$\{LAB_BIND_IP:-127\.0\.0\.1\}:\$\{([A-Za-z0-9_]+_PORT):-([0-9]+)\}:([0-9]+)(/([a-z]+))?'
+
 errors=0
 warnings=0
 
@@ -25,6 +27,29 @@ ok()   { printf 'OK    %s\n' "$*"; }
 warn() { printf 'WARN  %s\n' "$*"; warnings=$((warnings + 1)); }
 fail() { printf 'FAIL  %s\n' "$*"; errors=$((errors + 1)); }
 info() { printf 'INFO  %s\n' "$*"; }
+
+port_is_listening() {
+  local sockets="$1"
+  local port="$2"
+  printf '%s\n' "$sockets" | grep -Eq "[:.]${port}[[:space:]]"
+}
+
+if [[ "${1:-}" == "--self-test-port-conflict" ]]; then
+  test_mapping='      - "${LAB_BIND_IP:-127.0.0.1}:${PREFLIGHT_TEST_PORT:-18443}:18443/udp"'
+  if [[ "$test_mapping" =~ $port_re ]]; then
+    test_var="${BASH_REMATCH[1]}"
+    test_port="${BASH_REMATCH[2]}"
+    test_proto="${BASH_REMATCH[5]:-tcp}"
+    test_sockets='UNCONN 0 0 127.0.0.1:18443 0.0.0.0:*'
+    if [[ "$test_var" == "PREFLIGHT_TEST_PORT" && "$test_port" == "18443" && "$test_proto" == "udp" ]] &&
+      port_is_listening "$test_sockets" "$test_port"; then
+      echo "PASS: detected occupied ${test_port}/${test_proto} from an IP-prefixed mapping"
+      exit 0
+    fi
+  fi
+  echo "FAIL: IP-prefixed mapping conflict self-test failed"
+  exit 1
+fi
 
 [[ -f "$COMPOSE" ]] || { echo "FAIL  not found: $COMPOSE"; exit 1; }
 
@@ -107,20 +132,8 @@ hp_free=$(awk '/HugePages_Free/ {print $2}' /proc/meminfo 2>/dev/null)
 info "hugepages total=${hp_total:-0} free=${hp_free:-0}; DPDK stage 2 (WP6) typically wants 2 x 1 GB pages"
 
 # --------------------------------------------------------------------------
-# Network overlap
+# Compose overrides used by the network and port checks
 # --------------------------------------------------------------------------
-echo "== Network =="
-if ip route 2>/dev/null | grep -Eq '^172\.20\.'; then
-  fail "a host route already covers 172.20.0.0/16; change the core-net subnet in docker-compose.yml"
-else
-  ok "172.20.0.0/16 is free for core-net"
-fi
-
-# --------------------------------------------------------------------------
-# Published host ports
-# --------------------------------------------------------------------------
-echo "== Published host ports =="
-
 declare -A envmap=()
 if [[ -f "$ENV_FILE" ]]; then
   while IFS='=' read -r key value; do
@@ -135,13 +148,73 @@ else
   info "no .env; using docker-compose.yml defaults (copy .env.example first)"
 fi
 
+# --------------------------------------------------------------------------
+# Network overlap
+# --------------------------------------------------------------------------
+echo "== Network =="
+core_subnet="${envmap[CORE_SUBNET]:-172.30.0.0/16}"
+if ! command -v ip >/dev/null 2>&1; then
+  fail "ip command missing; cannot check CORE_SUBNET overlap"
+elif ! command -v python3 >/dev/null 2>&1; then
+  fail "python3 missing; cannot check CORE_SUBNET overlap"
+else
+  route_status=$(ip -o route 2>/dev/null | python3 -c '
+import ipaddress
+import sys
+
+try:
+    core_network = ipaddress.ip_network(sys.argv[1], strict=False)
+except ValueError as exc:
+    print("INVALID " + str(exc))
+    raise SystemExit(0)
+
+for line in sys.stdin:
+    destination = line.split()[0]
+    if destination == "default":
+        continue
+    try:
+        route = ipaddress.ip_network(destination, strict=False)
+    except ValueError:
+        continue
+    if core_network.overlaps(route):
+        print("OVERLAP " + destination)
+        break
+else:
+    print("CLEAR")
+' "$core_subnet" 2>/dev/null)
+  case "$route_status" in
+    CLEAR)
+      ok "$core_subnet is free for core-net"
+      ;;
+    OVERLAP\ *)
+      fail "host route ${route_status#OVERLAP } overlaps $core_subnet; change CORE_SUBNET in .env"
+      ;;
+    INVALID\ *)
+      fail "invalid CORE_SUBNET '$core_subnet': ${route_status#INVALID }"
+      ;;
+    *)
+      fail "could not check overlap for CORE_SUBNET '$core_subnet'"
+      ;;
+  esac
+fi
+
+# --------------------------------------------------------------------------
+# Published host ports
+# --------------------------------------------------------------------------
+echo "== Published host ports =="
+lab_bind_ip="${envmap[LAB_BIND_IP]:-127.0.0.1}"
+if [[ "$lab_bind_ip" == "0.0.0.0" || "$lab_bind_ip" == "::" || "$lab_bind_ip" == "ALL" ]]; then
+  fail "LAB_BIND_IP must be loopback or the confirmed isolated lab NIC address, not $lab_bind_ip"
+else
+  ok "published ports bind to $lab_bind_ip"
+fi
+
 # ss output once: every listening TCP/UDP socket.
 ss_out=$(ss -H -lntu 2>/dev/null || true)
 if [[ -z "$ss_out" ]]; then
   warn "ss produced no output; port checks skipped"
 fi
 
-port_re='\$\{([A-Za-z0-9_]+):-([0-9]+)\}:([0-9]+)(/([a-z]+))?'
 seen_ports=()
 
 while IFS= read -r line; do
@@ -160,7 +233,7 @@ while IFS= read -r line; do
     continue
   fi
 
-  if printf '%s\n' "$ss_out" | grep -Eq "[:.]${port}[[:space:]]"; then
+  if port_is_listening "$ss_out" "$port"; then
     owner=$(printf '%s\n' "$ss_out" | grep -E "[:.]${port}[[:space:]]" | head -n1 | awk '{print $NF}')
     if [[ $STRICT -eq 1 ]]; then
       fail "host port ${port}/${proto} already in use (${owner:-unknown}); set ${var} in .env"
@@ -168,18 +241,28 @@ while IFS= read -r line; do
       warn "host port ${port}/${proto} already in use (${owner:-unknown}); set ${var} in .env"
     fi
   fi
-done < <(grep -E '^[[:space:]]+- "\$\{[A-Za-z0-9_]+_PORT:-[0-9]+\}:[0-9]+' "$COMPOSE")
+done < <(grep -E '^[[:space:]]+- "\$\{LAB_BIND_IP:-127\.0\.0\.1\}:\$\{[A-Za-z0-9_]+_PORT:-[0-9]+\}:[0-9]+' "$COMPOSE")
 
 # Every published port must be a variable, otherwise .env cannot move it.
-hardcoded=$(grep -nE '^[[:space:]]+- "[0-9]+:[0-9]+' "$COMPOSE" || true)
+hardcoded=$(grep -nE '^[[:space:]]+- "([0-9]+:|[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]+:)' "$COMPOSE" || true)
 if [[ -n "$hardcoded" ]]; then
   fail "hard-coded host port(s) remain in docker-compose.yml:"
   printf '%s\n' "$hardcoded"
 else
-  ok "all published ports are ${VAR:-default} variables"
+  ok "all published host ports use variables"
 fi
 
-ok "${#seen_ports[@]} host ports checked"
+expected_ports=$(awk '
+  /^[[:space:]]+ports:[[:space:]]*$/ { in_ports=1; next }
+  in_ports && /^[[:space:]]+[[:alnum:]_-]+:/ { in_ports=0 }
+  in_ports && /^[[:space:]]+- / { count++ }
+  END { print count+0 }
+' "$COMPOSE")
+if [[ "${#seen_ports[@]}" -ne "$expected_ports" ]]; then
+  fail "parsed ${#seen_ports[@]} of $expected_ports published port mappings; check the mapping format"
+else
+  ok "$expected_ports published port mappings checked"
+fi
 
 echo
 echo "${errors} error(s), ${warnings} warning(s)"

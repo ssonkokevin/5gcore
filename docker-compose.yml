@@ -57,7 +57,7 @@ services:
       - core-db-data:/var/lib/mysql
       - ./database:/docker-entrypoint-initdb.d:ro
     ports:
-      - "${DB_HOST_PORT:-3306}:3306"
+      - "${LAB_BIND_IP:-127.0.0.1}:${DB_HOST_PORT:-3306}:3306"
     healthcheck:
       test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-p${DB_ROOT_PASSWORD:-change-me}"]
       interval: 10s
@@ -81,7 +81,7 @@ services:
       - ./database/hssdbInitial.sql:/docker-entrypoint-initdb.d/01_hssdbInitial.sql:ro
       - ./database/eps_udr.sql:/docker-entrypoint-initdb.d/02_eps_udr.sql:ro
     ports:
-      - "${HSSDB_HOST_PORT:-3307}:3306"
+      - "${LAB_BIND_IP:-127.0.0.1}:${HSSDB_HOST_PORT:-3307}:3306"
     healthcheck:
       test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-p${DB_ROOT_PASSWORD:-change-me}"]
       interval: 10s
@@ -99,7 +99,7 @@ services:
     volumes:
       - core-redis-data:/data
     ports:
-      - "${REDIS_HOST_PORT:-6379}:6379"
+      - "${LAB_BIND_IP:-127.0.0.1}:${REDIS_HOST_PORT:-6379}:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD:-change-me}", "ping"]
       interval: 10s
@@ -132,7 +132,7 @@ services:
       - ./nrf/config:/app/config:ro
       - ./nrf/src:/app/src
     ports:
-      - "${NRF_HOST_PORT:-8000}:8000/tcp"
+      - "${LAB_BIND_IP:-127.0.0.1}:${NRF_HOST_PORT:-8000}:8000/tcp"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/health',timeout=2)"]
       interval: 10s
@@ -175,8 +175,8 @@ services:
       - ./stp/config:/etc/osmocom/stp:ro
       - ./stp/scripts:/usr/local/bin/stp-scripts:ro
     ports:
-      - "${STP_HOST_PORT:-2905}:2905/sctp"
-      - "${STP_HOST_PORT:-2905}:2905/udp"
+      - "${LAB_BIND_IP:-127.0.0.1}:${STP_HOST_PORT:-2905}:2905/sctp"
+      - "${LAB_BIND_IP:-127.0.0.1}:${STP_HOST_PORT:-2905}:2905/udp"
     command: ["/usr/local/bin/stp-entrypoint.sh"]
     networks:
       - core-net
@@ -216,8 +216,8 @@ services:
       - ./dra/config:/app/config:ro
       - ./dra/src:/app/src
     ports:
-      - "${DRA_HOST_PORT:-3868}:3868/tcp"
-      - "${DRA_HOST_PORT:-3868}:3868/sctp"
+      - "${LAB_BIND_IP:-127.0.0.1}:${DRA_HOST_PORT:-3868}:3868/tcp"
+      - "${LAB_BIND_IP:-127.0.0.1}:${DRA_HOST_PORT:-3868}:3868/sctp"
     command: ["python", "/app/src/dra_engine.py"]
     networks:
       - core-net
@@ -245,8 +245,8 @@ services:
       - DB_NAME=hssdb
       - LOG_LEVEL=${LOG_LEVEL:-info}
     ports:
-      - "${DIAMETER_HOST_PORT:-3880}:3868/tcp"
-      - "${DIAMETER_HOST_PORT:-3880}:3868/sctp"
+      - "${LAB_BIND_IP:-127.0.0.1}:${DIAMETER_HOST_PORT:-3880}:3868/tcp"
+      - "${LAB_BIND_IP:-127.0.0.1}:${DIAMETER_HOST_PORT:-3880}:3868/sctp"
     command: ["python", "/app/src/diameter_server.py"]
     networks:
       - core-net
@@ -272,8 +272,8 @@ services:
       - DB_NAME=hssdb
       - LOG_LEVEL=${LOG_LEVEL:-info}
     ports:
-      - "${MAP_HOST_PORT:-2906}:2905/tcp"
-      - "${MAP_HOST_PORT:-2906}:2905/udp"
+      - "${LAB_BIND_IP:-127.0.0.1}:${MAP_HOST_PORT:-2906}:2905/tcp"
+      - "${LAB_BIND_IP:-127.0.0.1}:${MAP_HOST_PORT:-2906}:2905/udp"
     command: ["python", "/app/src/map_sccp_server.py"]
     networks:
       - core-net
@@ -304,8 +304,8 @@ services:
       - REDIS_PASSWORD=${REDIS_PASSWORD:-change-me}
       - LOG_LEVEL=${LOG_LEVEL:-info}
     ports:
-      - "${CAMEL_HOST_PORT:-2907}:2906/tcp"
-      - "${CAMEL_HOST_PORT:-2907}:2906/sctp"
+      - "${LAB_BIND_IP:-127.0.0.1}:${CAMEL_HOST_PORT:-2907}:2906/tcp"
+      - "${LAB_BIND_IP:-127.0.0.1}:${CAMEL_HOST_PORT:-2907}:2906/sctp"
     command: ["python", "/app/src/camel_engine.py"]
     networks:
       - core-net
@@ -327,8 +327,8 @@ services:
       - OCS_SESSION_TIMEOUT=${OCS_SESSION_TIMEOUT:-300}
       - LOG_LEVEL=${LOG_LEVEL:-info}
     ports:
-      - "${OCS_HOST_PORT:-3870}:3869/tcp"
-      - "${OCS_HOST_PORT:-3870}:3869/sctp"
+      - "${LAB_BIND_IP:-127.0.0.1}:${OCS_HOST_PORT:-3870}:3869/tcp"
+      - "${LAB_BIND_IP:-127.0.0.1}:${OCS_HOST_PORT:-3870}:3869/sctp"
     command: ["python", "/app/src/ocs_client.py"]
     networks:
       - core-net
@@ -362,8 +362,8 @@ services:
       - ./scp/src:/app/src
       - ./scp/config:/app/config:ro
     ports:
-      - "${SCP_HOST_PORT:-3871}:3869/tcp"
-      - "${SCP_SCTP_HOST_PORT:-2908}:2905/sctp"
+      - "${LAB_BIND_IP:-127.0.0.1}:${SCP_HOST_PORT:-3871}:3869/tcp"
+      - "${LAB_BIND_IP:-127.0.0.1}:${SCP_SCTP_HOST_PORT:-2908}:2905/sctp"
     command: ["python", "/app/src/scp_engine.py"]
     networks:
       - core-net
@@ -412,7 +412,7 @@ services:
     volumes:
       - ./hss/config:/app/config:ro
     ports:
-      - "${HSS_HOST_PORT:-8090}:8090/tcp"
+      - "${LAB_BIND_IP:-127.0.0.1}:${HSS_HOST_PORT:-8090}:8090/tcp"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8090/health',timeout=2)"]
       interval: 15s
@@ -451,7 +451,7 @@ services:
       - ./udr/src:/app/src
       - ./corelib:/app/corelib:ro
     ports:
-      - "${UDR_HOST_PORT:-8006}:8006/tcp"
+      - "${LAB_BIND_IP:-127.0.0.1}:${UDR_HOST_PORT:-8006}:8006/tcp"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8006/health',timeout=2)"]
       interval: 15s
@@ -506,7 +506,7 @@ services:
       - ./udm/src:/app/src
       - ./udm/config:/app/config:ro
     ports:
-      - "${CUSTOM_UDM_HOST_PORT:-8007}:8080/tcp"
+      - "${LAB_BIND_IP:-127.0.0.1}:${CUSTOM_UDM_HOST_PORT:-8007}:8080/tcp"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/health',timeout=2)"]
       interval: 15s
@@ -551,9 +551,9 @@ services:
       - ./pcf/config:/app/config:ro
       - ./pcf/src:/app/src
     ports:
-      - "${PCF_HOST_PORT:-8004}:7777/tcp"
-      - "${PCF_GX_HOST_PORT:-3873}:3870/tcp"
-      - "${PCF_GY_HOST_PORT:-3874}:3871/tcp"
+      - "${LAB_BIND_IP:-127.0.0.1}:${PCF_HOST_PORT:-8004}:7777/tcp"
+      - "${LAB_BIND_IP:-127.0.0.1}:${PCF_GX_HOST_PORT:-3873}:3870/tcp"
+      - "${LAB_BIND_IP:-127.0.0.1}:${PCF_GY_HOST_PORT:-3874}:3871/tcp"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:7777/health',timeout=2)"]
       interval: 15s
@@ -592,8 +592,8 @@ services:
       - ./smf/config:/app/config:ro
       - ./smf/src:/app/src
     ports:
-      - "${SMF_HOST_PORT:-8002}:7777/tcp"
-      - "${SMF_PFCP_HOST_PORT:-8806}:8805/udp"
+      - "${LAB_BIND_IP:-127.0.0.1}:${SMF_HOST_PORT:-8002}:7777/tcp"
+      - "${LAB_BIND_IP:-127.0.0.1}:${SMF_PFCP_HOST_PORT:-8806}:8805/udp"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:7777/health',timeout=2)"]
       interval: 15s
@@ -626,9 +626,9 @@ services:
       - ./upf/config:/app/config:ro
       - ./upf/src:/app/src
     ports:
-      - "${UPF_GTPU_HOST_PORT:-2152}:2152/udp"
-      - "${UPF_PFCP_HOST_PORT:-8805}:8805/udp"
-      - "${UPF_MGMT_HOST_PORT:-42050}:42050/tcp"
+      - "${LAB_BIND_IP:-127.0.0.1}:${UPF_GTPU_HOST_PORT:-2152}:2152/udp"
+      - "${LAB_BIND_IP:-127.0.0.1}:${UPF_PFCP_HOST_PORT:-8805}:8805/udp"
+      - "${LAB_BIND_IP:-127.0.0.1}:${UPF_MGMT_HOST_PORT:-42050}:42050/tcp"
     command: ["python3", "/app/src/upf_server.py"]
     networks:
       - core-net
@@ -677,7 +677,7 @@ services:
     volumes:
       - ./oam:/app:ro
     ports:
-      - "${OAM_HOST_PORT:-8081}:8081/tcp"
+      - "${LAB_BIND_IP:-127.0.0.1}:${OAM_HOST_PORT:-8081}:8081/tcp"
     command: ["python", "/app/manage.py", "runserver", "0.0.0.0:8081"]
     networks:
       - core-net
@@ -694,7 +694,7 @@ services:
     environment:
       - VITE_API_BASE_URL=/api
     ports:
-      - "${OAM_FRONTEND_PORT:-3001}:80/tcp"
+      - "${LAB_BIND_IP:-127.0.0.1}:${OAM_FRONTEND_PORT:-3001}:80/tcp"
     networks:
       - core-net
 
@@ -705,7 +705,7 @@ services:
     volumes:
       - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
     ports:
-      - "${PROMETHEUS_HOST_PORT:-9090}:9090/tcp"
+      - "${LAB_BIND_IP:-127.0.0.1}:${PROMETHEUS_HOST_PORT:-9090}:9090/tcp"
     networks:
       - core-net
 
@@ -718,7 +718,7 @@ services:
     volumes:
       - core-grafana-data:/var/lib/grafana
     ports:
-      - "${GRAFANA_HOST_PORT:-3000}:3000/tcp"
+      - "${LAB_BIND_IP:-127.0.0.1}:${GRAFANA_HOST_PORT:-3000}:3000/tcp"
     networks:
       - core-net
 
@@ -734,7 +734,7 @@ services:
     volumes:
       - core-mongo-data:/data/db
     ports:
-      - "${MONGO_HOST_PORT:-27017}:27017"
+      - "${LAB_BIND_IP:-127.0.0.1}:${MONGO_HOST_PORT:-27017}:27017"
     healthcheck:
       test: ["CMD", "mongosh", "--eval", "db.runCommand({ping:1})"]
       interval: 10s
@@ -753,7 +753,7 @@ services:
       - NRF_PORT=8000
       - DB_URI=mongodb://mongo:27017
     ports:
-      - "${F5G_NRF_HOST_PORT:-18000}:8000/tcp"
+      - "${LAB_BIND_IP:-127.0.0.1}:${F5G_NRF_HOST_PORT:-18000}:8000/tcp"
     healthcheck:
       test: ["CMD", "wget", "-q", "--spider", "http://localhost:8000/nnrf-nfm/v1/nf-instances"]
       interval: 10s
@@ -790,8 +790,8 @@ services:
       - N2_INTERFACE_GNB_ADDR=gnb
       - N2_INTERFACE_GNB_PORT=38412
     ports:
-      - "${F5G_AMF_HOST_PORT:-18080}:80/tcp"
-      - "${F5G_AMF_N2_HOST_PORT:-38413}:38412/sctp"
+      - "${LAB_BIND_IP:-127.0.0.1}:${F5G_AMF_HOST_PORT:-18080}:80/tcp"
+      - "${LAB_BIND_IP:-127.0.0.1}:${F5G_AMF_N2_HOST_PORT:-38413}:38412/sctp"
     healthcheck:
       test: ["CMD", "wget", "-q", "--spider", "http://localhost:80"]
       interval: 10s
@@ -819,8 +819,8 @@ services:
       - DNS_SECONDARY=${DNS_SECONDARY:-8.8.4.4}
       - SUBNET_POOL=${SUBNET_POOL:-10.60.0.0/16}
     ports:
-      - "${F5G_SMF_HOST_PORT:-18081}:80/tcp"
-      - "${F5G_SMF_PFCP_HOST_PORT:-18085}:8805/udp"
+      - "${LAB_BIND_IP:-127.0.0.1}:${F5G_SMF_HOST_PORT:-18081}:80/tcp"
+      - "${LAB_BIND_IP:-127.0.0.1}:${F5G_SMF_PFCP_HOST_PORT:-18085}:8805/udp"
     healthcheck:
       test: ["CMD", "wget", "-q", "--spider", "http://localhost:80"]
       interval: 10s
@@ -849,8 +849,8 @@ services:
       - N4_INTERFACE_SMF_ADDR=smf
       - N4_INTERFACE_SMF_PORT=8805
     ports:
-      - "${F5G_UPF_GTPU_HOST_PORT:-18152}:2152/udp"
-      - "${F5G_UPF_PFCP_HOST_PORT:-18086}:8805/udp"
+      - "${LAB_BIND_IP:-127.0.0.1}:${F5G_UPF_GTPU_HOST_PORT:-18152}:2152/udp"
+      - "${LAB_BIND_IP:-127.0.0.1}:${F5G_UPF_PFCP_HOST_PORT:-18086}:8805/udp"
     networks:
       - core-net
     depends_on:
@@ -868,7 +868,7 @@ services:
       - NRF_ADDR=nrf
       - NRF_PORT=8000
     ports:
-      - "${F5G_AUSF_HOST_PORT:-18082}:80/tcp"
+      - "${LAB_BIND_IP:-127.0.0.1}:${F5G_AUSF_HOST_PORT:-18082}:80/tcp"
     healthcheck:
       test: ["CMD", "wget", "-q", "--spider", "http://localhost:80"]
       interval: 10s
@@ -892,7 +892,7 @@ services:
       - NRF_PORT=8000
       - DB_URI=mongodb://mongo:27017
     ports:
-      - "${F5G_UDM_HOST_PORT:-18083}:80/tcp"
+      - "${LAB_BIND_IP:-127.0.0.1}:${F5G_UDM_HOST_PORT:-18083}:80/tcp"
     healthcheck:
       test: ["CMD", "wget", "-q", "--spider", "http://localhost:80"]
       interval: 10s
@@ -917,7 +917,7 @@ services:
       - NRF_ADDR=nrf
       - NRF_PORT=8000
     ports:
-      - "${F5G_PCF_HOST_PORT:-18084}:80/tcp"
+      - "${LAB_BIND_IP:-127.0.0.1}:${F5G_PCF_HOST_PORT:-18084}:80/tcp"
     healthcheck:
       test: ["CMD", "wget", "-q", "--spider", "http://localhost:80"]
       interval: 10s
@@ -940,7 +940,7 @@ services:
       - NRF_ADDR=nrf
       - NRF_PORT=8000
     ports:
-      - "${F5G_CHF_HOST_PORT:-18087}:80/tcp"
+      - "${LAB_BIND_IP:-127.0.0.1}:${F5G_CHF_HOST_PORT:-18087}:80/tcp"
     healthcheck:
       test: ["CMD", "wget", "-q", "--spider", "http://localhost:80"]
       interval: 10s
@@ -993,8 +993,8 @@ services:
       - ./corelib:/app/corelib:ro
       - ./lib:/app/lib:ro
     ports:
-      - "${AMF_HOST_PORT:-8001}:8001/tcp"
-      - "${AMF_N2_HOST_PORT:-38412}:38412/sctp"
+      - "${LAB_BIND_IP:-127.0.0.1}:${AMF_HOST_PORT:-8001}:8001/tcp"
+      - "${LAB_BIND_IP:-127.0.0.1}:${AMF_N2_HOST_PORT:-38412}:38412/sctp"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8001/health',timeout=2)"]
       interval: 15s
@@ -1030,7 +1030,7 @@ services:
       - ./lmf/src:/app/src
       - ./corelib:/app/corelib:ro
     ports:
-      - "${LMF_HOST_PORT:-8003}:8003/tcp"
+      - "${LAB_BIND_IP:-127.0.0.1}:${LMF_HOST_PORT:-8003}:8003/tcp"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8003/health',timeout=2)"]
       interval: 15s
@@ -1070,8 +1070,8 @@ services:
     depends_on:
       - esmlc-sim
     ports:
-      - "${MME_SLG_HOST_PORT:-3875}:3875/tcp"
-      - "${MME_HTTP_HOST_PORT:-8075}:8075/tcp"
+      - "${LAB_BIND_IP:-127.0.0.1}:${MME_SLG_HOST_PORT:-3875}:3875/tcp"
+      - "${LAB_BIND_IP:-127.0.0.1}:${MME_HTTP_HOST_PORT:-8075}:8075/tcp"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8075/health',timeout=2)"]
       interval: 15s
@@ -1102,7 +1102,7 @@ services:
     volumes:
       - ./esmlc/config:/app/esmlc/config:ro
     ports:
-      - "${ESMLC_SLS_HOST_PORT:-9082}:9082/tcp"
+      - "${LAB_BIND_IP:-127.0.0.1}:${ESMLC_SLS_HOST_PORT:-9082}:9082/tcp"
     healthcheck:
       test: ["CMD", "python", "-c", "import socket;socket.create_connection(('127.0.0.1',9082),2)"]
       interval: 15s
@@ -1118,7 +1118,7 @@ networks:
     driver: bridge
     ipam:
       config:
-        - subnet: 172.20.0.0/16
+        - subnet: "${CORE_SUBNET:-172.30.0.0/16}"
 
 volumes:
   core-db-data:

@@ -38,9 +38,10 @@ interconnect, or user-plane traffic through the custom UPF/PGW/GGSN.
 
 Use a dedicated Linux VM/server and an isolated lab network. Do not connect
 this testbed to a public mobile network, production operator signaling, or
-subscriber data. Use only test identities and private lab PLMN values. Restrict
-published ports to the lab network/firewall; do not expose the compose stack
-to the public Internet.
+subscriber data. Use only test identities and private lab PLMN values. Compose
+published ports bind to `127.0.0.1` by default. Set `LAB_BIND_IP` to the
+confirmed isolated lab NIC address only when that NIC exists; never use
+`0.0.0.0` or expose the compose stack to the public Internet.
 
 Required:
 
@@ -48,7 +49,8 @@ Required:
 - Python 3.12 for the repository test suite.
 - At least 3 GB currently available RAM and 10 GB free disk; more is needed
   when building images.
-- A non-overlapping route for the compose network `172.20.0.0/16`.
+- A non-overlapping route for the configurable compose network `CORE_SUBNET`
+  (default `172.30.0.0/16`).
 - SCTP kernel support for the custom AMF N2 listener and SIGTRAN/STP checks.
   Load it with `sudo modprobe sctp` if available. The custom MME S1 path is
   still a lab TCP carrier, not a production SCTP S1 interface.
@@ -93,6 +95,8 @@ different values. Resolve host-port conflicts by changing the documented
 ```bash
 sudo modprobe sctp
 ./scripts/preflight.sh --strict
+# Optional parser regression check (uses a synthetic socket; does not bind a port):
+bash scripts/preflight.sh --self-test-port-conflict
 docker compose config --quiet
 ```
 

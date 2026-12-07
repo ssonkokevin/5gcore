@@ -50,7 +50,12 @@ class TestStaticContracts(unittest.TestCase):
             if "free5gc" not in (svc.get("profiles") or []):
                 continue
             for entry in svc.get("ports", []) or []:
-                self.assertFalse(str(entry).startswith("38412:"), f"{name} still claims host port 38412")
+                match = re.match(
+                    r"\$\{LAB_BIND_IP:-127\.0\.0\.1\}:\$\{[A-Za-z_][A-Za-z0-9_]*_PORT:-(\d+)\}:",
+                    str(entry),
+                )
+                self.assertIsNotNone(match, f"{name} has an invalid published port: {entry}")
+                self.assertNotEqual(match.group(1), "38412", f"{name} still claims host port 38412")
 
     def test_every_compose_variable_is_documented(self):
         text = COMPOSE.read_text(encoding="utf-8")
@@ -64,9 +69,20 @@ class TestStaticContracts(unittest.TestCase):
         hard = []
         for name, svc in services.items():
             for entry in svc.get("ports", []) or []:
-                if not str(entry).strip('"').startswith("${"):
+                if not re.fullmatch(
+                    r"\$\{LAB_BIND_IP:-127\.0\.0\.1\}:\$\{[A-Za-z_][A-Za-z0-9_]*_PORT:-\d+\}:\d+(?:/(?:tcp|udp|sctp))?",
+                    str(entry),
+                ):
                     hard.append(f"{name}: {entry}")
-        self.assertEqual(hard, [], "host ports must be ${X_HOST_PORT:-default}")
+        self.assertEqual(
+            hard,
+            [],
+            "published ports must bind through LAB_BIND_IP and use a documented host-port variable",
+        )
+
+    def test_core_subnet_is_configurable_and_uses_lab_default(self):
+        subnet = load_compose()["networks"]["core-net"]["ipam"]["config"][0]["subnet"]
+        self.assertEqual(subnet, "${CORE_SUBNET:-172.30.0.0/16}")
 
     def test_host_port_override_does_not_move_the_container_listener(self):
         services = load_compose()["services"]
@@ -131,7 +147,10 @@ class TestStaticContracts(unittest.TestCase):
     def test_custom_amf_publishes_the_n2_sctp_port(self):
         services = load_compose()["services"]
         ports = [str(p) for p in services["custom-amf"].get("ports", [])]
-        self.assertIn("${AMF_N2_HOST_PORT:-38412}:38412/sctp", ports)
+        self.assertIn(
+            "${LAB_BIND_IP:-127.0.0.1}:${AMF_N2_HOST_PORT:-38412}:38412/sctp",
+            ports,
+        )
 
     def test_mme_is_slg_only(self):
         services = load_compose()["services"]
@@ -155,7 +174,10 @@ class TestStaticContracts(unittest.TestCase):
         services = load_compose()["services"]
         udr = services["custom-udr"]
         self.assertIn("UDR_PORT=8006", udr["environment"])
-        self.assertEqual(udr["ports"], ["${UDR_HOST_PORT:-8006}:8006/tcp"])
+        self.assertEqual(
+            udr["ports"],
+            ["${LAB_BIND_IP:-127.0.0.1}:${UDR_HOST_PORT:-8006}:8006/tcp"],
+        )
         self.assertIn("healthcheck", udr)
         self.assertIn("NRF_ADDR=custom-nrf", udr["environment"])
         self.assertTrue((ROOT / "docker" / "udr" / "Dockerfile").exists())

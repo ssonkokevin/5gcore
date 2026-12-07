@@ -431,7 +431,7 @@ contacts the live network.
 
 | Purpose | Range | Notes |
 |---|---|---|
-| Docker bridge `core-net` | 172.20.0.0/16 | Already configured; confirm no overlap with VLAN 404/999 `ip route` |
+| Docker bridge `core-net` | 172.30.0.0/16 | Default is configurable; confirm no overlap with host routes before deployment |
 | N3 (gNB <-> UPF) | 10.44.60.0/24 | gNB 10.44.60.10, UPF N3 10.44.60.20 |
 | N6 internet DNN | 10.44.61.0/24 | UPF N6 10.44.61.10, gateway 10.44.61.1 |
 | N6 private DNN | 10.44.62.0/24 | VRF `private`; must not route to 10.44.61.0/24 |
