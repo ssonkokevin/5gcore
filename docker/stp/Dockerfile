@@ -12,7 +12,7 @@ RUN apt-get update && apt-get install -y \
     libpcap-dev \
     libsctp-dev \
     pkg-config \
-    sctp-tools \
+    lksctp-tools \
     && rm -rf /var/lib/apt/lists/*
 
 # Clone and build osmo-stp from osmocom gerrit

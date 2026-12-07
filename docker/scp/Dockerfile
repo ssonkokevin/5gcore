@@ -6,7 +6,6 @@ RUN pip install --no-cache-dir \
     pydantic==2.5.0 \
     pydantic-settings==2.1.0 \
     redis==5.0.1 \
-    asyncio-diameter==0.3.0 \
     aiofiles==23.2.1 \
     python-dotenv==1.0.0
 
