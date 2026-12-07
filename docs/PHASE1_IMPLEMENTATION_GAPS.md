@@ -73,8 +73,8 @@ What is missing:
 ### 1.3 Are STP and DRA done?
 
 **STP: built, but with a vendor's route table baked in.**
-`docker/stp/Dockerfile` compiles `osmo-stp` from source and runs it with M3UA
-over SCTP on 2905. It is a real STP. However
+`docker/stp/Dockerfile` installs Debian Bookworm's `osmo-stp` package and runs
+it with M3UA over SCTP on 2905. It is a real STP. However
 `stp/config/osmo-stp.cfg` contains point codes and 258-style route entries copied
 from a production dump (`3.15.0`, `0.185.1`, `3.14.2`, ...). Those must be
 replaced with Hamiltel's own point codes before any peer is connected.

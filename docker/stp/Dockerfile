@@ -1,29 +1,12 @@
 FROM debian:bookworm-slim
 
-# Install build dependencies for osmo-stp
-RUN apt-get update && apt-get install -y \
-    autoconf \
-    automake \
-    build-essential \
+# Use Debian Bookworm's osmo-stp package instead of cloning upstream at build time.
+RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     gettext-base \
-    git \
-    libtool \
-    libpcap-dev \
-    libsctp-dev \
-    pkg-config \
     lksctp-tools \
+    osmo-stp=1.6.0+dfsg1-3 \
     && rm -rf /var/lib/apt/lists/*
-
-# Clone and build osmo-stp from osmocom gerrit
-WORKDIR /tmp/osmo-stp
-RUN git clone --depth 1 https://gerrit.osmocom.org/osmo-stp.git . \
-    && autoreconf -fi \
-    && ./configure --prefix=/usr \
-    && make -j$(nproc) \
-    && make install \
-    && ldconfig \
-    && rm -rf /tmp/osmo-stp
 
 # Create config and log directories
 RUN mkdir -p /etc/osmocom/stp /var/log/osmocom
