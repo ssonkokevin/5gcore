@@ -60,6 +60,10 @@ class TestStaticContracts(unittest.TestCase):
         self.assertNotIn("asyncio-diameter", dockerfile)
         self.assertNotIn("asyncio_diameter", source)
 
+    def test_bootstrap_script_uses_unix_line_endings(self):
+        script = (ROOT / "scripts" / "bootstrap.sh").read_bytes()
+        self.assertNotIn(b"\r\n", script)
+
     def test_free5gc_ports_leave_38412_free(self):
         services = load_compose()["services"]
         for name, svc in services.items():
