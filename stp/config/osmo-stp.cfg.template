@@ -20,15 +20,17 @@ cs7 instance 0
 ! With dynamic-permitted, any connecting ASP is accepted and routing keys
 ! are allocated on demand; static ASP/AS below pre-configures the lab peer.
  listen m3ua ${STP_LOCAL_PORT}
- accept-asp-connections dynamic-permitted
+
  asp core-stp-asp 0 ${STP_LOCAL_PORT} m3ua
   local-ip ${STP_LOCAL_IP}
   remote-ip ${STP_REMOTE_IP}
   role sg
   sctp-role ${STP_ASP_MODE}
+
  as core-stp-as m3ua
   asp core-stp-asp
   traffic-mode loadshare
+
  route-table system
 
 ! Additional static routes from STP_ROUTES (newline-separated).
