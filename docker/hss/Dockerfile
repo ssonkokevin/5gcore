@@ -19,4 +19,4 @@ COPY ./corelib/ /app/corelib/
 
 EXPOSE 8090
 
-CMD ["python", "/app/src/nhss_server.py"]
+CMD ["uvicorn", "nhss_server:app", "--app-dir", "/app/src", "--host", "0.0.0.0", "--port", "8090"]

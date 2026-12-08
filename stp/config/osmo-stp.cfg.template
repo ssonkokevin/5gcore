@@ -12,7 +12,7 @@
 line vty
  no login
 
-cs7-instance 0
+cs7 instance 0
  point-code ${STP_LOCAL_PC}
  network-indicator ${STP_NI}
 

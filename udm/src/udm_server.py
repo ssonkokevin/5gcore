@@ -3176,11 +3176,18 @@ def allocate_from_range(req: IMSIAllocateRequest):
 # ============================================================================
 # Nhss Client (UDM -> HSS per TS 29.563) + Central Provisioning + Bidirectional Sync
 # ============================================================================
-from udm.src.provisioning_importer import (
-    provision_sim_card, parse_batch_file, import_batch,
-    apply_hss_imei_update, apply_hss_roaming_update,
-    SimCardRecord,
-)
+if __package__:
+    from .provisioning_importer import (
+        provision_sim_card, parse_batch_file, import_batch,
+        apply_hss_imei_update, apply_hss_roaming_update,
+        SimCardRecord,
+    )
+else:
+    from provisioning_importer import (
+        provision_sim_card, parse_batch_file, import_batch,
+        apply_hss_imei_update, apply_hss_roaming_update,
+        SimCardRecord,
+    )
 
 
 class NhssGenerateAvRequest(BaseModel):

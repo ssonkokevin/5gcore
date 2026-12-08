@@ -111,9 +111,10 @@ it from a UE until the AMF speaks NAS.
 
 ---
 
-## 2. True state of every default-profile service
+## 2. True state of default and scaffold-profile services
 
-Default profile = 25 services. `profiles: ["free5gc"]` = 9 upstream reference
+Default profile = 23 services. `profiles: ["scaffold"]` = 2 partial modules
+without daemon listeners; `profiles: ["free5gc"]` = 9 upstream reference
 services, never started with the custom stack.
 
 | # | Service | Ports (host) | State | One-line truth |
@@ -126,8 +127,8 @@ services, never started with the custom stack.
 | 6 | `dra` | 3868 | **Stub** | Route model only; no socket, no relay, no CEA |
 | 7 | `diameter-s6a-cx` | 3880 | Partial | S6a SAI returns real Milenage EPS vectors with CAS SQN; other procedures still need a 4G peer |
 | 8 | `map-sccp` | 2906 | Partial | SCCP/TCAP/MAP engine; SAI returns real UMTS quintets with CAS SQN; not SIGTRAN-conformance tested |
-| 9 | `camel` | 2907 | Partial | CAMEL Phases 1-4 state machine; no live gsmSSF |
-| 10 | `ocs` | 3870 | Partial | Gy CCR-I/U/T client; no real CHF |
+| 9 | `camel` | Not published (scaffold profile) | Partial | CAMEL Phases 1-4 state machine; no live gsmSSF or daemon listener |
+| 10 | `ocs` | Not published (scaffold profile) | Partial | Gy CCR-I/U/T client; no real CHF or daemon listener |
 | 11 | `scp` | 3871 / 2908 | Partial | CAMEL/INAP service logic; no SBI SCP role |
 | 12 | `hss` | 8090 | Built | Nhss SBI (TS 29.563) + tri-mode subscriber store |
 | 13 | `custom-udr` | 8006 | Built | Nudr authentication subscription (ETag/If-Match, CAS SQN); other Nudr resources absent |

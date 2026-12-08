@@ -28,10 +28,16 @@ from typing import Optional, List, Dict, Any, Tuple
 import mysql.connector
 from pydantic import BaseModel
 
-from udm.src.nhss_client import (
-    sync_generate_av, sync_get_pgw_data, sync_deregister_sn,
-    sync_update_imei, sync_update_roaming, sync_pp_create,
-)
+if __package__:
+    from .nhss_client import (
+        sync_generate_av, sync_get_pgw_data, sync_deregister_sn,
+        sync_update_imei, sync_update_roaming, sync_pp_create,
+    )
+else:
+    from nhss_client import (
+        sync_generate_av, sync_get_pgw_data, sync_deregister_sn,
+        sync_update_imei, sync_update_roaming, sync_pp_create,
+    )
 
 # ============================================================================
 # DB configs

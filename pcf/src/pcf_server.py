@@ -192,6 +192,15 @@ class FlowInformation:
     packet_filter: Optional[Dict] = None
 
 
+def _flow_information_from_config(data: Dict[str, Any]) -> FlowInformation:
+    return FlowInformation(
+        flow_description=data["flowDescription"],
+        flow_direction=data["flowDirection"],
+        flow_id=data["flowId"],
+        packet_filter=data.get("packetFilter"),
+    )
+
+
 @dataclass
 class PccRule:
     pcc_rule_id: str
@@ -302,7 +311,7 @@ class PCFEngine:
 
     def _load_pcc_rules(self, data: List[Dict]):
         for rule in data:
-            flows = [FlowInformation(**f) for f in rule.get("flowInfos", [])]
+            flows = [_flow_information_from_config(f) for f in rule.get("flowInfos", [])]
             self.pcc_rules[rule["pccRuleId"]] = PccRule(
                 pcc_rule_id=rule["pccRuleId"],
                 precedence=rule.get("precedence", 255),
@@ -433,7 +442,7 @@ class PCFEngine:
 
     def _load_predefined_rules(self, data: List[Dict]):
         for rule in data:
-            flows = [FlowInformation(**f) for f in rule.get("flowInfos", [])]
+            flows = [_flow_information_from_config(f) for f in rule.get("flowInfos", [])]
             self.predefined_rules[rule["pccRuleId"]] = PccRule(
                 pcc_rule_id=rule["pccRuleId"],
                 precedence=rule.get("precedence", 255),

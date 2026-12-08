@@ -54,6 +54,18 @@ class TestStaticContracts(unittest.TestCase):
             self.assertTrue((context / source).exists(), f"missing PCF build input: {source}")
             self.assertIn(f"COPY {source}", dockerfile.read_text(encoding="utf-8"))
 
+    def test_scaffold_only_services_are_not_started_by_default(self):
+        services = load_compose()["services"]
+        for name in ("camel", "ocs"):
+            self.assertIn("scaffold", services[name]["profiles"], name)
+            self.assertFalse(services[name].get("ports"), name)
+
+    def test_hss_container_runs_its_asgi_application(self):
+        dockerfile = (ROOT / "docker" / "hss" / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("uvicorn==0.32.1", dockerfile)
+        self.assertIn('"uvicorn", "nhss_server:app"', dockerfile)
+        self.assertIn('"--port", "8090"', dockerfile)
+
     def test_dra_dockerfile_omits_unused_unavailable_dependency(self):
         dockerfile = (ROOT / "docker" / "dra" / "Dockerfile").read_text(encoding="utf-8")
         source = "\n".join(path.read_text(encoding="utf-8") for path in (ROOT / "dra" / "src").glob("*.py"))
@@ -128,6 +140,8 @@ class TestStaticContracts(unittest.TestCase):
 
     def test_stp_config_is_rendered_not_committed(self):
         template = (ROOT / "stp" / "config" / "osmo-stp.cfg.template").read_text(encoding="utf-8")
+        self.assertIn("cs7 instance 0", template)
+        self.assertNotIn("cs7-instance 0", template)
         self.assertIn("point-code ${STP_LOCAL_PC}", template)
         self.assertIn("${STP_ROUTES}", template)
         self.assertTrue((ROOT / "docker" / "stp" / "entrypoint.sh").exists())

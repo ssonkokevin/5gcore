@@ -125,8 +125,8 @@ Custom-core host ports (values from .env; change them there, not in compose)
   ${MME_SLG_HOST_PORT:-3875} custom-mme SLg Diameter (tcp)
   ${UPF_PFCP_HOST_PORT:-8805} upf PFCP  ${SMF_PFCP_HOST_PORT:-8806} smf PFCP  ${UPF_GTPU_HOST_PORT:-2152} upf GTP-U
   ${DRA_HOST_PORT:-3868} dra          ${DIAMETER_HOST_PORT:-3880} diameter-s6a-cx
-  ${STP_HOST_PORT:-2905} osmo-stp     ${MAP_HOST_PORT:-2906} map-sccp      ${CAMEL_HOST_PORT:-2907} camel      ${SCP_SCTP_HOST_PORT:-2908} scp
-  ${OCS_HOST_PORT:-3870} ocs          ${SCP_HOST_PORT:-3871} scp           ${PCF_GX_HOST_PORT:-3873} pcf Gx     ${PCF_GY_HOST_PORT:-3874} pcf Gy
+  ${STP_HOST_PORT:-2905} osmo-stp     ${MAP_HOST_PORT:-2906} map-sccp      ${SCP_SCTP_HOST_PORT:-2908} scp
+  ${SCP_HOST_PORT:-3871} scp           ${PCF_GX_HOST_PORT:-3873} pcf Gx     ${PCF_GY_HOST_PORT:-3874} pcf Gy
   ${OAM_FRONTEND_PORT:-3001} oam-frontend  ${GRAFANA_HOST_PORT:-3000} grafana  ${PROMETHEUS_HOST_PORT:-9090} prometheus
 
 Smoke test:
