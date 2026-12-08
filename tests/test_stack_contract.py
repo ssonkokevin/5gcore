@@ -9,6 +9,7 @@ import re
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 import yaml
 
@@ -193,6 +194,26 @@ class TestStaticContracts(unittest.TestCase):
         ).profile()
         self.assertEqual(profile["nfInstanceId"], "amf-test")
         self.assertNotIn("nfInstanceID", profile)
+
+    def test_nrf_client_sends_heartbeat_after_timer(self):
+        from corelib.nrf_client import NrfClient
+
+        client = NrfClient(
+            base_url="http://nrf",
+            nf_instance_id="amf-test",
+            nf_type="AMF",
+            nf_services=[],
+        )
+        client._stop.is_set = Mock(side_effect=[False, True])
+        client._stop.wait = Mock(return_value=False)
+
+        with patch.object(client, "register", return_value=True), patch.object(
+            client, "heartbeat"
+        ) as heartbeat:
+            client._loop()
+
+        client._stop.wait.assert_called_once_with(client.heartbeat_seconds)
+        heartbeat.assert_called_once_with()
 
     def test_custom_amf_publishes_the_n2_sctp_port(self):
         services = load_compose()["services"]

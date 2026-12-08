@@ -146,7 +146,9 @@ class NrfClient:
                     self._stop.wait(retry_seconds)
                     retry_seconds = min(retry_seconds * 2, 60)
                     continue
-            self._stop.wait(self.heartbeat_seconds)
+            if self._stop.wait(self.heartbeat_seconds):
+                break
+            self.heartbeat()
 
     def start(self) -> None:
         if self._thread is not None:
