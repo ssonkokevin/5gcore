@@ -14,10 +14,10 @@ default Compose services start and stabilize.
 - Windows checkout: `C:\Users\KEVIN\Downloads\libraries\5gcore`
 - Ubuntu VM checkout: `/opt/net/5gcore`
 - Branch: `main`
-- Baseline before the heartbeat fix: `7c797a1`
-- The VM has pulled `7c797a1`.
-- This update adds a PATCH heartbeat call to `corelib/nrf_client.py`, with
-  regression coverage in `tests/test_stack_contract.py`.
+- Latest pushed commit: `ee4e584` (`Fix NRF heartbeat loop`)
+- The VM has pulled `ee4e584` and the NRF registration/heartbeat check passes.
+- The fix calls PATCH heartbeats from `corelib/nrf_client.py`, with regression
+  coverage in `tests/test_stack_contract.py`.
 - Latest VM `docker compose ps --all` shows the default services running;
   healthchecks shown are healthy. STP was `running` with restart count 0 both
   before and after a 30-second wait.
@@ -100,44 +100,31 @@ the same known GMLC warning. Both services were started afterward; the last
 `starting`. A later check after 20 seconds showed AMF and MME healthy.
 
 The later VM check showed all containers healthy, but NRF reported
-`registered: 0`; AMF, LMF, and UDR each showed `registered: true` with heartbeat
-ages far beyond the 30-second timer. The pasted NRF logs show repeated
-heartbeat `PUT`s returning HTTP 422 for earlier NF instance IDs, followed by
-successful initial registrations. In the local source, the background loop
-registered once and then only waited: it never called the already-implemented
-PATCH `heartbeat()` method. That explains why registrations expired and why
-local status remained misleadingly stale.
+`registered: 0`; AMF, LMF, and UDR showed stale local `registered: true`
+values. Source inspection found that the client loop registered once and then
+only waited; it never called the existing PATCH `heartbeat()` method.
+Commit `ee4e584` fixes the loop and adds a regression test.
 
-The local fix now invokes `heartbeat()` after each timer wait. A focused
-regression test checks that behavior; the stack-contract suite passes 33 tests,
-and `scripts/check_stack.py` passes with the known `gmlc/src missing` warning.
-This fix is being published in this update; it has not yet been deployed to
-the VM.
+After pulling `ee4e584`, the VM restarted AMF, LMF, and UDR and waited 90
+seconds. NRF logs show successful initial `PUT` registrations (`201 Created`)
+and two rounds of heartbeat `PATCH` responses (`200 OK`) for all three NFs.
+The final health checks reported AMF, LMF, and UDR `status: ok`,
+`registered: true`, and heartbeat ages of 28.9-29.9 seconds; NRF reported
+`registered: 3`, using Redis, with a 30-second heartbeat timer. The expired
+instance `DELETE` requests returning 404 during restart are harmless cleanup:
+those old NRF records had already expired.
 
-## Next VM steps
+**The NRF registration/heartbeat gate has passed.** The LMF still reports
+`provider: none` because `LMF_PROVIDER_URL` is empty, so location requests
+return 501. AMF still reports `ue_attach: false` and `n1_nas: not implemented`;
+this check does not demonstrate UE attach, user-plane traffic, or vendor
+interoperability.
 
-```bash
-cd /opt/net/5gcore
-git pull --ff-only
-git rev-parse --short HEAD
-docker compose restart custom-amf custom-lmf custom-udr
-sleep 90
-docker compose logs --since=3m --no-color custom-nrf custom-amf custom-lmf custom-udr
-curl -fsS http://127.0.0.1:8001/health; echo
-curl -fsS http://127.0.0.1:8003/health; echo
-curl -fsS http://127.0.0.1:8006/health; echo
-curl -fsS http://127.0.0.1:8000/health; echo
-docker compose ps
-curl -fsS http://127.0.0.1:8075/health; echo
-```
+## Next steps
 
-After this update is available on origin, run the pull/restart commands. Verify
-NRF shows three registrations and that each NF's
-`last_heartbeat_age_s` stays below the 30-second timer across a 90-second wait.
-The NRF access logs should show successful PATCH responses; investigate any
-422/404 before declaring the NRF gate passed.
-
-The suite and static stack-contract gate have passed. Keep STP labelled as
+Proceed with the next applicable functional test in
+`docs/LINUX_LAB_TEST_GUIDE.md`. Do not repeat the NRF restart check unless the
+stack changes or registrations become stale. Keep STP labelled as
 process-startup only: M3UA/SS7 peer routing is not configured or verified.
 
 The pasted command sequence had an accidental `--allcd` concatenation, which
@@ -167,6 +154,7 @@ gateway capabilities. These are not complete in the current build:
 - GMLC remains separate, and the repository currently warns that `gmlc/src`
   is missing.
 
-The current acceptance gate is container startup/health only. After it passes,
-follow the phased checks in `docs/LINUX_LAB_TEST_GUIDE.md`; do not claim
-interoperability or production readiness from a healthy `docker compose ps`.
+The container startup and NRF registration gates have passed. Follow the
+phased checks in `docs/LINUX_LAB_TEST_GUIDE.md`; do not claim UE attach,
+user-plane forwarding, interoperability, or production readiness from these
+results.
