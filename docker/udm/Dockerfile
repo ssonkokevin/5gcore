@@ -13,6 +13,7 @@ RUN pip install --no-cache-dir \
     python-dotenv==1.0.0 \
     python-multipart==0.0.9 \
     requests==2.31.0 \
+    httpx==0.27.2 \
     pycryptodome==3.19.0 \
     cryptography==41.0.7
 

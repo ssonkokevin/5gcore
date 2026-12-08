@@ -202,6 +202,16 @@ class TestStaticContracts(unittest.TestCase):
         dockerfile = (ROOT / "docker" / "udm" / "Dockerfile").read_text(encoding="utf-8")
         self.assertIn("cryptography", dockerfile)
 
+    def test_udm_image_installs_httpx_for_hss_client(self):
+        dockerfile = (ROOT / "docker" / "udm" / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("httpx==0.27.2", dockerfile)
+
+    def test_stp_template_omits_unsupported_network_indicator_command(self):
+        template = (ROOT / "stp" / "config" / "osmo-stp.cfg.template").read_text(
+            encoding="utf-8"
+        )
+        self.assertNotRegex(template, r"(?m)^\s*network-indicator\b")
+
     def test_reference_and_custom_stacks_are_separated(self):
         services = load_compose()["services"]
         for name, svc in services.items():

@@ -5,7 +5,7 @@
 ! point code or route is ever committed here.
 !
 ! Instance: ${STP_INSTANCE_ID}
-! Local point code: ${STP_LOCAL_PC}   Network indicator: ${STP_NI}
+! Local point code: ${STP_LOCAL_PC}
 ! Lab/mock point codes are the default; a real deployment sets STP_LOCAL_PC,
 ! STP_REMOTE_PCS and (optionally) STP_ROUTES in .env.
 
@@ -14,7 +14,6 @@ line vty
 
 cs7 instance 0
  point-code ${STP_LOCAL_PC}
- network-indicator ${STP_NI}
 
 ! Local ASP (Application Server Process) - binds to all interfaces
 asp core-stp-asp ${STP_LOCAL_PORT} 0 m3ua

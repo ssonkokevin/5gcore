@@ -1,14 +1,12 @@
 #!/bin/sh
 # Render the osmo-stp configuration from .env at container start.
 #
-# Every value that identifies the operator (point code, network indicator,
-# routes) is read here, so the repository never carries production point
-# codes. Defaults are lab/mock values and are safe to run on a test bench.
+# Point codes and routes are read here, so the repository never carries
+# production values. Defaults are lab/mock values for a test bench.
 set -eu
 
 STP_INSTANCE_ID="${STP_INSTANCE_ID:-srg01}"
 STP_LOCAL_PC="${STP_LOCAL_PC:?STP_LOCAL_PC is required}"
-STP_NI="${STP_NI:-natl}"
 STP_ASP_MODE="${STP_ASP_MODE:-server}"
 STP_LOCAL_IP="${STP_LOCAL_IP:-0.0.0.0}"
 STP_LOCAL_PORT="${STP_LOCAL_PORT:-2905}"
@@ -32,7 +30,7 @@ route ${STP_LOCAL_PC} ${pc} 3 8 as core-stp-as
 fi
 
 STP_ROUTES="$routes"
-export STP_INSTANCE_ID STP_LOCAL_PC STP_NI STP_ASP_MODE STP_LOCAL_IP \
+export STP_INSTANCE_ID STP_LOCAL_PC STP_ASP_MODE STP_LOCAL_IP \
   STP_LOCAL_PORT STP_REMOTE_IP STP_ROUTES
 
 if [ ! -f "$TEMPLATE" ]; then
@@ -40,9 +38,9 @@ if [ ! -f "$TEMPLATE" ]; then
   exit 1
 fi
 
-envsubst '$STP_INSTANCE_ID $STP_LOCAL_PC $STP_NI $STP_ASP_MODE $STP_LOCAL_IP $STP_LOCAL_PORT $STP_REMOTE_IP $STP_ROUTES' \
+envsubst '$STP_INSTANCE_ID $STP_LOCAL_PC $STP_ASP_MODE $STP_LOCAL_IP $STP_LOCAL_PORT $STP_REMOTE_IP $STP_ROUTES' \
   < "$TEMPLATE" > "$OUTPUT"
 
-echo "stp-entrypoint: rendered $OUTPUT (instance $STP_INSTANCE_ID, pc $STP_LOCAL_PC, ni $STP_NI)"
+echo "stp-entrypoint: rendered $OUTPUT (instance $STP_INSTANCE_ID, pc $STP_LOCAL_PC)"
 
 exec /usr/bin/osmo-stp -c "$OUTPUT"

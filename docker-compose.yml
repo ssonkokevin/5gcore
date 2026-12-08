@@ -159,7 +159,6 @@ services:
       - STP_INSTANCE_ID=${STP_INSTANCE_ID:-srg01}
       # Lab/mock point codes by default — no production point code is committed.
       - STP_LOCAL_PC=${STP_LOCAL_PC:-1.2.3}
-      - STP_NI=${STP_NI:-natl}
       - STP_ASP_MODE=${STP_ASP_MODE:-server}
       - STP_LOCAL_IP=${STP_LOCAL_IP:-0.0.0.0}
       - STP_LOCAL_PORT=${STP_LOCAL_PORT:-2905}
