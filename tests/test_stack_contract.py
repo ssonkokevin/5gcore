@@ -182,6 +182,18 @@ class TestStaticContracts(unittest.TestCase):
             self.assertIn("NRF_ADDR=custom-nrf", services[name]["environment"])
             self.assertIn("custom-nrf", services[name]["depends_on"])
 
+    def test_nrf_client_uses_the_expected_instance_id_field(self):
+        from corelib.nrf_client import NrfClient
+
+        profile = NrfClient(
+            base_url="http://nrf",
+            nf_instance_id="amf-test",
+            nf_type="AMF",
+            nf_services=[],
+        ).profile()
+        self.assertEqual(profile["nfInstanceId"], "amf-test")
+        self.assertNotIn("nfInstanceID", profile)
+
     def test_custom_amf_publishes_the_n2_sctp_port(self):
         services = load_compose()["services"]
         ports = [str(p) for p in services["custom-amf"].get("ports", [])]
