@@ -278,10 +278,15 @@ def handle_ng_setup_request(data: bytes, config: NGSetupConfig) -> bytes:
         if not isinstance(tai, dict) or not isinstance(tai.get("broadcastPLMNList"), list):
             raise NgapError("NGSetupRequest contains a malformed SupportedTAItem")
         for broadcast_plmn in tai["broadcastPLMNList"]:
-            if (isinstance(broadcast_plmn, dict)
-                    and broadcast_plmn.get("pLMNIdentity") == config.plmn):
-                plmn_supported = True
-                break
+            if isinstance(broadcast_plmn, dict):
+                plmn_val = broadcast_plmn.get("pLMNIdentity")
+                logger.debug(
+                    "PLMN comparison: got=%r (type=%s), expected=%r (type=%s)",
+                    plmn_val, type(plmn_val).__name__, config.plmn, type(config.plmn).__name__,
+                )
+                if plmn_val == config.plmn or bytes(plmn_val) == config.plmn:
+                    plmn_supported = True
+                    break
 
     if not plmn_supported:
         return ng_setup_failure(("misc", "unknown-PLMN-or-SNPN"))
