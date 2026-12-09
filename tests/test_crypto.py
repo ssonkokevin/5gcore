@@ -42,6 +42,7 @@ TS1_AMF = h("b9b9")
 TS1_MAC_A = h("4a9ffac354dfafb3")
 TS1_MAC_S = h("01cfaf9ec4e871e9")
 TS1_RES = h("a54211d5e3ba50bf")
+TS1_RES_STAR = TS1_RES + b"\x00" * 8
 TS1_CK = h("b40ba9a3c58b2a05bbf0d987b21bf8cb")
 TS1_IK = h("f769bcd751044604127672711c6d3441")
 TS1_AK = h("aa689c648370")
@@ -157,8 +158,17 @@ class TestKDF(unittest.TestCase):
         ).digest()
         self.assertEqual(kdf(key, 0x20, b"WLAN", SQN_XOR_AK), expected)
 
-    def test_hxres_star_is_last_128_bits(self):
-        self.assertEqual(hxres_star(TS1_RES), sha256(TS1_RES).digest()[16:])
+    def test_hxres_star_uses_rand_and_xres_star(self):
+        self.assertEqual(hxres_star(TS1_RAND, TS1_RES_STAR),
+                         sha256(TS1_RAND + TS1_RES_STAR).digest()[16:])
+        self.assertNotEqual(hxres_star(TS1_RAND, TS1_RES_STAR),
+                            hxres_star(b"\x00" * 16, TS1_RES_STAR))
+
+    def test_hxres_star_rejects_invalid_lengths(self):
+        with self.assertRaises(ValueError):
+            hxres_star(b"\x00" * 15, TS1_RES_STAR)
+        with self.assertRaises(ValueError):
+            hxres_star(TS1_RAND, TS1_RES_STAR[:-1])
 
 
 class TestPlmnId(unittest.TestCase):

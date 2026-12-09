@@ -12,10 +12,17 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from pycrate_asn1dir.NGAP import NGAP_PDU_Descriptions
+from pycrate_mobile.TS24501_FGMM import (
+    FGMMAuthenticationRequest,
+    FGMMAuthenticationResponse,
+)
+
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from corelib import diameter as d, wire  # noqa: E402
+from corelib.milenage import hxres_star  # noqa: E402
 from lib.codecs import ngap as ngap_codec  # noqa: E402
 
 try:
@@ -30,6 +37,12 @@ for _src in ("amf", "lmf", "mme"):
 import amf_server  # noqa: E402
 import lmf_server  # noqa: E402
 import mme_server  # noqa: E402
+
+
+INITIAL_UE_MESSAGE = bytes.fromhex(
+    "000f403900000400550002000100260014137e004171000d0100f110f0ff00001032547698"
+    "0079000f4000f110000000001000f110000001005a400118"
+)
 
 
 def read_pdu(sock):
@@ -54,6 +67,35 @@ def request(code, app_id, avps, flags=d.FLAG_REQUEST | d.FLAG_PROXYABLE):
         command_code=code, app_id=app_id, avps=avps, flags=flags,
         hop_by_hop=0x01020304, end_to_end=0x05060708,
     )
+
+
+def uplink_nas_transport(amf_ue_ngap_id, ran_ue_ngap_id, nas_pdu):
+    pdu = NGAP_PDU_Descriptions.NGAP_PDU
+    pdu.set_val(("initiatingMessage", {
+        "procedureCode": ngap_codec.PROC_UPLINK_NAS_TRANSPORT,
+        "criticality": "ignore",
+        "value": ("UplinkNASTransport", {"protocolIEs": [
+            {"id": 10, "criticality": "reject",
+             "value": ("AMF-UE-NGAP-ID", amf_ue_ngap_id)},
+            {"id": 85, "criticality": "reject",
+             "value": ("RAN-UE-NGAP-ID", ran_ue_ngap_id)},
+            {"id": 38, "criticality": "reject", "value": ("NAS-PDU", nas_pdu)},
+            {"id": 121, "criticality": "ignore", "value": (
+                "UserLocationInformation",
+                ("userLocationInformationNR", {
+                    "nR-CGI": {
+                        "pLMNIdentity": b"\x00\xf1\x10",
+                        "nRCellIdentity": (1, 36),
+                    },
+                    "tAI": {
+                        "pLMNIdentity": b"\x00\xf1\x10",
+                        "tAC": b"\x00\x00\x01",
+                    },
+                }),
+            )},
+        ]}),
+    }))
+    return pdu.to_aper()
 
 
 @unittest.skipIf(TestClient is None, "FastAPI TestClient unavailable")
@@ -267,6 +309,141 @@ class AMF(unittest.TestCase):
         message = ngap_codec.parse(response)
         self.assertEqual(message.kind, ngap_codec.SUCCESSFUL)
         self.assertEqual(message.name, "NGSetupResponse")
+
+    def test_initial_ue_message_records_registration_without_ausf(self):
+        connection = type("TestConnection", (), {"peer": ("192.0.2.10", 38412)})()
+        before = self.client.get("/n2/status").json()
+
+        with mock.patch.object(self.mod, "_discover_ausf_url", return_value=None):
+            response = self.mod.handle_n2_pdu(INITIAL_UE_MESSAGE, connection)
+
+        after = self.client.get("/n2/status").json()
+        self.assertIsNone(response)
+        self.assertEqual(
+            after["registration_requests_received"],
+            before["registration_requests_received"] + 1,
+        )
+        self.assertEqual(after["pending_ue_contexts"], before["pending_ue_contexts"] + 1)
+        context = self.mod._ue_contexts[(repr(connection.peer), 1)]
+        self.assertEqual(context.state, "authentication-failed")
+        self.assertEqual(context.identity_type, 1)
+        self.assertFalse(self.client.get("/health").json()["ue_attach"])
+
+    def test_initial_ue_message_sends_ausf_authentication_challenge(self):
+        peer = ("192.0.2.11", 38412)
+        connection = type("TestConnection", (), {"peer": peer})()
+        rand = bytes.fromhex("23553cbe9637a89d218ae64dae47bf35")
+        autn = bytes.fromhex("ffeeddccbbaa99887766554433221100")
+        res_star = bytes.fromhex("11" * 16)
+        challenge = {
+            "auth_context_id": "auth-123",
+            "rand": rand.hex(),
+            "autn": autn.hex(),
+            "hxres_star": hxres_star(rand, res_star).hex(),
+        }
+
+        with mock.patch.object(self.mod, "_discover_ausf_url", return_value="http://ausf.test"), \
+                mock.patch.object(
+                    self.mod, "request_json", return_value=(200, challenge)
+                ) as request_ausf:
+            downlink = self.mod.handle_n2_pdu(INITIAL_UE_MESSAGE, connection)
+
+        self.assertIsNotNone(downlink)
+        ngap_message = ngap_codec.parse(downlink)
+        self.assertEqual(ngap_message.name, "DownlinkNASTransport")
+        self.assertEqual(ngap_message.ie("RAN-UE-NGAP-ID"), 1)
+        nas = FGMMAuthenticationRequest()
+        nas.from_bytes(ngap_message.ie("NAS-PDU"))
+        nas_fields = nas.get_val_d()
+        self.assertEqual(nas_fields["RAND"]["V"], rand)
+        self.assertEqual(b"".join(nas["AUTN"].get_val()[2]), autn)
+        request_ausf.assert_called_once()
+        self.assertEqual(
+            self.mod._ue_contexts[(repr(peer), 1)].state,
+            "authentication-pending",
+        )
+
+    def test_uplink_authentication_response_confirms_res_star_with_ausf(self):
+        peer = ("192.0.2.12", 38412)
+        connection = type("TestConnection", (), {"peer": peer})()
+        rand = bytes.fromhex("23553cbe9637a89d218ae64dae47bf35")
+        autn = bytes.fromhex("ffeeddccbbaa99887766554433221100")
+        res_star = bytes.fromhex("11" * 16)
+        challenge = {
+            "auth_context_id": "auth-456",
+            "rand": rand.hex(),
+            "autn": autn.hex(),
+            "hxres_star": hxres_star(rand, res_star).hex(),
+        }
+        confirmation = {
+            "supi": "imsi-001010000000001",
+            "kseaf": "22" * 32,
+        }
+        auth_response = FGMMAuthenticationResponse()
+        auth_response["RES"].set_val([0x2D, 16, res_star])
+        auth_response["RES"].set_trans(False)
+
+        with mock.patch.object(self.mod, "_discover_ausf_url", return_value="http://ausf.test"), \
+                mock.patch.object(
+                    self.mod,
+                    "request_json",
+                    side_effect=[(200, challenge), (200, confirmation)],
+                ) as request_ausf:
+            downlink = self.mod.handle_n2_pdu(INITIAL_UE_MESSAGE, connection)
+            self.assertIsNotNone(downlink)
+            context = self.mod._ue_contexts[(repr(peer), 1)]
+            self.mod.handle_n2_pdu(
+                uplink_nas_transport(
+                    context.amf_ue_ngap_id,
+                    context.ran_ue_ngap_id,
+                    auth_response.to_bytes(),
+                ),
+                connection,
+            )
+
+        authenticated = self.mod._ue_contexts[(repr(peer), 1)]
+        self.assertEqual(authenticated.state, "authenticated-awaiting-security-mode")
+        self.assertEqual(authenticated.supi, confirmation["supi"])
+        self.assertEqual(authenticated.kseaf, bytes.fromhex(confirmation["kseaf"]))
+        self.assertEqual(request_ausf.call_count, 2)
+        self.assertIn("5g-aka-confirmation", request_ausf.call_args.args[1])
+
+    def test_invalid_res_star_does_not_confirm_with_ausf(self):
+        peer = ("192.0.2.13", 38412)
+        connection = type("TestConnection", (), {"peer": peer})()
+        rand = bytes.fromhex("23553cbe9637a89d218ae64dae47bf35")
+        autn = bytes.fromhex("ffeeddccbbaa99887766554433221100")
+        expected_res_star = bytes.fromhex("11" * 16)
+        challenge = {
+            "auth_context_id": "auth-789",
+            "rand": rand.hex(),
+            "autn": autn.hex(),
+            "hxres_star": hxres_star(rand, expected_res_star).hex(),
+        }
+        auth_response = FGMMAuthenticationResponse()
+        auth_response["RES"].set_val([0x2D, 16, bytes.fromhex("33" * 16)])
+        auth_response["RES"].set_trans(False)
+
+        with mock.patch.object(self.mod, "_discover_ausf_url", return_value="http://ausf.test"), \
+                mock.patch.object(
+                    self.mod, "request_json", return_value=(200, challenge)
+                ) as request_ausf:
+            self.mod.handle_n2_pdu(INITIAL_UE_MESSAGE, connection)
+            context = self.mod._ue_contexts[(repr(peer), 1)]
+            self.mod.handle_n2_pdu(
+                uplink_nas_transport(
+                    context.amf_ue_ngap_id,
+                    context.ran_ue_ngap_id,
+                    auth_response.to_bytes(),
+                ),
+                connection,
+            )
+
+        self.assertEqual(request_ausf.call_count, 1)
+        self.assertEqual(
+            self.mod._ue_contexts[(repr(peer), 1)].state,
+            "authentication-failed",
+        )
 
     @unittest.skipUnless(wire.sctp_available(), "AF_SCTP is not available on this host")
     def test_ng_setup_exchange_over_sctp(self):

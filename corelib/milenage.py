@@ -120,9 +120,13 @@ def kasme(ck: bytes, ik: bytes, sn_id: bytes, sqn_xor_ak: bytes) -> bytes:
     return kdf(ck + ik, FC_KASME, sn_id, sqn_xor_ak)
 
 
-def hxres_star(res_star_value: bytes) -> bytes:
-    """HXRES* — SHA-256(RES*), last 128 bits (AUSF, TS 33.501 §6.1.3.2)."""
-    return sha256(res_star_value).digest()[16:]
+def hxres_star(rand: bytes, res_star_value: bytes) -> bytes:
+    """HXRES* — LSB128(SHA-256(RAND || XRES*)) (TS 33.501 §6.1.3.2)."""
+    if len(rand) != 16:
+        raise ValueError("RAND must be 16 bytes")
+    if len(res_star_value) != 16:
+        raise ValueError("RES* must be 16 bytes")
+    return sha256(rand + res_star_value).digest()[16:]
 
 
 # ---------------------------------------------------------------------------

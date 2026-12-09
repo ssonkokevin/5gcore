@@ -511,6 +511,45 @@ services:
     networks:
       - core-net
 
+  custom-ausf:
+    build:
+      context: .
+      dockerfile: docker/ausf/Dockerfile
+    container_name: core-custom-ausf
+    restart: unless-stopped
+    depends_on:
+      custom-nrf:
+        condition: service_healthy
+      custom-udm:
+        condition: service_healthy
+    environment:
+      - AUSF_HOST=0.0.0.0
+      - AUSF_PORT=8085
+      - AUSF_PUBLIC_HOST=custom-ausf
+      - AUSF_UDM_TIMEOUT=5
+      - NRF_ADDR=custom-nrf
+      - NRF_PORT=8000
+      - NRF_HEARTBEAT_TIMER=${NRF_HEARTBEAT_TIMER:-30}
+      - UDM_ADDR=custom-udm
+      - UDM_PORT=8080
+      - PLMN_MCC=${PLMN_MCC:-641}
+      - PLMN_MNC=${PLMN_MNC:-020}
+      - LOG_LEVEL=${LOG_LEVEL:-info}
+    volumes:
+      - ./ausf/src:/app/src
+      - ./corelib:/app/corelib:ro
+    expose:
+      - "8085"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8085/health',timeout=2)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    command: ["python", "/app/src/ausf_server.py"]
+    networks:
+      - core-net
+
   # ========================================================================
   # Policy and session management (custom)
   # ========================================================================
@@ -959,6 +998,8 @@ services:
       custom-nrf:
         condition: service_healthy
       custom-lmf:
+        condition: service_healthy
+      custom-ausf:
         condition: service_healthy
     environment:
       - AMF_HOST=0.0.0.0

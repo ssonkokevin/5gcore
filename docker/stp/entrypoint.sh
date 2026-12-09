@@ -17,19 +17,7 @@ STP_ROUTES="${STP_ROUTES:-}"
 TEMPLATE="${STP_TEMPLATE:-/etc/osmocom/stp/osmo-stp.cfg.template}"
 OUTPUT="${STP_OUTPUT:-/etc/osmocom/osmo-stp.generated.cfg}"
 
-if [ -n "$STP_ROUTES" ]; then
-  routes="$STP_ROUTES"
-else
-  routes=""
-  for pc in $STP_REMOTE_PCS; do
-    routes="${routes}route ${pc} ${STP_LOCAL_PC} 3 0 as core-stp-as
-route ${STP_LOCAL_PC} ${pc} 3 8 as core-stp-as
-"
-  done
-  routes="${routes}route 0.0.0 0.0.0 3 0 as core-stp-as"
-fi
-
-STP_ROUTES="$routes"
+STP_ROUTES="${STP_ROUTES:-}"
 export STP_INSTANCE_ID STP_LOCAL_PC STP_ASP_MODE STP_LOCAL_IP \
   STP_LOCAL_PORT STP_REMOTE_IP STP_ROUTES
 

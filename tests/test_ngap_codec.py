@@ -4,6 +4,8 @@ import sys
 import unittest
 from pathlib import Path
 
+from pycrate_asn1dir.NGAP import NGAP_PDU_Descriptions
+
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
@@ -13,6 +15,11 @@ from lib.codecs import ngap  # noqa: E402
 NG_SETUP_REQUEST = bytes.fromhex(
     "00150025000003001b00080000f11000048d140066000d00000000010000f110"
     "000000080015400140"
+)
+
+INITIAL_UE_MESSAGE = bytes.fromhex(
+    "000f403900000400550002000100260014137e004171000d0100f110f0ff00001032547698"
+    "0079000f4000f110000000001000f110000001005a400118"
 )
 
 
@@ -55,6 +62,66 @@ class NGSetup(unittest.TestCase):
             ngap.NGSetupConfig(plmn=b"\x00\x01")
         with self.assertRaises(ngap.NgapError):
             ngap.plmn_identity("01", "01")
+
+
+class InitialUEMessage(unittest.TestCase):
+    def test_extracts_ran_ue_id_and_nas_pdu(self):
+        message = ngap.parse_initial_ue_message(INITIAL_UE_MESSAGE)
+
+        self.assertEqual(message.ran_ue_ngap_id, 1)
+        self.assertEqual(
+            message.nas_pdu,
+            bytes.fromhex("7e004171000d0100f110f0ff00001032547698"),
+        )
+        self.assertEqual(message.user_location[0], "userLocationInformationNR")
+
+    def test_rejects_a_different_ngap_procedure(self):
+        with self.assertRaises(ngap.NgapError):
+            ngap.parse_initial_ue_message(NG_SETUP_REQUEST)
+
+
+class NAStransport(unittest.TestCase):
+    def test_downlink_nas_transport_round_trips_required_ies(self):
+        nas_pdu = bytes.fromhex("7e0056")
+        encoded = ngap.downlink_nas_transport(0x1234, 0x5678, nas_pdu)
+        decoded = ngap.parse(encoded)
+
+        self.assertEqual(decoded.procedure, ngap.PROC_DOWNLINK_NAS_TRANSPORT)
+        self.assertEqual(decoded.name, "DownlinkNASTransport")
+        self.assertEqual(decoded.ie("AMF-UE-NGAP-ID"), 0x1234)
+        self.assertEqual(decoded.ie("RAN-UE-NGAP-ID"), 0x5678)
+        self.assertEqual(decoded.ie("NAS-PDU"), nas_pdu)
+
+    def test_uplink_nas_transport_extracts_ids_and_payload(self):
+        pdu = NGAP_PDU_Descriptions.NGAP_PDU
+        pdu.set_val(("initiatingMessage", {
+            "procedureCode": ngap.PROC_UPLINK_NAS_TRANSPORT,
+            "criticality": "ignore",
+            "value": ("UplinkNASTransport", {"protocolIEs": [
+                {"id": 10, "criticality": "reject", "value": ("AMF-UE-NGAP-ID", 0x1234)},
+                {"id": 85, "criticality": "reject", "value": ("RAN-UE-NGAP-ID", 0x5678)},
+                {"id": 38, "criticality": "reject", "value": ("NAS-PDU", b"\x7e\x00\x57")},
+                {"id": 121, "criticality": "ignore", "value": (
+                    "UserLocationInformation",
+                    ("userLocationInformationNR", {
+                        "nR-CGI": {
+                            "pLMNIdentity": b"\x00\xf1\x10",
+                            "nRCellIdentity": (1, 36),
+                        },
+                        "tAI": {
+                            "pLMNIdentity": b"\x00\xf1\x10",
+                            "tAC": b"\x00\x00\x01",
+                        },
+                    }),
+                )},
+            ]}),
+        }))
+
+        uplink = ngap.parse_uplink_nas_transport(pdu.to_aper())
+
+        self.assertEqual(uplink.amf_ue_ngap_id, 0x1234)
+        self.assertEqual(uplink.ran_ue_ngap_id, 0x5678)
+        self.assertEqual(uplink.nas_pdu, b"\x7e\x00\x57")
 
 
 if __name__ == "__main__":

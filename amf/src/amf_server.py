@@ -4,13 +4,12 @@ Scope of this service, stated honestly:
 
   implemented   NRF registration/heartbeat with NF type AMF
                 Namf_Location ProvideLocationInfo proxied to the LMF
-                NGAP APER codec and NG Setup over SCTP when supported
-                Explicit 501 causes where the procedure needs NAS
+                NG Setup and initial UE NAS over NGAP/SCTP
+                5G-AKA challenge/RES* verification through the AUSF
 
-  not built     N1/NAS security, N11/N14/N15 signalling, UE context storage,
-                and the remaining UE-associated NGAP procedures. A UE cannot
-                attach through this process. For attach testing use the
-                free5gc profile, or continue implementing the custom AMF.
+  not built     NAS integrity/ciphering and Security Mode, completed UE
+                registration, N11 PDU sessions, and user-plane forwarding.
+                A UE cannot yet attach through this process.
 
 The value of this service today is the service-based side: GMLC -> AMF ->
 LMF discovery and location request forwarding, with failure causes that do not
@@ -20,12 +19,14 @@ pretend a position exists.
 from __future__ import annotations
 
 import logging
+import hmac
 import os
 import sys
 import threading
 import time
 import uuid
 from contextlib import asynccontextmanager
+from dataclasses import dataclass, replace
 from typing import Any, Dict, List, Optional
 
 from fastapi import FastAPI, HTTPException
@@ -36,8 +37,10 @@ for _p in (os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")),
         sys.path.insert(0, _p)
 from corelib import wire  # noqa: E402
 from corelib.http import TransportError, request_json  # noqa: E402
+from corelib.milenage import hxres_star  # noqa: E402
 from corelib.nrf_client import NrfClient, service as nf_service  # noqa: E402
 from lib.codecs import ngap as ngap_codec  # noqa: E402
+from lib.codecs import nas5g as nas5g_codec  # noqa: E402
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -81,6 +84,10 @@ AMF_NG_SETUP = ngap_codec.NGSetupConfig(
 )
 LMF_TIMEOUT = float(os.getenv("AMF_LMF_TIMEOUT", "5"))
 DISCOVERY_TTL = float(os.getenv("AMF_DISCOVERY_TTL", "10"))
+AUSF_TIMEOUT = float(os.getenv("AMF_AUSF_TIMEOUT", "5"))
+SERVING_NETWORK_NAME = (
+    f"5G:mnc{PLMN['mnc'].zfill(3)}.mcc{PLMN['mcc']}.3gppnetwork.org"
+)
 
 nf = NrfClient(
     base_url=NRF_URL,
@@ -97,17 +104,313 @@ nf = NrfClient(
 )
 
 _lmf_cache: Dict[str, Any] = {"url": None, "at": 0.0}
+_ausf_cache: Dict[str, Any] = {"url": None, "at": 0.0}
 _cache_lock = threading.Lock()
 _n2_server: Optional[wire.Server] = None
 _n2_unavailable_reason: Optional[str] = None
 
 
+@dataclass(frozen=True)
+class UeContext:
+    ran_ue_ngap_id: int
+    amf_ue_ngap_id: int
+    peer: str
+    state: str
+    registration_type: int
+    nas_ksi: int
+    identity_type: int
+    mobile_identity: Dict[str, Any]
+    supi_or_suci: str
+    ausf_url: Optional[str]
+    auth_context_id: Optional[str]
+    rand: Optional[bytes]
+    hxres_star: Optional[bytes]
+    supi: Optional[str]
+    kseaf: Optional[bytes]
+    updated_at: float
+
+
+_ue_context_lock = threading.Lock()
+_ue_contexts: Dict[tuple[str, int], UeContext] = {}
+_registration_requests = 0
+_next_amf_ue_ngap_id = 1
+MAX_PENDING_UE_CONTEXTS = 1024
+UE_CONTEXT_TTL_SECONDS = 300
+
+
+def _prune_ue_contexts(now: float) -> None:
+    for key, context in list(_ue_contexts.items()):
+        if now - context.updated_at > UE_CONTEXT_TTL_SECONDS:
+            del _ue_contexts[key]
+
+
+def _allocate_amf_ue_ngap_id() -> int:
+    global _next_amf_ue_ngap_id
+    with _ue_context_lock:
+        value = _next_amf_ue_ngap_id
+        _next_amf_ue_ngap_id = (_next_amf_ue_ngap_id + 1) % (1 << 40)
+        if _next_amf_ue_ngap_id == 0:
+            _next_amf_ue_ngap_id = 1
+        return value
+
+
+def _set_ue_context(context: UeContext, expected: Optional[UeContext] = None) -> bool:
+    with _ue_context_lock:
+        key = (context.peer, context.ran_ue_ngap_id)
+        if expected is not None and _ue_contexts.get(key) is not expected:
+            return False
+        _ue_contexts[key] = context
+        return True
+
+
+def _discover_ausf_url() -> Optional[str]:
+    now = time.time()
+    with _cache_lock:
+        if _ausf_cache["url"] and now - _ausf_cache["at"] < DISCOVERY_TTL:
+            return _ausf_cache["url"]
+
+    instances = nf.discover("AUSF", ["nausf-auth"])
+    for instance in instances:
+        for svc in instance.get("nfServices", []):
+            if svc.get("serviceName") != "nausf-auth":
+                continue
+            for endpoint in svc.get("ipEndPoints", []):
+                host = endpoint.get("ipv4Address") or instance.get("fqdn")
+                port = endpoint.get("port")
+                if host and port:
+                    url = f"http://{host}:{port}"
+                    with _cache_lock:
+                        _ausf_cache.update({"url": url, "at": now})
+                    return url
+    return None
+
+
+def _mark_authentication_failed(context: UeContext, reason: str) -> None:
+    _set_ue_context(
+        replace(context, state="authentication-failed", updated_at=time.time()),
+        expected=context,
+    )
+    logger.warning(
+        "5G-AKA authentication failed for RAN UE NGAP ID %s: %s",
+        context.ran_ue_ngap_id,
+        reason,
+    )
+
+
+def _handle_initial_ue_message(pdu: bytes, connection: wire.Connection) -> Optional[bytes]:
+    global _registration_requests
+    initial = ngap_codec.parse_initial_ue_message(pdu)
+    registration = nas5g_codec.parse_registration_request(initial.nas_pdu)
+    peer = repr(getattr(connection, "peer", None))
+    context = UeContext(
+        ran_ue_ngap_id=initial.ran_ue_ngap_id,
+        amf_ue_ngap_id=_allocate_amf_ue_ngap_id(),
+        peer=peer,
+        state="authentication-starting",
+        registration_type=registration.registration_type,
+        nas_ksi=registration.nas_ksi,
+        identity_type=registration.identity_type,
+        mobile_identity=registration.mobile_identity,
+        supi_or_suci=registration.supi_or_suci,
+        ausf_url=None,
+        auth_context_id=None,
+        rand=None,
+        hxres_star=None,
+        supi=None,
+        kseaf=None,
+        updated_at=time.time(),
+    )
+    with _ue_context_lock:
+        now = time.time()
+        _prune_ue_contexts(now)
+        _registration_requests += 1
+        context_key = (peer, initial.ran_ue_ngap_id)
+        if context_key not in _ue_contexts and len(_ue_contexts) >= MAX_PENDING_UE_CONTEXTS:
+            logger.warning(
+                "AMF pending UE context capacity reached; request from %s was not retained",
+                peer,
+            )
+            return None
+        _ue_contexts[context_key] = context
+
+    ausf_url = _discover_ausf_url()
+    if not ausf_url:
+        _mark_authentication_failed(context, "AUSF not registered with NRF")
+        return None
+
+    try:
+        status, body = request_json(
+            "POST",
+            f"{ausf_url}/nausf-auth/v1/ue-authentications",
+            {
+                "supi_or_suci": registration.supi_or_suci,
+                "serving_network_name": SERVING_NETWORK_NAME,
+            },
+            timeout=AUSF_TIMEOUT,
+        )
+    except TransportError as exc:
+        _mark_authentication_failed(context, f"AUSF unavailable: {exc}")
+        return None
+    if status != 200 or not isinstance(body, dict):
+        _mark_authentication_failed(context, f"AUSF returned HTTP {status}")
+        return None
+
+    try:
+        auth_context_id = body["auth_context_id"]
+        rand = bytes.fromhex(body["rand"])
+        autn = bytes.fromhex(body["autn"])
+        expected_hxres_star = bytes.fromhex(body["hxres_star"])
+    except (KeyError, TypeError, ValueError) as exc:
+        _mark_authentication_failed(context, f"AUSF returned malformed challenge: {exc}")
+        return None
+    if (not isinstance(auth_context_id, str) or not auth_context_id
+            or (len(rand), len(autn), len(expected_hxres_star)) != (16, 16, 16)):
+        _mark_authentication_failed(context, "AUSF returned invalid challenge lengths")
+        return None
+
+    try:
+        nas_pdu = nas5g_codec.authentication_request(rand, autn, nas_ksi=0)
+        downlink = ngap_codec.downlink_nas_transport(
+            context.amf_ue_ngap_id,
+            context.ran_ue_ngap_id,
+            nas_pdu,
+        )
+    except (nas5g_codec.Nas5gError, ngap_codec.NgapError) as exc:
+        _mark_authentication_failed(context, f"could not encode authentication challenge: {exc}")
+        return None
+
+    challenge_context = replace(
+        context,
+        state="authentication-pending",
+        ausf_url=ausf_url,
+        auth_context_id=auth_context_id,
+        rand=rand,
+        hxres_star=expected_hxres_star,
+        updated_at=time.time(),
+    )
+    if not _set_ue_context(challenge_context, expected=context):
+        logger.info(
+            "discarded stale 5G-AKA challenge for RAN UE NGAP ID %s",
+            initial.ran_ue_ngap_id,
+        )
+        return None
+    logger.info(
+        "sent 5G-AKA Authentication Request for RAN UE NGAP ID %s",
+        initial.ran_ue_ngap_id,
+    )
+    return downlink
+
+
+def _handle_uplink_nas_transport(pdu: bytes, connection: wire.Connection) -> None:
+    uplink = ngap_codec.parse_uplink_nas_transport(pdu)
+    peer = repr(getattr(connection, "peer", None))
+    with _ue_context_lock:
+        context = _ue_contexts.get((peer, uplink.ran_ue_ngap_id))
+    if (context is None or context.amf_ue_ngap_id != uplink.amf_ue_ngap_id
+            or context.state != "authentication-pending"):
+        logger.warning(
+            "ignored UplinkNASTransport without a matching authentication context "
+            "(RAN UE NGAP ID %s)",
+            uplink.ran_ue_ngap_id,
+        )
+        return
+
+    try:
+        res_star_value = nas5g_codec.parse_authentication_response(uplink.nas_pdu)
+    except nas5g_codec.Nas5gError as exc:
+        _mark_authentication_failed(context, f"invalid NAS Authentication Response: {exc}")
+        return
+    if context.rand is None or context.hxres_star is None:
+        _mark_authentication_failed(context, "authentication context lacks vector data")
+        return
+    received_hxres_star = hxres_star(context.rand, res_star_value)
+    if not hmac.compare_digest(received_hxres_star, context.hxres_star):
+        _mark_authentication_failed(context, "RES* did not match HXRES*")
+        return
+    if context.ausf_url is None or context.auth_context_id is None:
+        _mark_authentication_failed(context, "authentication context lacks AUSF reference")
+        return
+
+    try:
+        status, body = request_json(
+            "PUT",
+            f"{context.ausf_url}/nausf-auth/v1/ue-authentications/"
+            f"{context.auth_context_id}/5g-aka-confirmation",
+            {"res_star": res_star_value.hex().upper()},
+            timeout=AUSF_TIMEOUT,
+        )
+    except TransportError as exc:
+        _mark_authentication_failed(context, f"AUSF confirmation unavailable: {exc}")
+        return
+    if status != 200 or not isinstance(body, dict):
+        _mark_authentication_failed(context, f"AUSF confirmation returned HTTP {status}")
+        return
+
+    supi = body.get("supi")
+    try:
+        kseaf_value = bytes.fromhex(body["kseaf"])
+    except (KeyError, TypeError, ValueError) as exc:
+        _mark_authentication_failed(context, f"AUSF returned malformed KSEAF: {exc}")
+        return
+    if (not isinstance(supi, str) or not supi.startswith("imsi-")
+            or not supi[5:].isascii() or not supi[5:].isdigit()
+            or not 6 <= len(supi[5:]) <= 15 or len(kseaf_value) != 32):
+        _mark_authentication_failed(context, "AUSF returned invalid SUPI or KSEAF")
+        return
+
+    _set_ue_context(
+        replace(
+            context,
+            state="authenticated-awaiting-security-mode",
+            supi=supi,
+            kseaf=kseaf_value,
+            updated_at=time.time(),
+        ),
+        expected=context,
+    )
+    logger.info(
+        "5G-AKA authentication succeeded for RAN UE NGAP ID %s; "
+        "NAS Security Mode is not implemented",
+        uplink.ran_ue_ngap_id,
+    )
+
+
 def handle_n2_pdu(pdu: bytes, connection: wire.Connection) -> Optional[bytes]:
     try:
-        response = ngap_codec.handle_ng_setup_request(pdu, AMF_NG_SETUP)
+        message = ngap_codec.parse(pdu)
+        if (message.kind, message.procedure, message.name) == (
+            ngap_codec.INITIATING,
+            ngap_codec.PROC_NG_SETUP,
+            "NGSetupRequest",
+        ):
+            response = ngap_codec.handle_ng_setup_request(pdu, AMF_NG_SETUP)
+        elif (message.kind, message.procedure, message.name) == (
+            ngap_codec.INITIATING,
+            ngap_codec.PROC_INITIAL_UE_MESSAGE,
+            "InitialUEMessage",
+        ):
+            return _handle_initial_ue_message(pdu, connection)
+        elif (message.kind, message.procedure, message.name) == (
+            ngap_codec.INITIATING,
+            ngap_codec.PROC_UPLINK_NAS_TRANSPORT,
+            "UplinkNASTransport",
+        ):
+            _handle_uplink_nas_transport(pdu, connection)
+            return None
+        else:
+            logger.debug(
+                "NGAP procedure %s from %s is not implemented",
+                message.name,
+                getattr(connection, "peer", None),
+            )
+            return None
     except ngap_codec.NgapError as exc:
         peer = getattr(connection, "peer", None)
         logger.warning("NGAP PDU from %s was not handled: %s", peer, exc)
+        return None
+    except nas5g_codec.Nas5gError as exc:
+        peer = getattr(connection, "peer", None)
+        logger.warning("5GMM NAS PDU from %s was not handled: %s", peer, exc)
         return None
     logger.info("answered NG Setup request from %s", getattr(connection, "peer", None))
     return response
@@ -194,14 +497,17 @@ def health():
     return {
         "status": "ok" if nf.registered else "degraded",
         "service": "amf",
-        "mode": "service-based APIs and NG Setup",
+        "mode": "service-based APIs and initial UE authentication",
         "n2_ngap": (
-            "NG Setup over SCTP"
+            "NG Setup, InitialUEMessage and UplinkNASTransport over SCTP"
             if _n2_server is not None
-            else "NG Setup APER codec; SCTP not listening"
+            else "NGAP APER handlers; SCTP not listening"
         ),
         "n2_sctp_listening": _n2_server is not None,
-        "n1_nas": "not implemented",
+        "n1_nas": (
+            "5G-AKA via AUSF; Security Mode and registration completion "
+            "not implemented"
+        ),
         "ue_attach": False,
         "plmn": PLMN,
         "registry": nf.status(),
@@ -210,6 +516,14 @@ def health():
 
 @app.get("/n2/status")
 def n2_status():
+    with _ue_context_lock:
+        _prune_ue_contexts(time.time())
+        ue_context_count = len(_ue_contexts)
+        registration_request_count = _registration_requests
+        authenticated_context_count = sum(
+            context.state == "authenticated-awaiting-security-mode"
+            for context in _ue_contexts.values()
+        )
     body = {
         "transport": "sctp",
         "enabled": N2_ENABLED,
@@ -218,7 +532,10 @@ def n2_status():
         "port": N2_PORT,
         "ppid": NGAP_PPID,
         "ngap_codec": "APER",
-        "procedure": "NG Setup request validation and response/failure encoding",
+        "procedure": "NG Setup, 5G-AKA challenge and RES* confirmation",
+        "pending_ue_contexts": ue_context_count,
+        "registration_requests_received": registration_request_count,
+        "authentication_successes_awaiting_security_mode": authenticated_context_count,
         "reason": _n2_unavailable_reason,
     }
     if _n2_server is not None:

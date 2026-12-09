@@ -41,9 +41,24 @@ class TestStaticContracts(unittest.TestCase):
 
     def test_custom_nfs_discover_via_the_custom_nrf(self):
         services = load_compose()["services"]
-        for name in ("custom-pcf", "custom-smf", "hss"):
+        for name in ("custom-pcf", "custom-smf", "hss", "custom-ausf"):
             env = services[name]["environment"]
             self.assertIn("NRF_ADDR=custom-nrf", env, f"{name} points at the wrong NRF")
+
+    def test_custom_amf_waits_for_the_custom_ausf(self):
+        services = load_compose()["services"]
+        amf = services["custom-amf"]
+        ausf = services["custom-ausf"]
+
+        self.assertIn("custom-ausf", amf["depends_on"])
+        self.assertEqual(
+            amf["depends_on"]["custom-ausf"]["condition"],
+            "service_healthy",
+        )
+        self.assertIn("custom-udm", ausf["depends_on"])
+        self.assertIn("nausf-auth", (ROOT / "ausf" / "src" / "ausf_server.py").read_text(
+            encoding="utf-8"
+        ))
 
     def test_pcf_dockerfile_sources_match_repository_build_context(self):
         build = load_compose()["services"]["custom-pcf"]["build"]
