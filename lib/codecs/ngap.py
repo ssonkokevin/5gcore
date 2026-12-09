@@ -284,6 +284,10 @@ def handle_ng_setup_request(data: bytes, config: NGSetupConfig) -> bytes:
         for broadcast_plmn in tai["broadcastPLMNList"]:
             if isinstance(broadcast_plmn, dict):
                 plmn_val = broadcast_plmn.get("pLMNIdentity")
+                logger.debug(
+                    "PLMN compare: broadcast=%r (type=%s), config=%r (type=%s)",
+                    plmn_val, type(plmn_val).__name__, config.plmn, type(config.plmn).__name__,
+                )
                 plmn_bytes = None
                 if isinstance(plmn_val, (bytes, bytearray)):
                     plmn_bytes = bytes(plmn_val)
