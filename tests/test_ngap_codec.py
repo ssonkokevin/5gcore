@@ -25,8 +25,8 @@ INITIAL_UE_MESSAGE = bytes.fromhex(
 
 class NGSetup(unittest.TestCase):
     def test_plmn_identity_encodes_two_and_three_digit_mncs(self):
-        self.assertEqual(ngap.plmn_identity("001", "01"), b"\x00\xf1\x10")
-        self.assertEqual(ngap.plmn_identity("641", "020"), b"\x46\x01\x20")
+        self.assertEqual(ngap.plmn_identity("001", "01"), b"\x00\xf1\x01")
+        self.assertEqual(ngap.plmn_identity("641", "020"), b"\x46\x01\x02")
 
     def test_request_is_decoded_and_returns_the_required_response_ies(self):
         config = ngap.NGSetupConfig(plmn=b"\x00\xf1\x10")

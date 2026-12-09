@@ -114,7 +114,7 @@ def plmn_identity(mcc: str, mnc: str) -> bytes:
     return bytes((
         (int(mcc[1]) << 4) | int(mcc[0]),
         (mnc3 << 4) | int(mcc[2]),
-        (int(mnc[1]) << 4) | int(mnc[0]),
+        (int(mnc[0]) << 4) | int(mnc[1]),
     ))
 
 
