@@ -277,13 +277,22 @@ def handle_ng_setup_request(data: bytes, config: NGSetupConfig) -> bytes:
     if not isinstance(supported_tas, list):
         raise NgapError("NGSetupRequest SupportedTAList is not a list")
     plmn_supported = False
+    config_bytes = bytes(config.plmn)
     for tai in supported_tas:
         if not isinstance(tai, dict) or not isinstance(tai.get("broadcastPLMNList"), list):
             raise NgapError("NGSetupRequest contains a malformed SupportedTAItem")
         for broadcast_plmn in tai["broadcastPLMNList"]:
             if isinstance(broadcast_plmn, dict):
                 plmn_val = broadcast_plmn.get("pLMNIdentity")
-                if plmn_val == config.plmn or bytes(plmn_val) == config.plmn:
+                plmn_bytes = None
+                if isinstance(plmn_val, (bytes, bytearray)):
+                    plmn_bytes = bytes(plmn_val)
+                elif isinstance(plmn_val, (list, tuple)):
+                    try:
+                        plmn_bytes = bytes(int(b) & 0xFF for b in plmn_val)
+                    except (TypeError, ValueError):
+                        plmn_bytes = None
+                if plmn_bytes is not None and plmn_bytes == config_bytes:
                     plmn_supported = True
                     break
 
