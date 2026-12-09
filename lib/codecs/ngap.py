@@ -110,7 +110,7 @@ def plmn_identity(mcc: str, mnc: str) -> bytes:
     mnc3 = int(mnc[2]) if len(mnc) == 3 else 0xF
     return bytes((
         (int(mcc[1]) << 4) | int(mcc[0]),
-        (mnc3 << 4) | int(mcc[2]),
+        (int(mcc[2]) << 4) | mnc3,
         (int(mnc[1]) << 4) | int(mnc[0]),
     ))
 
