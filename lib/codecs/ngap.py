@@ -7,11 +7,14 @@ its scope.
 
 from __future__ import annotations
 
+import logging
 import threading
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
 from pycrate_asn1dir.NGAP import NGAP_PDU_Descriptions
+
+logger = logging.getLogger("ngap")
 
 _CODEC_LOCK = threading.RLock()
 _PDU = NGAP_PDU_Descriptions.NGAP_PDU
@@ -280,10 +283,6 @@ def handle_ng_setup_request(data: bytes, config: NGSetupConfig) -> bytes:
         for broadcast_plmn in tai["broadcastPLMNList"]:
             if isinstance(broadcast_plmn, dict):
                 plmn_val = broadcast_plmn.get("pLMNIdentity")
-                logger.debug(
-                    "PLMN comparison: got=%r (type=%s), expected=%r (type=%s)",
-                    plmn_val, type(plmn_val).__name__, config.plmn, type(config.plmn).__name__,
-                )
                 if plmn_val == config.plmn or bytes(plmn_val) == config.plmn:
                     plmn_supported = True
                     break
