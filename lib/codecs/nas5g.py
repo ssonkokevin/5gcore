@@ -1,28 +1,59 @@
-"""5GMM NAS decoding for the initial UE Registration Request."""
+"""5GMM NAS decoding for the initial UE Registration Request and AKA exchange."""
 
 from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import Any, Dict
+from typing import Any, Dict, Optional, Tuple
 
-from pycrate_mobile.TS24501_FGMM import (
-    FGMMRegistrationRequest,
-)
+try:  # pycrate_mobile is installed in containers; absent on some dev hosts
+    from pycrate_mobile.TS24501_FGMM import (
+        FGMMAuthenticationRequest,
+        FGMMRegistrationRequest,
+    )
+    _PYCRATE = True
+except ImportError:  # pragma: no cover - dev host without pycrate
+    _PYCRATE = False
+    FGMMAuthenticationRequest = None  # type: ignore[assignment]
+    FGMMRegistrationRequest = None  # type: ignore[assignment]
 
 
-REGISTRATION_REQUEST = 65
-AUTHENTICATION_REQUEST = 82
-AUTHENTICATION_RESPONSE = 83
-FIVE_GMM_EPD = 126
+REGISTRATION_REQUEST = 0x41  # 65  TS 24.501 §9.4.1.1
+AUTHENTICATION_REQUEST = 0x56  # 86  TS 24.501 §9.4.1.2
+AUTHENTICATION_RESPONSE = 0x57  # 87  TS 24.501 §9.4.1.3
+AUTHENTICATION_REJECT = 0x58  # 88  TS 24.501 §9.4.1.4
+AUTHENTICATION_FAILURE = 0x59  # 89  TS 24.501 §9.4.1.5
+SECURITY_MODE_COMMAND = 0x5D  # 93  TS 24.501 §9.4.3.1
+SECURITY_MODE_COMPLETE = 0x5E  # 94  TS 24.501 §9.4.3.2
+FIVE_GMM_EPD = 0x7E  # 126
 SECURITY_HEADER_PLAIN = 0
 MAX_NAS_PDU_LENGTH = 65535
+
+# Information Element Identifiers (TS 24.501 §9.9.3.x)
+IEI_RES_STAR = 0x2D  # RES* in Authentication Response
+IEI_AUTH_FAILURE_PARAM = 0x30  # AUTS in Authentication Failure
 
 logger = logging.getLogger("nas5g")
 
 
 class Nas5gError(ValueError):
-    """The bytes are not a supported 5GMM Registration Request."""
+    """The bytes are not a supported 5GMM NAS PDU."""
+
+
+MESSAGE_TYPE_NAMES = {
+    REGISTRATION_REQUEST: "REGISTRATION REQUEST",
+    AUTHENTICATION_REQUEST: "AUTHENTICATION REQUEST",
+    AUTHENTICATION_RESPONSE: "AUTHENTICATION RESPONSE",
+    AUTHENTICATION_REJECT: "AUTHENTICATION REJECT",
+    AUTHENTICATION_FAILURE: "AUTHENTICATION FAILURE",
+    SECURITY_MODE_COMMAND: "SECURITY MODE COMMAND",
+    SECURITY_MODE_COMPLETE: "SECURITY MODE COMPLETE",
+}
+
+
+def message_type_name(msg_type: int) -> str:
+    """Return a human-readable name for a 5GMM message type octet."""
+    return MESSAGE_TYPE_NAMES.get(msg_type, f"unknown (0x{msg_type:02x})")
 
 
 @dataclass(frozen=True)
@@ -32,6 +63,12 @@ class RegistrationRequest:
     identity_type: int
     mobile_identity: Dict[str, Any]
     supi_or_suci: str
+
+
+@dataclass(frozen=True)
+class AuthenticationFailure:
+    cause: int
+    auts: Optional[bytes]
 
 
 def _bcd_digits(data: bytes, *, allow_filler: bool) -> str:
@@ -102,6 +139,8 @@ def _supi_or_suci(mobile_identity: Dict[str, Any]) -> str:
 
 def parse_registration_request(data: bytes) -> RegistrationRequest:
     """Decode a plain Registration Request without de-concealing its identity."""
+    if not _PYCRATE:
+        raise Nas5gError("pycrate_mobile is required to decode Registration Request")
     if not isinstance(data, (bytes, bytearray)) or not data:
         raise Nas5gError("a 5GMM NAS PDU is non-empty bytes")
     if len(data) > MAX_NAS_PDU_LENGTH:
@@ -149,6 +188,9 @@ def parse_registration_request(data: bytes) -> RegistrationRequest:
 
 
 def authentication_request(rand: bytes, autn: bytes, *, nas_ksi: int = 0) -> bytes:
+    """Build a plain 5GMM Authentication Request with pycrate (standard NAS encoding)."""
+    if not _PYCRATE:
+        raise Nas5gError("pycrate_mobile is required to build an Authentication Request")
     if len(rand) != 16 or len(autn) != 16:
         raise Nas5gError("5G-AKA RAND and AUTN must each contain 16 octets")
     if not 0 <= nas_ksi <= 6:
@@ -163,61 +205,110 @@ def authentication_request(rand: bytes, autn: bytes, *, nas_ksi: int = 0) -> byt
     return message.to_bytes()
 
 
-def parse_authentication_response(data: bytes) -> bytes:
-    if not isinstance(data, (bytes, bytearray)) or not data:
-        raise Nas5gError("a 5GMM NAS PDU is non-empty bytes")
-    if len(data) > MAX_NAS_PDU_LENGTH:
-        raise Nas5gError(f"a 5GMM NAS PDU is limited to {MAX_NAS_PDU_LENGTH} octets")
-
-    # Manual parse of raw 5GMM Authentication Response (TS 24.501 §9.4.1.3).
-    # pycrate's FGMMAuthenticationResponse.from_bytes() expects ASN.1 PER
-    # encoding and cannot decode raw 3GPP NAS bytes from a live RAN.
-    if len(data) < 4:
-        raise Nas5gError("Authentication Response too short")
+def _validate_header(data: bytes, expected_type: int) -> None:
+    if len(data) < 3:
+        raise Nas5gError("5GMM NAS PDU too short for a 3-octet header")
     if data[0] != FIVE_GMM_EPD:
-        logger.warning("Authentication Response raw bytes: %s", data.hex())
+        logger.warning("5GMM NAS PDU raw bytes: %s", data.hex())
         raise Nas5gError("expected 5GMM Extended Protocol Discriminator")
     if (data[1] >> 4) != SECURITY_HEADER_PLAIN:
-        logger.warning("Authentication Response raw bytes: %s", data.hex())
-        raise Nas5gError("expected a plain 5GMM Authentication Response")
-    if data[2] != AUTHENTICATION_RESPONSE:
+        logger.warning("5GMM NAS PDU raw bytes: %s", data.hex())
+        raise Nas5gError("expected a plain 5GMM NAS PDU")
+    if data[2] != expected_type:
         logger.warning(
-            "Authentication Response raw bytes: %s, expected message type %d (0x%02x), got %d (0x%02x)",
-            data.hex(), AUTHENTICATION_RESPONSE, AUTHENTICATION_RESPONSE, data[2], data[2],
+            "5GMM NAS PDU raw bytes: %s, expected %s, got %s",
+            data.hex(),
+            message_type_name(expected_type),
+            message_type_name(data[2]),
         )
         raise Nas5gError(
-            "expected Authentication Response message type %d (0x%02x), got %d (0x%02x)"
-            % (AUTHENTICATION_RESPONSE, AUTHENTICATION_RESPONSE, data[2], data[2])
+            "expected %s (0x%02x), got %s (0x%02x)"
+            % (
+                message_type_name(expected_type),
+                expected_type,
+                message_type_name(data[2]),
+                data[2],
+            )
         )
 
-    # UERANSIM encodes Authentication Response as:
-    #   3-octet 5GMM header + 1-octet NAS-KSI + 16-octet RES* value
-    # with no IEI wrapper around RES*. Standard-compliant UEs may wrap RES*
-    # in IEI 0x2D; try that first, then fall back to the direct offset.
-    res_star = None
 
-    # Standard scan: look for RES* IE (IEI 0x2D) after the 3-octet header.
-    idx = 3
-    while idx + 1 < len(data):
-        if data[idx] == 0x2D:
-            length = data[idx + 1]
-            candidate = data[idx + 2:idx + 2 + length]
-            if len(candidate) == length:
-                res_star = candidate
-                break
-        if idx + 2 <= len(data):
-            idx += 2 + data[idx + 1]
-        else:
+def _walk_ies(data: bytes, start: int):
+    """Yield (iei, length, value) TLV triples from `start` until the PDU ends."""
+    idx = start
+    while idx + 1 <= len(data):
+        iei = data[idx]
+        if idx + 2 > len(data):
             break
+        length = data[idx + 1]
+        end = idx + 2 + length
+        if end > len(data):
+            break
+        yield (iei, length, data[idx + 2:end])
+        idx = end
 
-    # Fallback: UERANSIM sends RES* as raw 16 octets at offset 4
-    # (3-octet header + 1-octet NAS-KSI, no IEI wrapper).
-    if res_star is None and len(data) >= 20:
-        res_star = data[4:20]
+
+def parse_authentication_response(data: bytes) -> bytes:
+    """Parse a plain 5GMM Authentication Response and return RES* (16 octets).
+
+    RES* is carried in IE 0x2D (TS 24.501 §9.4.1.3). The IEs are walked; no
+    fixed offset is assumed.
+    """
+    _validate_header(data, AUTHENTICATION_RESPONSE)
+
+    res_star: Optional[bytes] = None
+    for iei, length, value in _walk_ies(data, 3):
+        if iei == IEI_RES_STAR and length == 16:
+            res_star = value
+            break
 
     if res_star is None:
         logger.warning("Authentication Response raw bytes: %s", data.hex())
-        raise Nas5gError("Authentication Response RES* not found")
-    if len(res_star) != 16:
-        raise Nas5gError(f"Authentication Response RES* must contain 16 octets, got {len(res_star)}")
+        raise Nas5gError("Authentication Response RES* (IEI 0x2D, 16 octets) not found")
     return res_star
+
+
+def parse_authentication_failure(data: bytes) -> AuthenticationFailure:
+    """Parse a plain 5GMM Authentication Failure and return (cause, AUTS).
+
+    The cause octet is at offset 3. When the cause is #21 (synch failure), an
+    optional IE 0x30 (Authentication Failure Parameter, 14 octets) carries AUTS.
+    """
+    _validate_header(data, AUTHENTICATION_FAILURE)
+    if len(data) < 4:
+        raise Nas5gError("Authentication Failure missing its cause octet")
+    cause = data[3]
+
+    auts: Optional[bytes] = None
+    if cause == 21:
+        for iei, length, value in _walk_ies(data, 4):
+            if iei == IEI_AUTH_FAILURE_PARAM and length == 14:
+                auts = value
+                break
+
+    return AuthenticationFailure(cause=cause, auts=auts)
+
+
+def parse_nas_pdu(data: bytes) -> Tuple[int, Any]:
+    """Classify a plain 5GMM NAS PDU and return (message_type, parsed_body).
+
+    Supported bodies: AuthenticationResponse -> bytes (RES*),
+    AuthenticationFailure -> AuthenticationFailure.
+    """
+    if len(data) < 3:
+        raise Nas5gError("5GMM NAS PDU too short for a 3-octet header")
+    if data[0] != FIVE_GMM_EPD:
+        raise Nas5gError("expected 5GMM Extended Protocol Discriminator")
+    if (data[1] >> 4) != SECURITY_HEADER_PLAIN:
+        raise Nas5gError("expected a plain 5GMM NAS PDU")
+    msg_type = data[2]
+    if msg_type == AUTHENTICATION_RESPONSE:
+        return msg_type, parse_authentication_response(data)
+    if msg_type == AUTHENTICATION_FAILURE:
+        return msg_type, parse_authentication_failure(data)
+    raise Nas5gError(f"unsupported 5GMM message type {message_type_name(msg_type)}")
+
+
+if __name__ == "__main__":
+    import doctest
+
+    doctest.testmod()
