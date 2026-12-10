@@ -190,22 +190,34 @@ def parse_authentication_response(data: bytes) -> bytes:
             % (AUTHENTICATION_RESPONSE, AUTHENTICATION_RESPONSE, data[2], data[2])
         )
 
-    # Scan for RES* IE (IEI 0x2D) after the 3-octet header.
-    # RES* IE: IEI (1 octet) + Length (1 octet) + Value (16 octets for 128-bit RES*).
+    # UERANSIM encodes Authentication Response as:
+    #   3-octet 5GMM header + 1-octet NAS-KSI + 16-octet RES* value
+    # with no IEI wrapper around RES*. Standard-compliant UEs may wrap RES*
+    # in IEI 0x2D; try that first, then fall back to the direct offset.
+    res_star = None
+
+    # Standard scan: look for RES* IE (IEI 0x2D) after the 3-octet header.
     idx = 3
     while idx + 1 < len(data):
         if data[idx] == 0x2D:
             length = data[idx + 1]
-            res_star = data[idx + 2:idx + 2 + length]
-            if len(res_star) != length:
-                raise Nas5gError("Authentication Response RES* is truncated")
-            if len(res_star) != 16:
-                raise Nas5gError(f"Authentication Response RES* must contain 16 octets, got {len(res_star)}")
-            return res_star
-        # Skip unknown Type-1 IE (IEI + 1-octet length + value)
+            candidate = data[idx + 2:idx + 2 + length]
+            if len(candidate) == length:
+                res_star = candidate
+                break
         if idx + 2 <= len(data):
             idx += 2 + data[idx + 1]
         else:
             break
 
-    raise Nas5gError("Authentication Response RES* not found")
+    # Fallback: UERANSIM sends RES* as raw 16 octets at offset 4
+    # (3-octet header + 1-octet NAS-KSI, no IEI wrapper).
+    if res_star is None and len(data) >= 20:
+        res_star = data[4:20]
+
+    if res_star is None:
+        logger.warning("Authentication Response raw bytes: %s", data.hex())
+        raise Nas5gError("Authentication Response RES* not found")
+    if len(res_star) != 16:
+        raise Nas5gError(f"Authentication Response RES* must contain 16 octets, got {len(res_star)}")
+    return res_star
