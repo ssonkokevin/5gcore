@@ -288,11 +288,37 @@ def parse_authentication_failure(data: bytes) -> AuthenticationFailure:
     return AuthenticationFailure(cause=cause, auts=auts)
 
 
+def security_mode_command(ngksi: int = 7) -> bytes:
+    """Build a plain 5GMM Security Mode Command (TS 24.501 §9.4.3.1).
+
+    Sent before NAS security is active, so the security header is plain.
+    Selects 128-NIA2 for integrity and 128-NEA2 for ciphering.
+    """
+    if not 0 <= ngksi <= 7:
+        raise Nas5gError("NAS key set identifier must be in 0..7")
+    # Header: EPD=0x7E, sec_hdr=plain(0), NAS-KSI=ngksi (all in octet 2), Type=0x5D
+    header = bytes([FIVE_GMM_EPD, (SECURITY_HEADER_PLAIN << 4) | ngksi, SECURITY_MODE_COMMAND])
+    # Selected NAS security algorithms: integrity=128-NIA2(1) | ciphering=128-NEA2(1)
+    selected_algs = 0x11
+    # Replayed UE security capabilities (IEI 0x50): integrity=NIA2, ciphering=NEA2
+    replayed = bytes([0x50, 0x02, 0x11, 0x11])
+    return header + bytes([selected_algs]) + replayed
+
+
+def parse_security_mode_complete(data: bytes) -> None:
+    """Parse a plain 5GMM Security Mode Complete (TS 24.501 §9.4.3.2).
+
+    Returns None on success; raises Nas5gError on invalid input.
+    """
+    _validate_header(data, SECURITY_MODE_COMPLETE)
+
+
 def parse_nas_pdu(data: bytes) -> Tuple[int, Any]:
     """Classify a plain 5GMM NAS PDU and return (message_type, parsed_body).
 
     Supported bodies: AuthenticationResponse -> bytes (RES*),
-    AuthenticationFailure -> AuthenticationFailure.
+    AuthenticationFailure -> AuthenticationFailure,
+    SecurityModeComplete -> None.
     """
     if len(data) < 3:
         raise Nas5gError("5GMM NAS PDU too short for a 3-octet header")
@@ -305,6 +331,8 @@ def parse_nas_pdu(data: bytes) -> Tuple[int, Any]:
         return msg_type, parse_authentication_response(data)
     if msg_type == AUTHENTICATION_FAILURE:
         return msg_type, parse_authentication_failure(data)
+    if msg_type == SECURITY_MODE_COMPLETE:
+        return msg_type, parse_security_mode_complete(data)
     raise Nas5gError(f"unsupported 5GMM message type {message_type_name(msg_type)}")
 
 
