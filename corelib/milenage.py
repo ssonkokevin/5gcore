@@ -81,6 +81,8 @@ FC_KSEAF = 0x6C         # KSEAF from KAUSF       (TS 33.501 A.7)
 FC_KAMF = 0x6D          # KAMF from KSEAF        (TS 33.501 A.7)
 FC_KASME = 0x10         # KASME from CK||IK      (TS 33.401 A.2)
 FC_CK_IK_PRIME = 0x20   # CK'/IK' for EAP-AKA'   (TS 33.402)
+FC_KNAS_ENC = 0x40      # K_NAS_enc from KAMF      (TS 33.501 A.7)
+FC_KNAS_INT = 0x41      # K_NAS_int from KAMF      (TS 33.501 A.7)
 
 
 def kdf(key: bytes, fc: int, *params: bytes) -> bytes:
@@ -118,6 +120,92 @@ def kamf(kseaf_value: bytes, supi: str, abba: bytes = b"\x00\x00") -> bytes:
 def kasme(ck: bytes, ik: bytes, sn_id: bytes, sqn_xor_ak: bytes) -> bytes:
     """KASME — TS 33.401 Annex A.2. `sn_id` is the 3-octet PLMN identity."""
     return kdf(ck + ik, FC_KASME, sn_id, sqn_xor_ak)
+
+
+def knas_enc(kamf: bytes) -> bytes:
+    """K_NAS_enc — TS 33.501 Annex A.7. 128-bit NAS encryption key."""
+    return kdf(kamf, FC_KNAS_ENC, b"enc")[:16]
+
+
+def knas_int(kamf: bytes) -> bytes:
+    """K_NAS_int — TS 33.501 Annex A.7. 128-bit NAS integrity key."""
+    return kdf(kamf, FC_KNAS_INT, b"int")[:16]
+
+
+# ---------------------------------------------------------------------------
+# NAS security algorithms (128-NEA2 / 128-NIA2)
+# ---------------------------------------------------------------------------
+
+def _cmac(key: bytes, data: bytes) -> bytes:
+    """AES-CMAC (RFC 4493) built on AES-ECB. Returns 16-byte tag."""
+    block_size = 16
+    zero = b"\x00" * block_size
+
+    # Subkey generation: L = AES(K, 0)
+    l = _encrypt(key, zero)
+    msb = l[0] >> 7
+    k1 = _xor(rotate_left(l, 1), b"\x00" * 15 + b"\x87") if msb else _xor(rotate_left(l, 1), zero)
+    k2 = _xor(rotate_left(k1, 1), b"\x00" * 15 + b"\x87") if k1[0] >> 7 else _xor(rotate_left(k1, 1), zero)
+
+    # Split data into complete blocks
+    n = (len(data) + block_size - 1) // block_size
+    if n == 0:
+        n = 1
+    blocks = [data[i * block_size:(i + 1) * block_size] for i in range(n)]
+    last = blocks[-1]
+    if len(last) < block_size:
+        last = last + b"\x80" + b"\x00" * (block_size - len(last) - 1)
+        last = _xor(last, k2)
+    else:
+        last = _xor(last, k1)
+
+    # CBC-MAC
+    y = b"\x00" * block_size
+    for block in blocks[:-1]:
+        y = _encrypt(key, _xor(y, block))
+    y = _encrypt(key, _xor(y, last))
+    return y
+
+
+def nea2_encrypt(key: bytes, count: int, bearer: int, direction: int, data: bytes) -> bytes:
+    """128-NEA2 encryption (AES-CTR). TS 33.501 Annex A.4."""
+    if len(key) != 16:
+        raise ValueError("K_NAS_enc must be 16 bytes")
+    # Counter block: COUNT(4) | bearer(5b) | direction(1b) | spare(2b) | zeros(8)
+    ctr = bytearray(16)
+    ctr[0:4] = count.to_bytes(4, "big")
+    ctr[4] = ((bearer & 0x1F) << 3) | ((direction & 0x1) << 2)  # spare bits = 0
+    # ctr[5:15] already zero; ctr[15] is the incrementing byte
+    out = bytearray()
+    block_size = 16
+    for i in range(0, len(data), block_size):
+        block = bytes(ctr)
+        keystream = _encrypt(key, block)
+        chunk = data[i:i + block_size]
+        out.extend(_xor(keystream, chunk)[:len(chunk)])
+        # Increment counter (128-bit big-endian)
+        ctr[15] = (ctr[15] + 1) & 0xFF
+    return bytes(out)
+
+
+def nea2_decrypt(key: bytes, count: int, bearer: int, direction: int, data: bytes) -> bytes:
+    """128-NEA2 decryption (same as encryption — XOR with keystream)."""
+    return nea2_encrypt(key, count, bearer, direction, data)
+
+
+def nia2_mac(key: bytes, count: int, bearer: int, direction: int, data: bytes) -> bytes:
+    """128-NIA2 integrity (AES-CMAC). Returns 4-byte MAC (MSB 32 bits).
+    TS 33.501 Annex A.5 — input is COUNT || bearer || direction || data.
+    """
+    if len(key) != 16:
+        raise ValueError("K_NAS_int must be 16 bytes")
+    # NAS MAC input: COUNT(4) | bearer(5b) | direction(1b) | spare(2b) | data
+    header = bytearray(5)
+    header[0:4] = count.to_bytes(4, "big")
+    header[4] = ((bearer & 0x1F) << 3) | ((direction & 0x1) << 2)
+    mac_input = bytes(header) + data
+    tag = _cmac(key, mac_input)
+    return tag[:4]  # Truncate to 32 bits
 
 
 def hxres_star(rand: bytes, res_star_value: bytes) -> bytes:
