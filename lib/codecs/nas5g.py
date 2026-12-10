@@ -13,6 +13,7 @@ from pycrate_mobile.TS24501_FGMM import (
 
 
 REGISTRATION_REQUEST = 65
+AUTHENTICATION_RESPONSE = 83
 FIVE_GMM_EPD = 126
 SECURITY_HEADER_PLAIN = 0
 MAX_NAS_PDU_LENGTH = 65535
@@ -179,7 +180,7 @@ def parse_authentication_response(data: bytes) -> bytes:
     if (data[1] >> 4) != SECURITY_HEADER_PLAIN:
         logger.debug("Authentication Response raw bytes: %s", data.hex())
         raise Nas5gError("expected a plain 5GMM Authentication Response")
-    if data[2] != 87:
+    if data[2] != AUTHENTICATION_RESPONSE:
         logger.debug("Authentication Response raw bytes: %s", data.hex())
         raise Nas5gError("expected Authentication Response message type")
 
