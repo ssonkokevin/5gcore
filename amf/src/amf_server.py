@@ -325,6 +325,11 @@ def _handle_uplink_nas_transport(pdu: bytes, connection: wire.Connection) -> Non
         return
     received_hxres_star = hxres_star(context.rand, res_star_value)
     if not hmac.compare_digest(received_hxres_star, context.hxres_star):
+        logger.warning(
+            "5G-AKA RES* mismatch: rand=%s res_star=%s computed_hxres_star=%s expected_hxres_star=%s",
+            context.rand.hex(), res_star_value.hex(),
+            received_hxres_star.hex(), context.hxres_star.hex(),
+        )
         _mark_authentication_failed(context, "RES* did not match HXRES*")
         return
     if context.ausf_url is None or context.auth_context_id is None:
