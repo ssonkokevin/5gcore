@@ -85,6 +85,7 @@ AMF_NG_SETUP = ngap_codec.NGSetupConfig(
 LMF_TIMEOUT = float(os.getenv("AMF_LMF_TIMEOUT", "5"))
 DISCOVERY_TTL = float(os.getenv("AMF_DISCOVERY_TTL", "10"))
 AUSF_TIMEOUT = float(os.getenv("AMF_AUSF_TIMEOUT", "5"))
+MAX_RESYNC_ATTEMPTS = 2
 SERVING_NETWORK_NAME = (
     f"5G:mnc{PLMN['mnc'].zfill(3)}.mcc{PLMN['mcc']}.3gppnetwork.org"
 )
@@ -127,6 +128,7 @@ class UeContext:
     hxres_star: Optional[bytes]
     supi: Optional[str]
     kseaf: Optional[bytes]
+    resync_attempts: int
     updated_at: float
 
 
@@ -218,6 +220,7 @@ def _handle_initial_ue_message(pdu: bytes, connection: wire.Connection) -> Optio
         hxres_star=None,
         supi=None,
         kseaf=None,
+        resync_attempts=0,
         updated_at=time.time(),
     )
     with _ue_context_lock:
@@ -301,6 +304,71 @@ def _handle_initial_ue_message(pdu: bytes, connection: wire.Connection) -> Optio
     return downlink
 
 
+def _send_authentication_challenge(
+    context: UeContext, rand: bytes, autn: bytes, expected_hxres_star: bytes
+) -> Optional[bytes]:
+    """Encode and downlink a 5G-AKA Authentication Request; returns the NGAP PDU."""
+    try:
+        nas_pdu = nas5g_codec.authentication_request(rand, autn, nas_ksi=0)
+        downlink = ngap_codec.downlink_nas_transport(
+            context.amf_ue_ngap_id,
+            context.ran_ue_ngap_id,
+            nas_pdu,
+        )
+    except (nas5g_codec.Nas5gError, ngap_codec.NgapError) as exc:
+        _mark_authentication_failed(context, f"could not encode authentication challenge: {exc}")
+        return None
+    return downlink
+
+
+def _resynchronize_with_ausf(context: UeContext, auts: bytes) -> Optional[Dict[str, Any]]:
+    """Ask the AUSF/UDM for a fresh vector using the UE's AUTS.
+
+    Returns the challenge body (auth_context_id, rand, autn, hxres_star) or None.
+    """
+    if context.rand is None or context.ausf_url is None:
+        _mark_authentication_failed(context, "authentication context lacks vector data")
+        return None
+    try:
+        status, body = request_json(
+            "POST",
+            f"{context.ausf_url}/nausf-auth/v1/ue-authentications",
+            {
+                "supi_or_suci": context.supi_or_suci,
+                "serving_network_name": SERVING_NETWORK_NAME,
+                "resynchronization_info": {
+                    "rand": context.rand.hex(),
+                    "auts": auts.hex(),
+                },
+            },
+            timeout=AUSF_TIMEOUT,
+        )
+    except TransportError as exc:
+        _mark_authentication_failed(context, f"AUSF resync unavailable: {exc}")
+        return None
+    if status != 200 or not isinstance(body, dict):
+        _mark_authentication_failed(context, f"AUSF resync returned HTTP {status}")
+        return None
+    try:
+        auth_context_id = body["auth_context_id"]
+        rand = bytes.fromhex(body["rand"])
+        autn = bytes.fromhex(body["autn"])
+        expected_hxres_star = bytes.fromhex(body["hxres_star"])
+    except (KeyError, TypeError, ValueError) as exc:
+        _mark_authentication_failed(context, f"AUSF resync malformed challenge: {exc}")
+        return None
+    if (not isinstance(auth_context_id, str) or not auth_context_id
+            or (len(rand), len(autn), len(expected_hxres_star)) != (16, 16, 16)):
+        _mark_authentication_failed(context, "AUSF resync returned invalid challenge lengths")
+        return None
+    return {
+        "auth_context_id": auth_context_id,
+        "rand": rand,
+        "autn": autn,
+        "hxres_star": expected_hxres_star,
+    }
+
+
 def _handle_uplink_nas_transport(pdu: bytes, connection: wire.Connection) -> None:
     uplink = ngap_codec.parse_uplink_nas_transport(pdu)
     peer = repr(getattr(connection, "peer", None))
@@ -316,17 +384,78 @@ def _handle_uplink_nas_transport(pdu: bytes, connection: wire.Connection) -> Non
         return
 
     try:
-        res_star_value = nas5g_codec.parse_authentication_response(uplink.nas_pdu)
+        msg_type, body = nas5g_codec.parse_nas_pdu(uplink.nas_pdu)
     except nas5g_codec.Nas5gError as exc:
-        _mark_authentication_failed(context, f"invalid NAS Authentication Response: {exc}")
+        _mark_authentication_failed(context, f"invalid NAS PDU: {exc}")
         return
+
+    if msg_type == nas5g_codec.AUTHENTICATION_FAILURE:
+        failure: nas5g_codec.AuthenticationFailure = body
+        logger.warning(
+            "5G-AKA Authentication Failure for RAN UE NGAP ID %s: %s "
+            "(cause %s) AUTS=%s",
+            uplink.ran_ue_ngap_id,
+            nas5g_codec.message_type_name(msg_type),
+            failure.cause,
+            failure.auts.hex() if failure.auts else None,
+        )
+        if failure.cause != 21 or failure.auts is None:
+            _mark_authentication_failed(
+                context, f"authentication failure cause {failure.cause}"
+            )
+            return
+        if context.resync_attempts >= MAX_RESYNC_ATTEMPTS:
+            _mark_authentication_failed(
+                context, "maximum resynchronization attempts reached"
+            )
+            return
+        challenge = _resynchronize_with_ausf(context, failure.auts)
+        if challenge is None:
+            return
+        downlink = _send_authentication_challenge(
+            context, challenge["rand"], challenge["autn"], challenge["hxres_star"]
+        )
+        if downlink is None:
+            return
+        challenge_context = replace(
+            context,
+            state="authentication-pending",
+            auth_context_id=challenge["auth_context_id"],
+            rand=challenge["rand"],
+            hxres_star=challenge["hxres_star"],
+            resync_attempts=context.resync_attempts + 1,
+            updated_at=time.time(),
+        )
+        if not _set_ue_context(challenge_context, expected=context):
+            logger.info(
+                "discarded stale 5G-AKA resync challenge for RAN UE NGAP ID %s",
+                uplink.ran_ue_ngap_id,
+            )
+            return
+        logger.info(
+            "sent resynchronized 5G-AKA Authentication Request (attempt %d) for RAN UE NGAP ID %s",
+            challenge_context.resync_attempts,
+            uplink.ran_ue_ngap_id,
+        )
+        return
+
+    if msg_type != nas5g_codec.AUTHENTICATION_RESPONSE:
+        _mark_authentication_failed(
+            context, f"unexpected NAS message {nas5g_codec.message_type_name(msg_type)}"
+        )
+        return
+
+    res_star_value: bytes = body
     if context.rand is None or context.hxres_star is None:
         _mark_authentication_failed(context, "authentication context lacks vector data")
         return
     received_hxres_star = hxres_star(context.rand, res_star_value)
     if not hmac.compare_digest(received_hxres_star, context.hxres_star):
         logger.warning(
-            "5G-AKA RES* mismatch: rand=%s res_star=%s computed_hxres_star=%s expected_hxres_star=%s",
+            "5G-AKA RES* mismatch for RAN UE NGAP ID %s: %s rand=%s "
+            "res_star=%s computed_hxres_star=%s expected_hxres_star=%s",
+            uplink.ran_ue_ngap_id,
+            nas5g_codec.message_type_name(msg_type),
             context.rand.hex(), res_star_value.hex(),
             received_hxres_star.hex(), context.hxres_star.hex(),
         )
