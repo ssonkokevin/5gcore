@@ -70,8 +70,8 @@ PUBLIC_HOST = os.getenv("AMF_PUBLIC_HOST", "amf.core.local")
 IPV4 = os.getenv("AMF_IPV4", "")
 NRF_URL = f"http://{os.getenv('NRF_ADDR', 'custom-nrf')}:{os.getenv('NRF_PORT', '8000')}"
 PLMN = {
-    "mcc": os.getenv("PLMN_MCC", "641"),
-    "mnc": os.getenv("PLMN_MNC", "020"),
+    "mcc": os.getenv("PLMN_MCC", "001"),
+    "mnc": os.getenv("PLMN_MNC", "010"),
 }
 AMF_NG_SETUP = ngap_codec.NGSetupConfig(
     plmn=ngap_codec.plmn_identity(PLMN["mcc"], PLMN["mnc"]),

@@ -113,12 +113,12 @@ def derive_opc(op: str, k: str) -> str:
 
 
 def serving_plmn() -> bytes:
-    return plmn_id(os.getenv("PLMN_MCC", "641"), os.getenv("PLMN_MNC", "020"))
+    return plmn_id(os.getenv("PLMN_MCC", "001"), os.getenv("PLMN_MNC", "010"))
 
 
 def serving_network_name() -> str:
-    mcc = os.getenv("PLMN_MCC", "641")
-    mnc = os.getenv("PLMN_MNC", "020")
+    mcc = os.getenv("PLMN_MCC", "001")
+    mnc = os.getenv("PLMN_MNC", "010")
     return os.getenv(
         "SERVING_NETWORK_NAME", f"5G:mnc{mnc.zfill(3)}.mcc{mcc}.3gppnetwork.org"
     )

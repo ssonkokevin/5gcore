@@ -483,8 +483,8 @@ services:
       - REDIS_PASSWORD=${REDIS_PASSWORD:-change-me}
       - LOG_LEVEL=${LOG_LEVEL:-info}
       - OPERATOR_KEY=${OPERATOR_KEY:-00000000000000000000000000000000}
-      - PLMN_MCC=${PLMN_MCC:-641}
-      - PLMN_MNC=${PLMN_MNC:-020}
+      - PLMN_MCC=${PLMN_MCC:-001}
+      - PLMN_MNC=${PLMN_MNC:-010}
       - NRF_ADDR=custom-nrf
       - NRF_PORT=8000
       # Authentication subscriptions and SQN are owned by the UDR.
@@ -532,8 +532,8 @@ services:
       - NRF_HEARTBEAT_TIMER=${NRF_HEARTBEAT_TIMER:-30}
       - UDM_ADDR=custom-udm
       - UDM_PORT=8080
-      - PLMN_MCC=${PLMN_MCC:-641}
-      - PLMN_MNC=${PLMN_MNC:-020}
+      - PLMN_MCC=${PLMN_MCC:-001}
+      - PLMN_MNC=${PLMN_MNC:-010}
       - LOG_LEVEL=${LOG_LEVEL:-info}
     volumes:
       - ./ausf/src:/app/src
@@ -808,15 +808,15 @@ services:
       - AMF_PORT=80
       - NRF_ADDR=nrf
       - NRF_PORT=8000
-      - GUAMI_PLMN_MCC=${PLMN_MCC:-641}
-      - GUAMI_PLMN_MNC=${PLMN_MNC:-020}
+      - GUAMI_PLMN_MCC=${PLMN_MCC:-001}
+      - GUAMI_PLMN_MNC=${PLMN_MNC:-010}
       - GUAMI_REGION_ID=1
       - GUAMI_SET_ID=1
-      - TAI_PLMN_MCC=${PLMN_MCC:-641}
-      - TAI_PLMN_MNC=${PLMN_MNC:-020}
+      - TAI_PLMN_MCC=${PLMN_MCC:-001}
+      - TAI_PLMN_MNC=${PLMN_MNC:-010}
       - TAI_TAC=1
-      - PLMN_SUPPORT_0_MCC=${PLMN_MCC:-641}
-      - PLMN_SUPPORT_0_MNC=${PLMN_MNC:-020}
+      - PLMN_SUPPORT_0_MCC=${PLMN_MCC:-001}
+      - PLMN_SUPPORT_0_MNC=${PLMN_MNC:-010}
       - PLMN_SUPPORT_0_TAC=1
       - N2_INTERFACE_AMF_ADDR=amf
       - N2_INTERFACE_AMF_PORT=38412
@@ -1014,8 +1014,8 @@ services:
       - NRF_ADDR=custom-nrf
       - NRF_PORT=${CUSTOM_NRF_PORT:-8000}
       - NRF_HEARTBEAT_TIMER=${NRF_HEARTBEAT_TIMER:-30}
-      - PLMN_MCC=${PLMN_MCC:-641}
-      - PLMN_MNC=${PLMN_MNC:-020}
+      - PLMN_MCC=${PLMN_MCC:-001}
+      - PLMN_MNC=${PLMN_MNC:-010}
       - AMF_NAME=${AMF_NAME:-hamiltel-amf}
       - AMF_SST=${AMF_SST:-01}
       - AMF_SD=${AMF_SD:-}

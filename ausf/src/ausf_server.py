@@ -39,8 +39,8 @@ UDM_URL = f"http://{os.getenv('UDM_ADDR', 'custom-udm')}:{os.getenv('UDM_PORT', 
 AUTH_TIMEOUT = float(os.getenv("AUSF_UDM_TIMEOUT", "5"))
 AUTH_CONTEXT_TTL_SECONDS = 300
 MAX_AUTH_CONTEXTS = 2048
-PLMN_MCC = os.getenv("PLMN_MCC", "641")
-PLMN_MNC = os.getenv("PLMN_MNC", "020")
+PLMN_MCC = os.getenv("PLMN_MCC", "001")
+PLMN_MNC = os.getenv("PLMN_MNC", "010")
 if (
     len(PLMN_MCC) != 3
     or not PLMN_MCC.isascii()
