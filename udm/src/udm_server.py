@@ -1191,6 +1191,7 @@ def generate_auth_data(supi_or_suci: str, req: GenerateAuthDataRequest):
         crypto = get_crypto(creds["opc"])
         k_bytes = bytes.fromhex(creds["k"])
         sqn = creds["sqn"]
+        logger.debug("5G-AKA: using SQN=%d for %s", sqn, imsi)
 
         # AUTS resynchronisation (TS 33.102 §6.3.3, TS 29.503 §5.2.2.1).
         if req.resynchronization_info:
@@ -1209,6 +1210,9 @@ def generate_auth_data(supi_or_suci: str, req: GenerateAuthDataRequest):
                     status_code=403,
                     detail="AUTS_VERIFICATION_FAILED: MAC-S mismatch",
                 )
+            logger.debug(
+                "5G-AKA: recovered SQNms=%d from AUTS for %s", sqn, imsi
+            )
 
         av = crypto.generate_5g_he_av(
             k_bytes, sqn, bytes.fromhex(creds["amf"]),
