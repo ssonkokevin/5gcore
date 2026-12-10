@@ -387,7 +387,7 @@ def _handle_uplink_nas_transport(pdu: bytes, connection: wire.Connection) -> Opt
     with _ue_context_lock:
         context = _ue_contexts.get((peer, uplink.ran_ue_ngap_id))
     if (context is None or context.amf_ue_ngap_id != uplink.amf_ue_ngap_id
-            or context.state != "authentication-pending"):
+            or context.state not in ("authentication-pending", "security-mode-pending")):
         logger.warning(
             "ignored UplinkNASTransport without a matching authentication context "
             "(RAN UE NGAP ID %s)",
