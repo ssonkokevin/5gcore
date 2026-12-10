@@ -175,14 +175,20 @@ def parse_authentication_response(data: bytes) -> bytes:
     if len(data) < 4:
         raise Nas5gError("Authentication Response too short")
     if data[0] != FIVE_GMM_EPD:
-        logger.debug("Authentication Response raw bytes: %s", data.hex())
+        logger.warning("Authentication Response raw bytes: %s", data.hex())
         raise Nas5gError("expected 5GMM Extended Protocol Discriminator")
     if (data[1] >> 4) != SECURITY_HEADER_PLAIN:
-        logger.debug("Authentication Response raw bytes: %s", data.hex())
+        logger.warning("Authentication Response raw bytes: %s", data.hex())
         raise Nas5gError("expected a plain 5GMM Authentication Response")
     if data[2] != AUTHENTICATION_RESPONSE:
-        logger.debug("Authentication Response raw bytes: %s", data.hex())
-        raise Nas5gError("expected Authentication Response message type")
+        logger.warning(
+            "Authentication Response raw bytes: %s, expected message type %d (0x%02x), got %d (0x%02x)",
+            data.hex(), AUTHENTICATION_RESPONSE, AUTHENTICATION_RESPONSE, data[2], data[2],
+        )
+        raise Nas5gError(
+            "expected Authentication Response message type %d (0x%02x), got %d (0x%02x)"
+            % (AUTHENTICATION_RESPONSE, AUTHENTICATION_RESPONSE, data[2], data[2])
+        )
 
     # Scan for RES* IE (IEI 0x2D) after the 3-octet header.
     # RES* IE: IEI (1 octet) + Length (1 octet) + Value (16 octets for 128-bit RES*).
