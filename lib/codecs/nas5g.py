@@ -13,7 +13,7 @@ from pycrate_mobile.TS24501_FGMM import (
 
 
 REGISTRATION_REQUEST = 65
-AUTHENTICATION_RESPONSE = 83
+AUTHENTICATION_RESPONSE = 89
 FIVE_GMM_EPD = 126
 SECURITY_HEADER_PLAIN = 0
 MAX_NAS_PDU_LENGTH = 65535
@@ -175,14 +175,14 @@ def parse_authentication_response(data: bytes) -> bytes:
     if len(data) < 4:
         raise Nas5gError("Authentication Response too short")
     if data[0] != FIVE_GMM_EPD:
-        logger.warning("Authentication Response raw bytes: %s", data.hex())
+        logger.debug("Authentication Response raw bytes: %s", data.hex())
         raise Nas5gError("expected 5GMM Extended Protocol Discriminator")
     if (data[1] >> 4) != SECURITY_HEADER_PLAIN:
-        logger.warning("Authentication Response raw bytes: %s", data.hex())
+        logger.debug("Authentication Response raw bytes: %s", data.hex())
         raise Nas5gError("expected a plain 5GMM Authentication Response")
     if data[2] != AUTHENTICATION_RESPONSE:
-        logger.warning("Authentication Response raw bytes: %s", data.hex())
-        raise Nas5gError("expected Authentication Response message type, got %d" % data[2])
+        logger.debug("Authentication Response raw bytes: %s", data.hex())
+        raise Nas5gError("expected Authentication Response message type")
 
     # Scan for RES* IE (IEI 0x2D) after the 3-octet header.
     # RES* IE: IEI (1 octet) + Length (1 octet) + Value (16 octets for 128-bit RES*).
