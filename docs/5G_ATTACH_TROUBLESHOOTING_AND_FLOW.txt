@@ -1,0 +1,291 @@
+================================================================================
+5G ATTACH (REGISTRATION) — TROUBLESHOOTING STORY AND HOW IT WORKS
+================================================================================
+Written for someone who wants to understand how a phone (UE) joins a private
+5G core network, and what we had to fix to make it work in this lab.
+
+Written in plain language. No assumption you already know 5G.
+
+================================================================================
+SECTION 1 — THE BIG PICTURE: WHAT IS "ATTACH"?
+================================================================================
+
+"Attach" is what a phone does when it turns on and wants to use the network.
+In 5G it is called "Registration". The phone says "I am here, here is who I
+am, please let me onto the network."
+
+Think of it like entering a secure office building:
+
+  * The phone (UE) is the visitor arriving at the lobby.
+  * The gNB (base station / radio tower) is the lobby reception desk.
+  * The AMF (Access and Mobility Management Function) is the security officer
+    who checks your ID and decides if you are allowed in.
+  * The AUSF (Authentication Server Function) is the back-office that verifies
+    your credentials (like calling HR to confirm you are an employee).
+  * The UDM (Unified Data Management) is the employee database that holds your
+    secret key and sequence number.
+  * The UDR (Data Repository) is the filing cabinet where that database lives.
+
+Until the phone finishes "attach", it can only say "hello" — it cannot make
+calls, send texts, or use data.
+
+================================================================================
+SECTION 2 — THE STEP-BY-STEP ATTACH FLOW
+================================================================================
+
+Here is exactly what happens, in order, when the phone powers on:
+
+STEP 1 — Radio connection (gNB)
+  The phone searches for a cell tower. It finds our lab gNB and registers with
+  it over the air (NR radio). The gNB sets up a connection with the AMF
+  (called "NG Setup"). This is just the two network elements introducing
+  themselves: "I am a gNB", "I am an AMF, nice to meet you".
+
+STEP 2 — "Hello, I want to attach" (Initial Registration)
+  The phone sends an "Initial Registration Request" through the gNB to the AMF.
+  It carries a concealed identity called SUCI (an encrypted version of the
+  phone number / IMSI), because we do not want to broadcast the real phone
+  number over the air.
+
+STEP 3 — AMF asks AUSF for a challenge
+  The AMF does not know the phone's secret key. It asks the AUSF: "Please
+  authenticate this phone." The AUSF asks the UDM: "Please generate an
+  authentication vector for this subscriber."
+
+STEP 4 — UDM creates the challenge (5G-AKA)
+  The UDM looks up the subscriber in its database (the UDR filing cabinet).
+  It has a secret key (K) and a sequence number (SQN). It uses these to build
+  a "challenge":
+    * RAND — a random number
+    * AUTN — an authentication token (proves the network is real)
+    * XRES* — the expected correct answer (kept secret by the network)
+  The UDM sends RAND and AUTN back through AUSF to the AMF. It does NOT send
+  XRES* to the AMF (only AUSF needs that to check the answer later).
+
+STEP 5 — AMF sends the challenge to the phone
+  The AMF wraps RAND and AUTN into a NAS message called "Authentication
+  Request" and sends it to the phone through the gNB.
+
+STEP 6 — Phone answers (Authentication Response)
+  The phone has the same secret key (K) stored on its SIM/USIM. It uses RAND
+  and K to compute its own answer, called RES*. It sends an "Authentication
+  Response" carrying RES* back to the AMF.
+
+STEP 7 — Network verifies the answer
+  The AUSF compares the phone's RES* against the XRES* it got from the UDM.
+  If they match, the phone is genuinely who it claims to be. The AUSF tells
+  the AMF "authentication succeeded" and hands over a key (KSEAF) used to
+  protect later messages.
+
+STEP 8 — Attach complete (for now)
+  The AMF now knows the phone is authenticated. In a full commercial network
+  the next steps would be:
+    * Security Mode Command — turn on encryption and integrity protection
+    * Registration Accept — "you are officially attached, here is your temp ID"
+    * Registration Complete — phone says "thanks"
+    * PDU Session Setup — assign an IP address so data can flow
+
+In THIS lab, we stop after Step 7. Security Mode and Registration Accept are
+not implemented yet (known future work).
+
+================================================================================
+SECTION 3 — WHAT WENT WRONG (THE TROUBLESHOOTING STORY)
+================================================================================
+
+When we first ran the lab, the attach did not work. The phone kept failing
+and retrying. Here is how we found and fixed each problem, in the order we
+found them.
+
+-------------------------------------------------------------------------------
+PROBLEM 1 — Wrong PLMN in the environment file (.env)
+-------------------------------------------------------------------------------
+
+SYMPTOM:
+  The gNB sent "NG Setup Request" to the AMF, and the AMF rejected it with
+  "unknown-PLMN-or-SNPN". The attach never got past the radio introduction.
+
+WHAT A PLMN IS:
+  PLMN = Public Land Mobile Network. It is the network's identity, made of:
+    * MCC — Mobile Country Code (3 digits, e.g. 001)
+    * MNC — Mobile Network Code (2 or 3 digits, e.g. 010)
+  Think of it like the network's name and address. The gNB and the AMF must
+  agree on the same PLMN, or the AMF says "I do not serve this network".
+
+ROOT CAUSE:
+  /opt/net/5gcore/.env contained PLMN_MCC=641 and PLMN_MNC=020. These were
+  leftover values from a different (Hamiltel) stack. The custom AMF read them
+  at startup and advertised itself as PLMN 641/020. But UERANSIM's gNB and UE
+  were configured for PLMN 001/010. Mismatch → AMF rejected the gNB.
+
+FIX:
+  Edited .env so both lines read:
+      PLMN_MCC=001
+      PLMN_MNC=010
+  Then rebuilt and restarted the custom AMF container.
+
+-------------------------------------------------------------------------------
+PROBLEM 2 — 3-digit MNC "010" encoding mismatch
+-------------------------------------------------------------------------------
+
+SYMPTOM:
+  After fixing .env to 001/010, NG Setup STILL failed with
+  "unknown-PLMN-or-SNPN".
+
+WHAT HAPPENED:
+  A PLMN is sent over the wire as 3 bytes (octets). For MCC=001, MNC=010:
+
+    * TS 23.003 (the official spec) says encode it as:  00 01 10
+    * UERANSIM v3.3.0 (our lab tower) encodes it as:      00 01 01
+
+  The AMF's encoder followed the spec (00 01 10). UERANSIM sent 00 01 01.
+  They did not match, so the AMF still said "unknown PLMN".
+
+FIX:
+  Changed the MNC from 3-digit "010" to 2-digit "01" everywhere:
+    * .env: PLMN_MNC=01
+    * gnbcfg.yaml: mnc: "01"
+    * uecfg.yaml: mnc: "01"
+
+  With a 2-digit MNC, both the AMF and UERANSIM encode the PLMN identically
+  as 00 f1 10, and they match.
+
+-------------------------------------------------------------------------------
+PROBLEM 3 — PLMN octet-3 nibble order (code fix)
+-------------------------------------------------------------------------------
+
+SYMPTOM:
+  Even with 2-digit MNC, we wanted the AMF's encoder to be spec-correct.
+
+ROOT CAUSE:
+  lib/codecs/ngap.py function plmn_identity() encoded the third byte with the
+  MNC digits in the wrong order (nibble swap). TS 23.003 says the third byte
+  must be (MNC2 << 4) | MNC1. The code had it backwards.
+
+FIX:
+  Commit 74674fe: changed octet-3 encoding to (int(mnc[1]) << 4) | int(mnc[0]).
+  Updated the unit test expectations to match the spec-correct bytes.
+
+-------------------------------------------------------------------------------
+PROBLEM 4 — SQN (sequence number) mismatch
+-------------------------------------------------------------------------------
+
+SYMPTOM:
+  After PLMN was fixed, the phone DID get an Authentication Request, but then
+  sent back "Authentication Failure, cause #21 (synch failure)" with an AUTS
+  parameter.
+
+WHAT SQN IS:
+  SQN = Sequence Number. It is a counter that both the network and the phone
+  keep. It must increase by one every time an authentication happens. If the
+  network's SQN is not higher than the phone's stored SQN, the phone rejects
+  the challenge (to prevent replay attacks).
+
+ROOT CAUSE:
+  The UDM's SQN for this subscriber was not above the phone's stored SQN, so
+  the phone said "synch failure".
+
+FIX (implemented):
+  The UDM already advances and persists SQN after every vector. We added DEBUG
+  logging so we can see the SQN being used and recovered.
+  Quick unblock: set the subscriber's SQN to 000000001000 (hex = 4096) so the
+  phone accepts the challenge:
+      curl -X PUT http://127.0.0.1:8007/subscribers/001010000000191 \
+        -H "Content-Type: application/json" -d '{"sqn": 4096}'
+
+FIX (implemented):
+  Commit 6dd8555: the AMF now handles cause #21 + AUTS. It asks the AUSF/UDM
+  to resynchronize (using the AUTS the phone sent), gets a fresh challenge,
+  and sends a new Authentication Request. Up to 2 resync attempts per UE.
+
+================================================================================
+SECTION 4 — WHAT WORKS NOW (VERIFIED ON THE VM)
+================================================================================
+
+Running the lab on the VM at 10.44.44.121:
+
+  1. gNB starts and connects to AMF: "NG Setup procedure is successful"
+  2. UE finds the cell: "Selected cell plmn[001/01] tac[1] category[SUITABLE]"
+  3. UE sends Initial Registration
+  4. AMF sends Authentication Request (RAND + AUTN)
+  5. UE sends Authentication Response (RES*)
+  6. AMF verifies RES* against HXRES*: MATCH
+  7. AMF confirms with AUSF, gets KSEAF
+  8. AMF logs: "5G-AKA authentication succeeded for RAN UE NGAP ID 1"
+
+Attach (authentication) is complete. The phone is authenticated.
+
+================================================================================
+SECTION 5 — WHAT IS STILL NOT IMPLEMENTED (FUTURE WORK)
+================================================================================
+
+From KILOCODE_HANDOFF.md, the remaining gates in order:
+
+1. NAS Security Mode
+   AMF derives KAMF and K_NAS from KSEAF, then sends "Security Mode Command"
+   to turn on encryption and integrity protection. Phone answers with
+   "Security Mode Complete".
+   BLOCKER: "CryptoMobile Python module not found" — need a crypto backend
+   (pycryptodome or cryptography) and NAS security algorithms (128-NIA2 /
+   128-NEA2).
+
+2. Registration Accept / Complete
+   AMF sends "Registration Accept" with a temporary 5G-GUTI. Phone answers
+   with "Registration Complete". Now the phone is officially registered.
+
+3. N11 PDU Session Setup
+   Phone requests a data session (PDU) for an APN/DNN (e.g. "internet").
+   AMF talks to SMF (Session Management Function) over N11.
+
+4. UPF N3 / N6 Forwarding
+   UPF (User Plane Function) forwards data packets:
+     * N3 — between gNB and UPF (the radio data path)
+     * N6 — between UPF and the internet / data network
+   Without this, the phone is attached but cannot send or receive data.
+
+================================================================================
+SECTION 6 — FILES TOUCHED IN THIS LAB
+================================================================================
+
+  /opt/net/5gcore/lib/codecs/nas5g.py      — NAS message types, RES*/AUTS parsing
+  /opt/net/5gcore/lib/codecs/ngap.py       — NGAP PLMN encoding (octet-3 fix)
+  /opt/net/5gcore/amf/src/amf_server.py    — AMF state machine, resync flow
+  /opt/net/5gcore/udm/src/udm_server.py    — UDM SQN debug logging
+  /opt/net/5gcore/tests/test_nas5g.py      — Unit tests for auth parse
+  /opt/net/5gcore/tests/test_ngap_codec.py — Unit tests for PLMN encoding
+  /opt/net/5gcore/.env                     — PLMN_MCC/MNC set to 001/01
+  /opt/net/free5gc-compose/config/gnbcfg.yaml — gNB MNC changed to "01"
+  /opt/net/free5gc-compose/config/uecfg.yaml  — UE MNC changed to "01"
+
+================================================================================
+SECTION 7 — HOW TO RUN THE LAB AGAIN (VM COMMANDS)
+================================================================================
+
+SSH into the VM: ssh sysadmin@10.44.44.121  →  sudo -i
+
+# 1. Rebuild and start the custom core (already done, but re-run if needed)
+cd /opt/net/5gcore
+docker compose up -d --build custom-amf
+
+# 2. Start gNB (tower) first
+cd /opt/net/free5gc-compose/config
+docker run -d --name ueransim-gnb --network host \
+  -v "$(pwd):/config:ro" free5gc/ueransim:v4.3.0 \
+  /ueransim/nr-gnb -c /config/gnbcfg.yaml
+
+# 3. Wait ~8 seconds, then start UE (phone)
+sleep 8
+docker run -d --name ueransim-ue --network host \
+  -v "$(pwd):/config:ro" free5gc/ueransim:v4.3.0 \
+  /ueransim/nr-ue -c /config/uecfg.yaml
+
+# 4. Watch the AMF logs (another terminal)
+cd /opt/net/5gcore
+docker compose logs -f --tail=50 custom-amf 2>&1 | grep -v 'GET /health'
+
+# 5. Quick SQN unblock (if phone says synch failure again)
+curl -s -X PUT http://127.0.0.1:8007/subscribers/001010000000191 \
+  -H "Content-Type: application/json" -d '{"sqn": 4096}'
+
+================================================================================
+END OF DOCUMENT
+================================================================================
