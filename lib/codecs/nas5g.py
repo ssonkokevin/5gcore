@@ -7,13 +7,13 @@ from dataclasses import dataclass
 from typing import Any, Dict
 
 from pycrate_mobile.TS24501_FGMM import (
-    FGMMAuthenticationRequest,
     FGMMRegistrationRequest,
 )
 
 
 REGISTRATION_REQUEST = 65
-AUTHENTICATION_RESPONSE = 89
+AUTHENTICATION_REQUEST = 82
+AUTHENTICATION_RESPONSE = 83
 FIVE_GMM_EPD = 126
 SECURITY_HEADER_PLAIN = 0
 MAX_NAS_PDU_LENGTH = 65535
