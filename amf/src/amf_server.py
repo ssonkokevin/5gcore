@@ -37,7 +37,7 @@ for _p in (os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")),
         sys.path.insert(0, _p)
 from corelib import wire  # noqa: E402
 from corelib.http import TransportError, request_json  # noqa: E402
-from corelib.milenage import hxres_star  # noqa: E402
+from corelib.milenage import hxres_star, kamf, knas_enc, knas_int, nea2_encrypt, nia2_mac  # noqa: E402
 from corelib.nrf_client import NrfClient, service as nf_service  # noqa: E402
 from lib.codecs import ngap as ngap_codec  # noqa: E402
 from lib.codecs import nas5g as nas5g_codec  # noqa: E402
@@ -128,6 +128,12 @@ class UeContext:
     hxres_star: Optional[bytes]
     supi: Optional[str]
     kseaf: Optional[bytes]
+    kamf: Optional[bytes]
+    knas_enc: Optional[bytes]
+    knas_int: Optional[bytes]
+    dl_count: int
+    ul_count: int
+    security_active: bool
     resync_attempts: int
     updated_at: float
 
@@ -220,6 +226,12 @@ def _handle_initial_ue_message(pdu: bytes, connection: wire.Connection) -> Optio
         hxres_star=None,
         supi=None,
         kseaf=None,
+        kamf=None,
+        knas_enc=None,
+        knas_int=None,
+        dl_count=0,
+        ul_count=0,
+        security_active=False,
         resync_attempts=0,
         updated_at=time.time(),
     )
@@ -369,7 +381,7 @@ def _resynchronize_with_ausf(context: UeContext, auts: bytes) -> Optional[Dict[s
     }
 
 
-def _handle_uplink_nas_transport(pdu: bytes, connection: wire.Connection) -> None:
+def _handle_uplink_nas_transport(pdu: bytes, connection: wire.Connection) -> Optional[bytes]:
     uplink = ngap_codec.parse_uplink_nas_transport(pdu)
     peer = repr(getattr(connection, "peer", None))
     with _ue_context_lock:
@@ -439,6 +451,29 @@ def _handle_uplink_nas_transport(pdu: bytes, connection: wire.Connection) -> Non
         )
         return
 
+    if msg_type == nas5g_codec.SECURITY_MODE_COMPLETE:
+        if context.state != "security-mode-pending":
+            _mark_authentication_failed(context, "unexpected Security Mode Complete")
+            return
+        if context.knas_enc is None or context.knas_int is None:
+            _mark_authentication_failed(context, "security context lacks NAS keys")
+            return
+        _set_ue_context(
+            replace(
+                context,
+                state="registered",
+                security_active=True,
+                updated_at=time.time(),
+            ),
+            expected=context,
+        )
+        logger.info(
+            "Security Mode Complete received for RAN UE NGAP ID %s; "
+            "NAS security active",
+            uplink.ran_ue_ngap_id,
+        )
+        return
+
     if msg_type != nas5g_codec.AUTHENTICATION_RESPONSE:
         _mark_authentication_failed(
             context, f"unexpected NAS message {nas5g_codec.message_type_name(msg_type)}"
@@ -492,21 +527,44 @@ def _handle_uplink_nas_transport(pdu: bytes, connection: wire.Connection) -> Non
         _mark_authentication_failed(context, "AUSF returned invalid SUPI or KSEAF")
         return
 
+    # Derive KAMF and K_NAS keys from KSEAF.
+    k_amf = kamf(kseaf_value, SERVING_NETWORK_NAME)
+    k_enc = knas_enc(k_amf)
+    k_int = knas_int(k_amf)
+
     _set_ue_context(
         replace(
             context,
-            state="authenticated-awaiting-security-mode",
+            state="security-mode-pending",
             supi=supi,
             kseaf=kseaf_value,
+            kamf=k_amf,
+            knas_enc=k_enc,
+            knas_int=k_int,
+            dl_count=0,
+            ul_count=0,
+            security_active=False,
             updated_at=time.time(),
         ),
         expected=context,
     )
+    # Send Security Mode Command.
+    nas_pdu = nas5g_codec.security_mode_command(ngksi=7)
+    try:
+        downlink = ngap_codec.downlink_nas_transport(
+            context.amf_ue_ngap_id,
+            context.ran_ue_ngap_id,
+            nas_pdu,
+        )
+    except (nas5g_codec.Nas5gError, ngap_codec.NgapError) as exc:
+        _mark_authentication_failed(context, f"could not encode Security Mode Command: {exc}")
+        return
     logger.info(
         "5G-AKA authentication succeeded for RAN UE NGAP ID %s; "
-        "NAS Security Mode is not implemented",
+        "sent Security Mode Command",
         uplink.ran_ue_ngap_id,
     )
+    return downlink
 
 
 def handle_n2_pdu(pdu: bytes, connection: wire.Connection) -> Optional[bytes]:
@@ -529,8 +587,7 @@ def handle_n2_pdu(pdu: bytes, connection: wire.Connection) -> Optional[bytes]:
             ngap_codec.PROC_UPLINK_NAS_TRANSPORT,
             "UplinkNASTransport",
         ):
-            _handle_uplink_nas_transport(pdu, connection)
-            return None
+            return _handle_uplink_nas_transport(pdu, connection)
         else:
             logger.debug(
                 "NGAP procedure %s from %s is not implemented",
