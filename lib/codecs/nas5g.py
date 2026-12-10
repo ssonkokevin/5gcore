@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import Any, Dict
 
@@ -15,6 +16,8 @@ REGISTRATION_REQUEST = 65
 FIVE_GMM_EPD = 126
 SECURITY_HEADER_PLAIN = 0
 MAX_NAS_PDU_LENGTH = 65535
+
+logger = logging.getLogger("nas5g")
 
 
 class Nas5gError(ValueError):
