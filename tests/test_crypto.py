@@ -23,6 +23,11 @@ from corelib.milenage import (  # noqa: E402
     kasme,
     kdf,
     kausf,
+    knas_enc,
+    knas_int,
+    nea2_encrypt,
+    nea2_decrypt,
+    nia2_mac,
     plmn_id,
     res_star,
 )
@@ -181,6 +186,69 @@ class TestPlmnId(unittest.TestCase):
     def test_rejects_bad_mnc(self):
         with self.assertRaises(ValueError):
             plmn_id("001", "1")
+
+
+class TestNASSecurity(unittest.TestCase):
+    """NAS key derivation and 128-NEA2/128-NIA2 algorithm tests."""
+
+    def setUp(self):
+        try:
+            self.kamf = b"\x46" * 32  # 256-bit KAMF
+            self.k_enc = knas_enc(self.kamf)
+            self.k_int = knas_int(self.kamf)
+        except CryptoUnavailable as exc:
+            self.skipTest(str(exc))
+
+    def test_knas_keys_are_16_bytes(self):
+        self.assertEqual(len(self.k_enc), 16)
+        self.assertEqual(len(self.k_int), 16)
+
+    def test_knas_enc_and_int_differ(self):
+        self.assertNotEqual(self.k_enc, self.k_int)
+
+    def test_knas_deterministic(self):
+        self.assertEqual(knas_enc(self.kamf), self.k_enc)
+        self.assertEqual(knas_int(self.kamf), self.k_int)
+
+    def test_nea2_encrypt_decrypt_round_trip(self):
+        count = 0
+        bearer = 5
+        direction = 0  # downlink
+        plaintext = b"\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f"
+        ciphertext = nea2_encrypt(self.k_enc, count, bearer, direction, plaintext)
+        decrypted = nea2_decrypt(self.k_enc, count, bearer, direction, ciphertext)
+        self.assertEqual(decrypted, plaintext)
+
+    def test_nea2_different_counts_different_output(self):
+        plaintext = b"\x00" * 16
+        c1 = nea2_encrypt(self.k_enc, 0, 5, 0, plaintext)
+        c2 = nea2_encrypt(self.k_enc, 1, 5, 0, plaintext)
+        self.assertNotEqual(c1, c2)
+
+    def test_nia2_mac_is_4_bytes(self):
+        count = 0
+        bearer = 5
+        direction = 0
+        data = b"\x00\x01\x02\x03"
+        mac = nia2_mac(self.k_int, count, bearer, direction, data)
+        self.assertEqual(len(mac), 4)
+
+    def test_nia2_deterministic(self):
+        count = 0
+        bearer = 5
+        direction = 0
+        data = b"\x00\x01\x02\x03"
+        m1 = nia2_mac(self.k_int, count, bearer, direction, data)
+        m2 = nia2_mac(self.k_int, count, bearer, direction, data)
+        self.assertEqual(m1, m2)
+
+    def test_nia2_different_data_different_mac(self):
+        count = 0
+        bearer = 5
+        direction = 0
+        m1 = nia2_mac(self.k_int, count, bearer, direction, b"\x00" * 4)
+        m2 = nia2_mac(self.k_int, count, bearer, direction, b"\x01" * 4)
+        self.assertNotEqual(m1, m2)
 
 
 if __name__ == "__main__":

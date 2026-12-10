@@ -106,7 +106,26 @@ class RegistrationRequest(unittest.TestCase):
         self.assertEqual(nas5g.message_type_name(0x56), "AUTHENTICATION REQUEST")
         self.assertEqual(nas5g.message_type_name(0x57), "AUTHENTICATION RESPONSE")
         self.assertEqual(nas5g.message_type_name(0x59), "AUTHENTICATION FAILURE")
+        self.assertEqual(nas5g.message_type_name(0x5D), "SECURITY MODE COMMAND")
+        self.assertEqual(nas5g.message_type_name(0x5E), "SECURITY MODE COMPLETE")
         self.assertEqual(nas5g.message_type_name(0x99), "unknown (0x99)")
+
+    def test_security_mode_command_encodes_header_and_algorithms(self):
+        nas_pdu = nas5g.security_mode_command(ngksi=7)
+        self.assertEqual(nas_pdu[0], 0x7E)  # EPD
+        self.assertEqual(nas_pdu[1], 0x07)  # plain header, NAS-KSI=7
+        self.assertEqual(nas_pdu[2], 0x5D)  # Security Mode Command
+        self.assertEqual(nas_pdu[3], 0x11)  # integrity=NIA2, ciphering=NEA2
+
+    def test_security_mode_complete_parsing(self):
+        smc_complete = bytes.fromhex("7e005e")
+        msg_type, body = nas5g.parse_nas_pdu(smc_complete)
+        self.assertEqual(msg_type, nas5g.SECURITY_MODE_COMPLETE)
+        self.assertIsNone(body)
+
+    def test_security_mode_complete_rejects_wrong_type(self):
+        with self.assertRaises(nas5g.Nas5gError):
+            nas5g.parse_security_mode_complete(bytes.fromhex("7e0057"))
 
 
 if __name__ == "__main__":
