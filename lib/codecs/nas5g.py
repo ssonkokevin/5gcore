@@ -7,7 +7,6 @@ from typing import Any, Dict
 
 from pycrate_mobile.TS24501_FGMM import (
     FGMMAuthenticationRequest,
-    FGMMAuthenticationResponse,
     FGMMRegistrationRequest,
 )
 
@@ -166,26 +165,34 @@ def parse_authentication_response(data: bytes) -> bytes:
     if len(data) > MAX_NAS_PDU_LENGTH:
         raise Nas5gError(f"a 5GMM NAS PDU is limited to {MAX_NAS_PDU_LENGTH} octets")
 
-    message = FGMMAuthenticationResponse()
-    try:
-        message.from_bytes(bytes(data))
-        decoded = message.get_val_d()
-    except Exception as exc:
-        raise Nas5gError(f"5GMM Authentication Response could not be decoded: {exc}") from exc
+    # Manual parse of raw 5GMM Authentication Response (TS 24.501 §9.4.1.3).
+    # pycrate's FGMMAuthenticationResponse.from_bytes() expects ASN.1 PER
+    # encoding and cannot decode raw 3GPP NAS bytes from a live RAN.
+    if len(data) < 4:
+        raise Nas5gError("Authentication Response too short")
+    if data[0] != FIVE_GMM_EPD:
+        raise Nas5gError("expected 5GMM Extended Protocol Discriminator")
+    if (data[1] >> 4) != SECURITY_HEADER_PLAIN:
+        raise Nas5gError("expected a plain 5GMM Authentication Response")
+    if data[2] != 87:
+        raise Nas5gError("expected Authentication Response message type")
 
-    try:
-        header = decoded["5GMMHeader"]
-        if (header["EPD"], header["SecHdr"], header["Type"]) != (
-            FIVE_GMM_EPD,
-            SECURITY_HEADER_PLAIN,
-            87,
-        ):
-            raise Nas5gError("expected a plain 5GMM Authentication Response")
-        res_star = decoded["RES"]["V"]
-    except Nas5gError:
-        raise
-    except (KeyError, TypeError) as exc:
-        raise Nas5gError(f"Authentication Response has an invalid RES*: {exc}") from exc
-    if not isinstance(res_star, bytes) or len(res_star) != 16:
-        raise Nas5gError("Authentication Response RES* must contain 16 octets")
-    return res_star
+    # Scan for RES* IE (IEI 0x2D) after the 3-octet header.
+    # RES* IE: IEI (1 octet) + Length (1 octet) + Value (16 octets for 128-bit RES*).
+    idx = 3
+    while idx + 1 < len(data):
+        if data[idx] == 0x2D:
+            length = data[idx + 1]
+            res_star = data[idx + 2:idx + 2 + length]
+            if len(res_star) != length:
+                raise Nas5gError("Authentication Response RES* is truncated")
+            if len(res_star) != 16:
+                raise Nas5gError(f"Authentication Response RES* must contain 16 octets, got {len(res_star)}")
+            return res_star
+        # Skip unknown Type-1 IE (IEI + 1-octet length + value)
+        if idx + 2 <= len(data):
+            idx += 2 + data[idx + 1]
+        else:
+            break
+
+    raise Nas5gError("Authentication Response RES* not found")
