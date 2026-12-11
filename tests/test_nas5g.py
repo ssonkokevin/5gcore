@@ -74,6 +74,7 @@ class RegistrationRequest(unittest.TestCase):
             decoded.supi_or_suci,
             "suci-0-001-010-0000-0-0-000000191",
         )
+        self.assertEqual(decoded.ue_security_capabilities, bytes.fromhex("f0f0"))
 
     def test_rejects_another_message_type_and_malformed_input(self):
         other_message = REGISTRATION_REQUEST[:2] + b"\x42" + REGISTRATION_REQUEST[3:]
@@ -136,11 +137,17 @@ class RegistrationRequest(unittest.TestCase):
         self.assertEqual(nas5g.message_type_name(0x99), "unknown (0x99)")
 
     def test_security_mode_command_encodes_header_and_algorithms(self):
-        nas_pdu = nas5g.security_mode_command(ngksi=7)
+        caps = bytes.fromhex("f0f0")
+        nas_pdu = nas5g.security_mode_command(
+            ngksi=0, replayed_ue_security_capabilities=caps
+        )
         self.assertEqual(nas_pdu[0], 0x7E)  # EPD
-        self.assertEqual(nas_pdu[1], 0x07)  # plain header, NAS-KSI=7
+        self.assertEqual(nas_pdu[1], 0x00)  # plain security header (inner)
         self.assertEqual(nas_pdu[2], 0x5D)  # Security Mode Command
-        self.assertEqual(nas_pdu[3], 0x11)  # integrity=NIA2, ciphering=NEA2
+        self.assertEqual(nas_pdu[3], 0x22)  # ciphering=NEA2, integrity=NIA2
+        self.assertEqual(nas_pdu[4], 0x00)  # ngKSI octet (native, KSI 0)
+        self.assertEqual(nas_pdu[5], 0x02)  # replayed caps LV length
+        self.assertEqual(nas_pdu[6:8], caps)
 
     def test_security_mode_complete_parsing(self):
         smc_complete = bytes.fromhex("7e005e")
@@ -157,22 +164,30 @@ class RegistrationRequest(unittest.TestCase):
         self.assertEqual(nas5g.message_type_name(0x43), "REGISTRATION COMPLETE")
 
     def test_registration_accept_encoding(self):
-        guti = bytes.fromhex("00f110000100010001020304")
-        nas_pdu = nas5g.registration_accept(guti, nas_ksi=7)
+        # 11-octet GUTI value: F2 + PLMN 001/010 + region 1 + set/ptr + TMSI
+        guti = bytes.fromhex("f200011001000001020304")
+        self.assertEqual(len(guti), 11)
+        nas_pdu = nas5g.registration_accept(guti)
         self.assertEqual(nas_pdu[0], 0x7E)  # EPD
-        self.assertEqual(nas_pdu[1], 0x07)  # plain header, NAS-KSI=7
+        self.assertEqual(nas_pdu[1], 0x00)  # plain security header (inner)
         self.assertEqual(nas_pdu[2], 0x42)  # Registration Accept
-        self.assertEqual(nas_pdu[3], 0x01)  # 5GS registration result: 3GPP access
-        # GUTI IE (IEI 0x77, length 12)
-        self.assertEqual(nas_pdu[4], 0x77)
-        self.assertEqual(nas_pdu[5], 12)
-        self.assertEqual(nas_pdu[6:18], guti)
-        # TAI list IE (IEI 0x57)
-        tai_iei = nas_pdu[18]
-        self.assertEqual(tai_iei, 0x57)
-        # Allowed NSSAI IE (IEI 0x20)
-        nssai_iei = nas_pdu[-7]  # last IE's IEI
-        self.assertEqual(nssai_iei, 0x20)
+        # 5GS registration result LV: length 1, 3GPP access allowed
+        self.assertEqual(nas_pdu[3:5], b"\x01\x01")
+        # 5G-GUTI TLV-E (IEI 0x77, 2-octet length 11)
+        self.assertEqual(nas_pdu[5], 0x77)
+        self.assertEqual(nas_pdu[6:8], b"\x00\x0b")
+        self.assertEqual(nas_pdu[8:19], guti)
+        # TAI list TLV (IEI 0x54): type 0x00, PLMN 001/010, TAC 000001
+        tai_iei = nas_pdu[19]
+        self.assertEqual(tai_iei, 0x54)
+        self.assertEqual(nas_pdu[20], 7)
+        self.assertEqual(nas_pdu[21], 0x00)
+        self.assertEqual(nas_pdu[22:25], b"\x00\x01\x10")
+        self.assertEqual(nas_pdu[25:28], b"\x00\x00\x01")
+        # Allowed NSSAI TLV (IEI 0x15): len 5, S-NSSAI len 4, SST 1, SD 010203
+        self.assertEqual(nas_pdu[28], 0x15)
+        self.assertEqual(nas_pdu[29], 5)
+        self.assertEqual(nas_pdu[30:], b"\x04\x01\x01\x02\x03")
 
     def test_registration_accept_rejects_bad_guti(self):
         with self.assertRaises(nas5g.Nas5gError):
@@ -189,6 +204,79 @@ class RegistrationRequest(unittest.TestCase):
     def test_registration_complete_rejects_wrong_type(self):
         with self.assertRaises(nas5g.Nas5gError):
             nas5g.parse_registration_complete(bytes.fromhex("7e0042"))
+
+
+class NasSecurityProtection(unittest.TestCase):
+    K_INT = bytes.fromhex("00" * 15 + "01")
+    K_ENC = bytes.fromhex("00" * 15 + "02")
+
+    def test_protect_downlink_smc_new_context(self):
+        from corelib.milenage import nia2_mac
+
+        plain = nas5g.security_mode_command(
+            ngksi=0, replayed_ue_security_capabilities=bytes.fromhex("f0f0")
+        )
+        protected = nas5g.protect_downlink(
+            plain, knas_int=self.K_INT, count=0, ciphered=False, new_context=True
+        )
+        self.assertEqual(protected[0], 0x7E)
+        self.assertEqual(protected[1] & 0x0F, 3)  # integrity, new context
+        self.assertEqual(protected[6], 0x00)  # SN = COUNT 0
+        self.assertEqual(protected[7:], plain)  # not ciphered
+        expected_mac = nia2_mac(self.K_INT, 0, 1, 1, b"\x00" + plain)
+        self.assertEqual(protected[2:6], expected_mac)
+
+    def test_protect_downlink_ciphered_roundtrip(self):
+        from corelib.milenage import nea2_decrypt
+
+        plain = bytes.fromhex("7e0043")
+        protected = nas5g.protect_downlink(
+            plain, knas_int=self.K_INT, knas_enc=self.K_ENC, count=1
+        )
+        self.assertEqual(protected[1] & 0x0F, 2)  # integrity + ciphering
+        self.assertEqual(protected[6], 0x01)
+        self.assertNotEqual(protected[7:], plain)
+        decrypted = nea2_decrypt(self.K_ENC, 1, 1, 1, protected[7:])
+        self.assertEqual(decrypted, plain)
+
+    def test_unprotect_uplink_smc_complete(self):
+        from corelib.milenage import nea2_encrypt, nia2_mac
+
+        plain = bytes.fromhex("7e005e")
+        payload = nea2_encrypt(self.K_ENC, 0, 1, 0, plain)
+        mac = nia2_mac(self.K_INT, 0, 1, 0, b"\x00" + payload)
+        protected = bytes([0x7E, 4]) + mac + b"\x00" + payload
+
+        inner, next_count = nas5g.unprotect_uplink(
+            protected, knas_int=self.K_INT, knas_enc=self.K_ENC, ul_count=0
+        )
+        self.assertEqual(inner, plain)
+        self.assertEqual(next_count, 1)
+
+    def test_unprotect_uplink_rejects_bad_mac(self):
+        plain = bytes.fromhex("7e005e")
+        protected = nas5g.protect_downlink(
+            plain, knas_int=self.K_INT, knas_enc=self.K_ENC, count=0
+        )
+        # Flip a bit in the MAC; also note protect_downlink uses the
+        # downlink direction, so uplink verification must fail anyway.
+        tampered = protected[:2] + bytes([protected[2] ^ 0xFF]) + protected[3:]
+        with self.assertRaises(nas5g.Nas5gError):
+            nas5g.unprotect_uplink(
+                tampered, knas_int=self.K_INT, knas_enc=self.K_ENC, ul_count=0
+            )
+
+    def test_authentication_request_layout(self):
+        rand = bytes.fromhex("11" * 16)
+        autn = bytes.fromhex("22" * 16)
+        pdu = nas5g.authentication_request(rand, autn, nas_ksi=0)
+        self.assertEqual(pdu[:3], bytes.fromhex("7e0056"))
+        self.assertEqual(pdu[3], 0x00)  # ngKSI octet
+        self.assertEqual(pdu[4:7], bytes.fromhex("020000"))  # ABBA LV
+        self.assertEqual(pdu[7:9], bytes.fromhex("2110"))  # RAND IE
+        self.assertEqual(pdu[9:25], rand)
+        self.assertEqual(pdu[25:27], bytes.fromhex("2010"))  # AUTN IE
+        self.assertEqual(pdu[27:43], autn)
 
 
 if __name__ == "__main__":

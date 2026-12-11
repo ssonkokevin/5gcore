@@ -29,6 +29,21 @@ IEI_5GS_MOBILE_IDENTITY = 0x77 # 5GS mobile identity
 IEI_RAND = 0x21              # RAND in Authentication Request
 IEI_AUTN = 0x20              # AUTN in Authentication Request
 IEI_5GS_REG_TYPE = 0x20      # 5GS registration type
+IEI_UE_SECURITY_CAPABILITY = 0x2E  # UE security capability
+
+# Security header types (TS 24.501 §9.3): octet 2 = spare half octet
+# (high nibble) followed by the security header type (low nibble).
+SECURITY_HEADER_INTEGRITY = 1
+SECURITY_HEADER_INTEGRITY_CIPHERED = 2
+SECURITY_HEADER_INTEGRITY_NEW_CONTEXT = 3
+SECURITY_HEADER_INTEGRITY_CIPHERED_NEW_CONTEXT = 4
+
+# Selected NAS security algorithms octet (TS 24.501 §9.11.3.34):
+# high nibble = ciphering algorithm, low nibble = integrity algorithm.
+ALG_NEA0_NIA0 = 0x00
+ALG_NEA1_NIA1 = 0x11
+ALG_NEA2_NIA2 = 0x22
+ALG_NEA3_NIA3 = 0x33
 
 logger = logging.getLogger("nas5g")
 
@@ -55,6 +70,27 @@ def message_type_name(msg_type: int) -> str:
     return MESSAGE_TYPE_NAMES.get(msg_type, f"unknown (0x{msg_type:02x})")
 
 
+def security_header_type(data: bytes) -> int:
+    """Security header type from octet 2 (low nibble; TS 24.501 §9.3)."""
+    if len(data) < 2:
+        raise Nas5gError("NAS PDU too short for a security header")
+    return data[1] & 0x0F
+
+
+def _encode_plmn(mcc: str, mnc: str) -> bytes:
+    """Encode MCC/MNC as a 3-octet PLMN identity (TS 24.501 §9.11.2.5)."""
+    if not (isinstance(mcc, str) and len(mcc) == 3 and mcc.isdigit()):
+        raise Nas5gError(f"invalid MCC: {mcc!r}")
+    if not (isinstance(mnc, str) and len(mnc) in (2, 3) and mnc.isdigit()):
+        raise Nas5gError(f"invalid MNC: {mnc!r}")
+    mnc3 = int(mnc[2]) if len(mnc) == 3 else 0xF
+    return bytes((
+        (int(mcc[1]) << 4) | int(mcc[0]),
+        (mnc3 << 4) | int(mcc[2]),
+        (int(mnc[1]) << 4) | int(mnc[0]),
+    ))
+
+
 @dataclass(frozen=True)
 class RegistrationRequest:
     nas_ksi: int
@@ -62,6 +98,7 @@ class RegistrationRequest:
     identity_type: int
     mobile_identity: Dict[str, Any]
     supi_or_suci: str
+    ue_security_capabilities: bytes = b""
 
 
 @dataclass(frozen=True)
@@ -164,7 +201,7 @@ def parse_registration_request(data: bytes) -> RegistrationRequest:
     if data[0] != FIVE_GMM_EPD:
         logger.warning("5GMM NAS PDU raw bytes: %s", data.hex())
         raise Nas5gError("expected 5GMM Extended Protocol Discriminator")
-    if (data[1] >> 4) != SECURITY_HEADER_PLAIN:
+    if security_header_type(data) != SECURITY_HEADER_PLAIN:
         logger.warning("5GMM NAS PDU raw bytes: %s", data.hex())
         raise Nas5gError("expected a plain 5GMM NAS PDU")
     if data[2] != REGISTRATION_REQUEST:
@@ -200,12 +237,34 @@ def parse_registration_request(data: bytes) -> RegistrationRequest:
     if identity_type != 1:
         raise Nas5gError("Registration Request must carry a SUCI, not a stored UE identity")
 
+    # UE security capability IE (0x2E, TLV) follows the mobile identity;
+    # it is replayed verbatim in the Security Mode Command. Walk the
+    # trailing IEs, skipping type-1 TV IEs (0xC-/0xB-/0x9- half-octet
+    # IEIs, single octet) which carry no length octet.
+    ue_security_capabilities = b""
+    idx = value_end
+    while idx + 1 < len(data):
+        iei = data[idx]
+        if iei >> 4 in (0xC, 0xB, 0x9) and iei not in (
+                0x10, 0x2E, 0x2F, 0x52, 0x17, 0x40, 0x50, 0x2B, 0x25):
+            idx += 1
+            continue
+        ie_len = data[idx + 1]
+        ie_end = idx + 2 + ie_len
+        if ie_end > len(data):
+            break
+        if iei == IEI_UE_SECURITY_CAPABILITY:
+            ue_security_capabilities = bytes(data[idx + 2:ie_end])
+            break
+        idx = ie_end
+
     return RegistrationRequest(
         nas_ksi=nas_ksi,
         registration_type=registration_type,
         identity_type=identity_type,
         mobile_identity=mobile_identity,
         supi_or_suci=_supi_or_suci(mobile_identity),
+        ue_security_capabilities=ue_security_capabilities,
     )
 
 
@@ -259,60 +318,61 @@ def _parse_5gs_mobile_identity(value: bytes) -> Dict[str, Any]:
 
 
 def authentication_request(rand: bytes, autn: bytes, *, nas_ksi: int = 0) -> bytes:
-    """Build a plain 5GMM Authentication Request without pycrate (TS 24.501 §9.4.1.2)."""
+    """Build a plain 5GMM Authentication Request (TS 24.501 §8.2.1).
+
+    Body: ngKSI octet (TSC=0 native, KSI in low nibble), ABBA LV
+    (length 2, zero), RAND IE (0x21, 16) and AUTN IE (0x20, 16).
+    """
     if len(rand) != 16 or len(autn) != 16:
         raise Nas5gError("5G-AKA RAND and AUTN must each contain 16 octets")
     if not 0 <= nas_ksi <= 7:
         raise Nas5gError("NAS key set identifier must be in 0..7")
 
-    # Header: EPD=0x7E, SecHdr=plain(0), NAS-KSI=nas_ksi, Type=0x56
-    header = bytes([FIVE_GMM_EPD, (SECURITY_HEADER_PLAIN << 4) | nas_ksi, AUTHENTICATION_REQUEST])
-
-    # RAND IE (IEI 0x21, length 16)
+    header = bytes([FIVE_GMM_EPD, SECURITY_HEADER_PLAIN, AUTHENTICATION_REQUEST])
+    ngksi_ie = bytes([nas_ksi & 0x07])
+    abba_ie = bytes([2, 0x00, 0x00])
     rand_ie = bytes([IEI_RAND, 16]) + rand
-
-    # AUTN IE (IEI 0x20, length 16)
     autn_ie = bytes([IEI_AUTN, 16]) + autn
 
-    return header + rand_ie + autn_ie
+    return header + ngksi_ie + abba_ie + rand_ie + autn_ie
 
 
-def registration_accept(guti: bytes, *, nas_ksi: int = 7) -> bytes:
-    """Build a plain 5GMM Registration Accept (TS 24.501 §9.4.1.6).
+def registration_accept(
+    guti: bytes,
+    *,
+    mcc: str = "001",
+    mnc: str = "010",
+    tac: int = 1,
+    sst: int = 1,
+    sd: bytes = b"\x01\x02\x03",
+) -> bytes:
+    """Build a plain 5GMM Registration Accept (TS 24.501 §8.2.7).
 
-    Includes: 5GMM header, 5GS registration result (3GPP access allowed),
-    5G-GUTI IE, TAI list IE, Allowed NSSAI IE.
+    The caller wraps the result with :func:`protect_downlink` once NAS
+    security is active. ``guti`` is the 11-octet 5GS mobile identity
+    value (0xF2 type octet, PLMN, AMF region, packed set/pointer,
+    5-TMSI). IEs: 5GS registration result (LV, 3GPP access allowed),
+    5G-GUTI (TLV-E 0x77), TAI list (TLV 0x54, one TAI, 3-octet TAC),
+    Allowed NSSAI (TLV 0x15, one S-NSSAI with SD).
     """
-    if len(guti) != 12:
-        raise Nas5gError("5G-GUTI must contain 12 octets")
-    if not 0 <= nas_ksi <= 7:
-        raise Nas5gError("NAS key set identifier must be in 0..7")
+    if len(guti) != 11:
+        raise Nas5gError("5G-GUTI mobile identity value must contain 11 octets")
+    if not 0 <= tac <= 0xFFFFFF:
+        raise Nas5gError("TAC must fit in three octets")
+    if not 0 <= sst <= 0xFF or len(sd) != 3:
+        raise Nas5gError("S-NSSAI must be SST (1 octet) plus SD (3 octets) in this encoder")
 
-    # Header: EPD=0x7E, SecHdr=plain(0), NAS-KSI=nas_ksi, Type=0x42
-    header = bytes([FIVE_GMM_EPD, (SECURITY_HEADER_PLAIN << 4) | nas_ksi, REGISTRATION_ACCEPT])
+    header = bytes([FIVE_GMM_EPD, SECURITY_HEADER_PLAIN, REGISTRATION_ACCEPT])
+    reg_result_ie = bytes([0x01, 0x01])
+    guti_ie = bytes([IEI_5GS_MOBILE_IDENTITY, 0x00, len(guti)]) + guti
 
-    # 5GS registration result: 3GPP access allowed (bit 1 = 1)
-    reg_result = bytes([0x01])
+    tai_list_value = bytes([0x00]) + _encode_plmn(mcc, mnc) + tac.to_bytes(3, "big")
+    tai_list_ie = bytes([0x54, len(tai_list_value)]) + tai_list_value
 
-    # 5G-GUTI IE (IEI 0x77, length 12)
-    # Value: PLMN(3) + AMF Region ID(2) + AMF Set ID(2) + AMF Pointer(1) + 5-TMSI(4)
-    guti_ie = bytes([IEI_5GS_MOBILE_IDENTITY, 12]) + guti
+    nssai_value = bytes([0x04, sst]) + sd
+    allowed_nssai_ie = bytes([0x15, len(nssai_value)]) + nssai_value
 
-    # TAI list IE (IEI 0x57)
-    # PLMN for MCC=001, MNC=01 (2-digit): 0x00 0xf1 0x10
-    # TAC: 0x00 0x01
-    tai_plmn = bytes([0x00, 0xf1, 0x10])
-    tai_tac = bytes([0x00, 0x01])
-    # Type of list: 0x01 = 1 TAI entry (PLMN + TAC)
-    tai_list_value = bytes([0x01]) + tai_plmn + tai_tac
-    tai_list_ie = bytes([0x57, len(tai_list_value)]) + tai_list_value
-
-    # Allowed NSSAI IE (IEI 0x20)
-    # Value: Number of NSSAI(1 octet) + SST(1 octet) + SD(3 octets)
-    nssai_value = bytes([0x01, 0x01, 0x01, 0x02, 0x03])  # 1 NSSAI: SST=1, SD=010203
-    nssai_ie = bytes([0x20, len(nssai_value)]) + nssai_value
-
-    return header + reg_result + guti_ie + tai_list_ie + nssai_ie
+    return header + reg_result_ie + guti_ie + tai_list_ie + allowed_nssai_ie
 
 
 def parse_registration_complete(data: bytes) -> None:
@@ -336,7 +396,7 @@ def _validate_header(data: bytes, expected_type: int) -> None:
     if data[0] != FIVE_GMM_EPD:
         logger.warning("5GMM NAS PDU raw bytes: %s", data.hex())
         raise Nas5gError("expected 5GMM Extended Protocol Discriminator")
-    if (data[1] >> 4) != SECURITY_HEADER_PLAIN:
+    if security_header_type(data) != SECURITY_HEADER_PLAIN:
         logger.warning("5GMM NAS PDU raw bytes: %s", data.hex())
         raise Nas5gError("expected a plain 5GMM NAS PDU")
     if data[2] != expected_type:
@@ -413,28 +473,38 @@ def parse_authentication_failure(data: bytes) -> AuthenticationFailure:
     return AuthenticationFailure(cause=cause, auts=auts)
 
 
-def security_mode_command(ngksi: int = 7) -> bytes:
-    """Build a plain 5GMM Security Mode Command (TS 24.501 §9.4.3.1).
+def security_mode_command(
+    ngksi: int = 0,
+    replayed_ue_security_capabilities: bytes = b"\xf0\xf0",
+    algorithms: int = ALG_NEA2_NIA2,
+) -> bytes:
+    """Build a plain 5GMM Security Mode Command (TS 24.501 §8.2.25).
 
-    Sent before NAS security is active, so the security header is plain.
-    Selects 128-NIA2 for integrity and 128-NEA2 for ciphering.
+    Inner plain message, wrapped by the caller with
+    :func:`protect_downlink` using the new security context
+    (SHT=3, count 0). Body: selected NAS security algorithms octet
+    (ciphering in the high nibble, integrity in the low nibble),
+    ngKSI octet (TSC=0, KSI in the low nibble), then the replayed UE
+    security capabilities as an LV IE (length octet + value copied
+    verbatim from the UE's Registration Request).
     """
     if not 0 <= ngksi <= 7:
         raise Nas5gError("NAS key set identifier must be in 0..7")
-    # Header: EPD=0x7E, sec_hdr=plain(0), NAS-KSI=ngksi (all in octet 2), Type=0x5D
-    header = bytes([FIVE_GMM_EPD, (SECURITY_HEADER_PLAIN << 4) | ngksi, SECURITY_MODE_COMMAND])
-    # Selected NAS security algorithms: integrity=128-NIA2(1) | ciphering=128-NEA2(1)
-    selected_algs = 0x11
-    # Replayed UE security capabilities (IEI 0x50): integrity=NIA2, ciphering=NEA2
-    replayed = bytes([0x50, 0x02, 0x11, 0x11])
-    return header + bytes([selected_algs]) + replayed
+    if not 2 <= len(replayed_ue_security_capabilities) <= 8:
+        raise Nas5gError("replayed UE security capabilities must contain 2..8 octets")
+
+    header = bytes([FIVE_GMM_EPD, SECURITY_HEADER_PLAIN, SECURITY_MODE_COMMAND])
+    ngksi_octet = bytes([ngksi & 0x07])
+    replayed_ie = bytes([len(replayed_ue_security_capabilities)]) + replayed_ue_security_capabilities
+    return header + bytes([algorithms & 0xFF]) + ngksi_octet + replayed_ie
 
 
 def parse_security_mode_complete(data: bytes) -> None:
-    """Parse a 5GMM Security Mode Complete (TS 24.501 §9.4.3.2).
+    """Parse a plain (unwrapped) 5GMM Security Mode Complete (TS 24.501 §8.2.26).
 
-    Accepts any security header type because UERANSIM may send it
-    integrity-protected even though TS 24.501 §9.4.3.2 specifies plain.
+    Callers unwrap the protected uplink message with
+    :func:`unprotect_uplink` first; the Security Mode Complete
+    itself arrives as SHT=4 (integrity + ciphering, new context).
     Returns None on success; raises Nas5gError on invalid input.
     """
     if len(data) < 3:
@@ -454,10 +524,10 @@ def parse_nas_pdu(data: bytes) -> Tuple[int, Any]:
     RegistrationComplete -> None.
 
     Authentication messages require a plain security header. Security Mode
-    Complete and Registration Complete are accepted regardless of security
-    header type because UERANSIM may send them integrity-protected even
-    though TS 24.501 specifies plain. Unknown message types are passed
-    through so the caller can apply state-based handling.
+    Complete and Registration Complete are classified by message type;
+    callers unwrap protected uplink PDUs with :func:`unprotect_uplink`
+    before calling. Unknown message types are passed through so the
+    caller can apply state-based handling.
     """
     if len(data) < 3:
         raise Nas5gError("5GMM NAS PDU too short for a 3-octet header")
@@ -471,13 +541,148 @@ def parse_nas_pdu(data: bytes) -> Tuple[int, Any]:
     # Authentication messages must be plain; unknown types are passed through
     # so callers can apply state-based handling (e.g. security-mode-pending).
     if msg_type in (AUTHENTICATION_RESPONSE, AUTHENTICATION_FAILURE):
-        if (data[1] >> 4) != SECURITY_HEADER_PLAIN:
+        if security_header_type(data) != SECURITY_HEADER_PLAIN:
             raise Nas5gError("expected a plain 5GMM NAS PDU")
         if msg_type == AUTHENTICATION_RESPONSE:
             return msg_type, parse_authentication_response(data)
         return msg_type, parse_authentication_failure(data)
     # Unknown message type: return raw bytes for caller to handle.
     return msg_type, data[3:]
+
+
+# ---------------------------------------------------------------------------
+# NAS security protection (TS 24.501 §9.1.1, TS 33.501 §6.4)
+# ---------------------------------------------------------------------------
+#
+# Protected message: EPD, security header type (low nibble of octet 2),
+# MAC (4 octets), sequence number (1 octet = low 8 bits of NAS COUNT),
+# then the inner plain NAS message -- ciphered as a whole when the
+# header type says so. The MAC is computed over SN || payload with
+# bearer 1 (3GPP access) and direction 0 (uplink) / 1 (downlink),
+# using the full 24-bit COUNT. Keys come from corelib.milenage
+# (128-NEA2 / 128-NIA2), which the AMF already imports.
+
+NAS_BEARER_3GPP = 1
+_DIRECTION_UPLINK = 0
+_DIRECTION_DOWNLINK = 1
+
+
+def _sync_count(current: int, sequence_number: int) -> int:
+    """Reconstruct the full NAS COUNT from its low octet (TS 24.501 §4.4.3.1)."""
+    count = current & 0xFFFFFF
+    if sequence_number != (count & 0xFF):
+        if sequence_number < (count & 0xFF):
+            count += 0x100
+        count = (count & ~0xFF) | sequence_number
+    return count & 0xFFFFFF
+
+
+def protect_downlink(
+    plain_nas: bytes,
+    *,
+    knas_int: bytes,
+    knas_enc: Optional[bytes] = None,
+    count: int,
+    ciphered: bool = True,
+    new_context: bool = False,
+) -> bytes:
+    """Wrap a plain inner NAS message for the downlink.
+
+    ``new_context=True`` (Security Mode Command) sets SHT=3 and is
+    never ciphered; callers pass count=0. Established-context
+    messages use SHT=2 (integrity + ciphering) or SHT=1 when
+    ``ciphered`` is False.
+    """
+    from corelib.milenage import nea2_encrypt, nia2_mac
+
+    if not plain_nas:
+        raise Nas5gError("cannot protect an empty NAS message")
+    if knas_int is None or len(knas_int) != 16:
+        raise Nas5gError("K_NAS_int must contain 16 octets")
+    count &= 0xFFFFFF
+    if new_context:
+        ciphered = False
+        sht = SECURITY_HEADER_INTEGRITY_NEW_CONTEXT
+    elif ciphered:
+        if knas_enc is None or len(knas_enc) != 16:
+            raise Nas5gError("K_NAS_enc must contain 16 octets for ciphered NAS")
+        sht = SECURITY_HEADER_INTEGRITY_CIPHERED
+    else:
+        sht = SECURITY_HEADER_INTEGRITY
+
+    payload = (
+        nea2_encrypt(knas_enc, count, NAS_BEARER_3GPP, _DIRECTION_DOWNLINK, bytes(plain_nas))
+        if ciphered
+        else bytes(plain_nas)
+    )
+    sequence_number = count & 0xFF
+    mac = nia2_mac(
+        knas_int,
+        count,
+        NAS_BEARER_3GPP,
+        _DIRECTION_DOWNLINK,
+        bytes([sequence_number]) + payload,
+    )
+    return bytes([plain_nas[0], sht]) + mac + bytes([sequence_number]) + payload
+
+
+def unprotect_uplink(
+    data: bytes,
+    *,
+    knas_int: bytes,
+    knas_enc: Optional[bytes] = None,
+    ul_count: int,
+) -> Tuple[bytes, int]:
+    """Verify, decipher and unwrap an uplink protected NAS message.
+
+    Returns ``(inner_plain_nas, next_ul_count)``. Raises Nas5gError
+    on a plain header, malformed PDU or MAC mismatch.
+    """
+    from corelib.milenage import nea2_decrypt, nia2_mac
+
+    if len(data) < 7:
+        raise Nas5gError("protected NAS PDU too short for the 7-octet security header")
+    sht = security_header_type(data)
+    if sht == SECURITY_HEADER_PLAIN:
+        raise Nas5gError("expected a security-protected NAS PDU")
+    if sht not in (
+        SECURITY_HEADER_INTEGRITY,
+        SECURITY_HEADER_INTEGRITY_CIPHERED,
+        SECURITY_HEADER_INTEGRITY_NEW_CONTEXT,
+        SECURITY_HEADER_INTEGRITY_CIPHERED_NEW_CONTEXT,
+    ):
+        raise Nas5gError(f"unsupported NAS security header type {sht}")
+    if knas_int is None or len(knas_int) != 16:
+        raise Nas5gError("K_NAS_int must contain 16 octets")
+
+    sequence_number = data[6]
+    count = _sync_count(ul_count, sequence_number)
+    payload = bytes(data[7:])
+
+    expected_mac = nia2_mac(
+        knas_int,
+        count,
+        NAS_BEARER_3GPP,
+        _DIRECTION_UPLINK,
+        bytes([sequence_number]) + payload,
+    )
+    if expected_mac != bytes(data[2:6]):
+        logger.warning(
+            "NAS integrity check failed (count=%d, sht=%d, raw=%s)",
+            count,
+            sht,
+            bytes(data).hex(),
+        )
+        raise Nas5gError("NAS integrity check failed")
+
+    if sht in (SECURITY_HEADER_INTEGRITY_CIPHERED, SECURITY_HEADER_INTEGRITY_CIPHERED_NEW_CONTEXT):
+        if knas_enc is None or len(knas_enc) != 16:
+            raise Nas5gError("K_NAS_enc must contain 16 octets for ciphered NAS")
+        inner = nea2_decrypt(knas_enc, count, NAS_BEARER_3GPP, _DIRECTION_UPLINK, payload)
+    else:
+        inner = payload
+
+    return inner, (count + 1) & 0xFFFFFF
 
 
 if __name__ == "__main__":

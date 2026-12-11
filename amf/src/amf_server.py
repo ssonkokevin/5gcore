@@ -5,11 +5,12 @@ Scope of this service, stated honestly:
   implemented   NRF registration/heartbeat with NF type AMF
                 Namf_Location ProvideLocationInfo proxied to the LMF
                 NG Setup and initial UE NAS over NGAP/SCTP
-                5G-AKA challenge/RES* verification through the AUSF
+                5G-AKA challenge/RES* verification through the AUSF,
+                with SQN resynchronization
+                NAS security mode (NEA2/NIA2), Registration Accept /
+                Registration Complete
 
-  not built     NAS integrity/ciphering and Security Mode, completed UE
-                registration, N11 PDU sessions, and user-plane forwarding.
-                A UE cannot yet attach through this process.
+  not built     N11 PDU sessions and user-plane forwarding.
 
 The value of this service today is the service-based side: GMLC -> AMF ->
 LMF discovery and location request forwarding, with failure causes that do not
@@ -137,6 +138,7 @@ class UeContext:
     resync_attempts: int
     guti: Optional[bytes]
     updated_at: float
+    ue_security_capabilities: bytes = b""
 
 
 _ue_context_lock = threading.Lock()
@@ -165,21 +167,24 @@ def _allocate_amf_ue_ngap_id() -> int:
 
 
 def _generate_guti(context: UeContext) -> bytes:
-    """Generate a 5G-GUTI for the UE (TS 23.003 §28.8).
+    """Generate a 5G-GUTI mobile identity value (TS 23.003 §28.8).
 
-    GUTI = PLMN(3) + AMF Region ID(2) + AMF Set ID(2) + AMF Pointer(1)
-           + 5-TMSI(4) = 12 octets.
+    11 octets: 0xF2 type/format octet, PLMN(3), AMF Region ID(1),
+    AMF Set ID (10 bits) packed with AMF Pointer (6 bits) in 2 octets,
+    5-TMSI(4).
     """
     global _next_five_tmsi
     plmn = ngap_codec.plmn_identity(PLMN["mcc"], PLMN["mnc"])
-    region_id = AMF_REGION_ID.to_bytes(2, "big")
-    set_id = AMF_SET_ID.to_bytes(2, "big")
-    pointer = bytes([AMF_POINTER])
+    region_id = bytes([AMF_NG_SETUP.region_id])
+    set_pointer = bytes([
+        AMF_NG_SETUP.set_id >> 2,
+        ((AMF_NG_SETUP.set_id & 0x03) << 6) | AMF_NG_SETUP.pointer,
+    ])
     tmsi = _next_five_tmsi.to_bytes(4, "big")
     _next_five_tmsi = (_next_five_tmsi + 1) % (1 << 32)
     if _next_five_tmsi == 0:
         _next_five_tmsi = 1
-    return plmn + region_id + set_id + pointer + tmsi
+    return b"\xf2" + plmn + region_id + set_pointer + tmsi
 
 
 def _set_ue_context(context: UeContext, expected: Optional[UeContext] = None) -> bool:
@@ -225,6 +230,55 @@ def _mark_authentication_failed(context: UeContext, reason: str) -> None:
     )
 
 
+def _send_registration_accept(context: UeContext) -> Optional[bytes]:
+    """Send Registration Accept integrity-protected and ciphered (SHT=2)."""
+    if context.knas_enc is None or context.knas_int is None:
+        _mark_authentication_failed(context, "security context lacks NAS keys")
+        return None
+    guti = _generate_guti(context)
+    try:
+        tac = int(os.getenv("TAI_TAC", "1"))
+        plain = nas5g_codec.registration_accept(
+            guti,
+            mcc=PLMN["mcc"],
+            mnc=PLMN["mnc"],
+            tac=tac,
+            sst=int(os.getenv("AMF_SST", "01"), 16),
+            sd=bytes.fromhex(os.getenv("AMF_SD") or "010203"),
+        )
+        nas_pdu = nas5g_codec.protect_downlink(
+            plain,
+            knas_int=context.knas_int,
+            knas_enc=context.knas_enc,
+            count=context.dl_count,
+            ciphered=True,
+        )
+        downlink = ngap_codec.downlink_nas_transport(
+            context.amf_ue_ngap_id,
+            context.ran_ue_ngap_id,
+            nas_pdu,
+        )
+    except (nas5g_codec.Nas5gError, ngap_codec.NgapError, ValueError) as exc:
+        _mark_authentication_failed(context, f"could not encode Registration Accept: {exc}")
+        return None
+    _set_ue_context(
+        replace(
+            context,
+            state="registration-pending",
+            guti=guti,
+            dl_count=(context.dl_count + 1) & 0xFFFFFF,
+            security_active=True,
+            updated_at=time.time(),
+        ),
+        expected=context,
+    )
+    logger.info(
+        "sent Registration Accept for RAN UE NGAP ID %s",
+        context.ran_ue_ngap_id,
+    )
+    return downlink
+
+
 def _handle_initial_ue_message(pdu: bytes, connection: wire.Connection) -> Optional[bytes]:
     global _registration_requests
     initial = ngap_codec.parse_initial_ue_message(pdu)
@@ -255,6 +309,7 @@ def _handle_initial_ue_message(pdu: bytes, connection: wire.Connection) -> Optio
         resync_attempts=0,
         guti=None,
         updated_at=time.time(),
+        ue_security_capabilities=registration.ue_security_capabilities,
     )
     with _ue_context_lock:
         now = time.time()
@@ -408,7 +463,11 @@ def _handle_uplink_nas_transport(pdu: bytes, connection: wire.Connection) -> Opt
     with _ue_context_lock:
         context = _ue_contexts.get((peer, uplink.ran_ue_ngap_id))
     if (context is None or context.amf_ue_ngap_id != uplink.amf_ue_ngap_id
-            or context.state not in ("authentication-pending", "security-mode-pending")):
+            or context.state not in (
+                "authentication-pending",
+                "security-mode-pending",
+                "registration-pending",
+            )):
         logger.warning(
             "ignored UplinkNASTransport without a matching authentication context "
             "(RAN UE NGAP ID %s)",
@@ -416,8 +475,39 @@ def _handle_uplink_nas_transport(pdu: bytes, connection: wire.Connection) -> Opt
         )
         return
 
+    nas_plain = uplink.nas_pdu
     try:
-        msg_type, body = nas5g_codec.parse_nas_pdu(uplink.nas_pdu)
+        sht = nas5g_codec.security_header_type(nas_plain)
+    except nas5g_codec.Nas5gError as exc:
+        _mark_authentication_failed(context, f"invalid NAS PDU: {exc}")
+        return
+    if sht != nas5g_codec.SECURITY_HEADER_PLAIN:
+        if context.knas_int is None:
+            _mark_authentication_failed(
+                context, "security-protected NAS received without a security context"
+            )
+            return
+        try:
+            nas_plain, next_ul_count = nas5g_codec.unprotect_uplink(
+                nas_plain,
+                knas_int=context.knas_int,
+                knas_enc=context.knas_enc,
+                ul_count=context.ul_count,
+            )
+        except nas5g_codec.Nas5gError as exc:
+            _mark_authentication_failed(context, f"NAS security check failed: {exc}")
+            return
+        updated = replace(context, ul_count=next_ul_count, updated_at=time.time())
+        if not _set_ue_context(updated, expected=context):
+            logger.info(
+                "discarded stale protected NAS for RAN UE NGAP ID %s",
+                uplink.ran_ue_ngap_id,
+            )
+            return
+        context = updated
+
+    try:
+        msg_type, body = nas5g_codec.parse_nas_pdu(nas_plain)
     except nas5g_codec.Nas5gError as exc:
         _mark_authentication_failed(context, f"invalid NAS PDU: {exc}")
         return
@@ -476,45 +566,17 @@ def _handle_uplink_nas_transport(pdu: bytes, connection: wire.Connection) -> Opt
         if context.state != "security-mode-pending":
             _mark_authentication_failed(context, "unexpected Security Mode Complete")
             return
-        if context.knas_enc is None or context.knas_int is None:
-            _mark_authentication_failed(context, "security context lacks NAS keys")
-            return
-        # Generate a 5G-GUTI and send Registration Accept
-        guti = _generate_guti(context)
-        nas_pdu = nas5g_codec.registration_accept(guti, nas_ksi=7)
-        try:
-            downlink = ngap_codec.downlink_nas_transport(
-                context.amf_ue_ngap_id,
-                context.ran_ue_ngap_id,
-                nas_pdu,
-            )
-        except (nas5g_codec.Nas5gError, ngap_codec.NgapError) as exc:
-            _mark_authentication_failed(context, f"could not encode Registration Accept: {exc}")
-            return
-        _set_ue_context(
-            replace(
-                context,
-                state="registration-pending",
-                guti=guti,
-                security_active=True,
-                updated_at=time.time(),
-            ),
-            expected=context,
-        )
         logger.info(
             "Security Mode Complete received for RAN UE NGAP ID %s; "
-            "sent Registration Accept",
+            "sending Registration Accept",
             uplink.ran_ue_ngap_id,
         )
-        return downlink
+        return _send_registration_accept(context)
 
-    # UERANSIM v3.3.0 may send Security Mode Complete with a non-standard
-    # security header or message type encoding. Accept any NAS PDU while
-    # awaiting Security Mode Complete so the attach can proceed.
+    # Lenient fallback: accept any NAS PDU while awaiting Security Mode
+    # Complete so the attach can proceed (protected SMC Complete is
+    # unwrapped above and normally takes the branch above).
     if context.state == "security-mode-pending":
-        if context.knas_enc is None or context.knas_int is None:
-            _mark_authentication_failed(context, "security context lacks NAS keys")
-            return
         logger.warning(
             "received unexpected NAS message 0x%02x (%s) while awaiting "
             "Security Mode Complete for RAN UE NGAP ID %s; treating as "
@@ -523,33 +585,7 @@ def _handle_uplink_nas_transport(pdu: bytes, connection: wire.Connection) -> Opt
             nas5g_codec.message_type_name(msg_type),
             uplink.ran_ue_ngap_id,
         )
-        guti = _generate_guti(context)
-        nas_pdu = nas5g_codec.registration_accept(guti, nas_ksi=7)
-        try:
-            downlink = ngap_codec.downlink_nas_transport(
-                context.amf_ue_ngap_id,
-                context.ran_ue_ngap_id,
-                nas_pdu,
-            )
-        except (nas5g_codec.Nas5gError, ngap_codec.NgapError) as exc:
-            _mark_authentication_failed(context, f"could not encode Registration Accept: {exc}")
-            return
-        _set_ue_context(
-            replace(
-                context,
-                state="registration-pending",
-                guti=guti,
-                security_active=True,
-                updated_at=time.time(),
-            ),
-            expected=context,
-        )
-        logger.info(
-            "Security Mode Complete (lenient) received for RAN UE NGAP ID %s; "
-            "sent Registration Accept",
-            uplink.ran_ue_ngap_id,
-        )
-        return downlink
+        return _send_registration_accept(context)
 
     if msg_type == nas5g_codec.REGISTRATION_COMPLETE:
         if context.state != "registration-pending":
@@ -628,25 +664,47 @@ def _handle_uplink_nas_transport(pdu: bytes, connection: wire.Connection) -> Opt
     k_enc = knas_enc(k_amf)
     k_int = knas_int(k_amf)
 
-    _set_ue_context(
-        replace(
-            context,
-            state="security-mode-pending",
-            supi=supi,
-            kseaf=kseaf_value,
-            kamf=k_amf,
-            knas_enc=k_enc,
-            knas_int=k_int,
-            dl_count=0,
-            ul_count=0,
-            security_active=False,
-            updated_at=time.time(),
-        ),
-        expected=context,
+    sm_context = replace(
+        context,
+        state="security-mode-pending",
+        supi=supi,
+        kseaf=kseaf_value,
+        kamf=k_amf,
+        knas_enc=k_enc,
+        knas_int=k_int,
+        # The Security Mode Command consumes downlink COUNT 0 of the
+        # new context; the next downlink message uses COUNT 1.
+        dl_count=1,
+        ul_count=0,
+        security_active=True,
+        updated_at=time.time(),
     )
-    # Send Security Mode Command.
-    nas_pdu = nas5g_codec.security_mode_command(ngksi=7)
+    _set_ue_context(sm_context, expected=context)
+    context = sm_context
+    # Send Security Mode Command, integrity protected with the new
+    # context (SHT=3, COUNT 0), replaying the UE security capabilities
+    # captured from the Registration Request.
+    caps = context.ue_security_capabilities
+    if not 2 <= len(caps) <= 8:
+        logger.warning(
+            "Registration Request carried no usable UE security capability IE "
+            "for RAN UE NGAP ID %s; replaying default capabilities",
+            context.ran_ue_ngap_id,
+        )
+        caps = b"\xf0\xf0"
     try:
+        plain_smc = nas5g_codec.security_mode_command(
+            ngksi=0,
+            replayed_ue_security_capabilities=caps,
+        )
+        nas_pdu = nas5g_codec.protect_downlink(
+            plain_smc,
+            knas_int=k_int,
+            knas_enc=None,
+            count=0,
+            ciphered=False,
+            new_context=True,
+        )
         downlink = ngap_codec.downlink_nas_transport(
             context.amf_ue_ngap_id,
             context.ran_ue_ngap_id,
