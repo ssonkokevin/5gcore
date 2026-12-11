@@ -7,7 +7,8 @@ RUN pip install --no-cache-dir \
     uvicorn==0.23.2 \
     pydantic==2.5.0 \
     pyyaml==6.0.1 \
-    pycrate==0.8.1
+    pycrate==0.8.1 \
+    pycrate-mobilenwk
 
 COPY ./corelib/ /app/corelib/
 COPY ./lib/ /app/lib/
