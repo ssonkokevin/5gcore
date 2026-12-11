@@ -362,6 +362,44 @@ class PduSessionSm(unittest.TestCase):
                 bytes.fromhex("ee0501c211")
             )
 
+    def test_parses_ul_nas_transport_wrapped_establishment_request(self):
+        # UEs carry 5GSM inside UL NAS TRANSPORT (0x67): plain header
+        # 7e 00 67, container type octet 0x01 (N1 SM), type-6 LV-E
+        # payload container holding the plain 5GSM PDU, then optional
+        # PDU session ID2 IE (0x12, PSI) and request type IE (0x81).
+        sm = bytes.fromhex("ee0501c1" "0133" "91" "21" "28020000")
+        transport = (
+            bytes([0x7E, 0x00, 0x67, 0x01])
+            + len(sm).to_bytes(2, "big")
+            + sm
+            + bytes([0x12, 0x05, 0x81])
+        )
+        container_type, payload, psi = nas5g.parse_ul_nas_transport(transport)
+        self.assertEqual(container_type, nas5g.PAYLOAD_CONTAINER_N1_SM)
+        self.assertEqual(payload, sm)
+        self.assertEqual(psi, 5)
+
+        msg_type, body = nas5g.parse_nas_pdu(transport)
+        self.assertEqual(msg_type, nas5g.PDU_SESSION_ESTABLISHMENT_REQUEST)
+        self.assertEqual(body.pdu_session_id, 5)
+        self.assertEqual(body.pti, 1)
+        self.assertEqual(body.pdu_session_type, 1)
+
+    def test_protected_downlink_sm_uses_5gmm_outer_epd(self):
+        # A protected 5GSM PDU still carries the 5GMM EPD in the
+        # security header; the 5GSM EPD remains inside the ciphered
+        # payload.
+        plain = nas5g.pdu_session_establishment_accept(5, 1, "10.60.0.7")
+        protected = nas5g.protect_downlink(
+            plain,
+            knas_int=bytes(range(16, 32)),
+            knas_enc=bytes(range(16)),
+            count=2,
+        )
+        self.assertEqual(protected[0], nas5g.FIVE_GMM_EPD)
+        self.assertEqual(protected[1] & 0x0F, nas5g.SECURITY_HEADER_INTEGRITY_CIPHERED)
+        self.assertEqual(protected[6], 2)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

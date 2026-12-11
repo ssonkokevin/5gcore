@@ -369,6 +369,22 @@ Observed but non-blocking in this run:
     yet (Section 5). This is expected next-gate behaviour, not a
     registration failure.
 
+Problem 7 — PDU session request ignored as "unknown (0x67)" (fixed
+after commit 0fa75fd):
+  UEs do not send the 5GSM Establishment Request as a standalone
+  top-level NAS PDU. They wrap it in a UL NAS TRANSPORT 5GMM message
+  (type 0x67) as an N1 SM payload container, and that whole MM PDU is
+  then NAS-security protected. After deciphering, the AMF therefore
+  sees 7e 00 67 ... and must unwrap the payload container to reach
+  the inner 5GSM request (ee <PSI> <PTI> c1 ...). parse_nas_pdu now
+  does this transparently. Symmetrically, protect_downlink now
+  always emits the 5GMM EPD (0x7e) as the outer security-header byte
+  (the 5GSM EPD stays inside the ciphered payload), matching
+  UERANSIM's secured-message encoding; receivers dispatch on the
+  outer EPD. Symptom before the fix: AMF logged "ignoring NAS
+  message unknown (0x67) for registered UE" and the UE retransmitted
+  the request until T3580 expiry.
+
 ================================================================================
 SECTION 5 — WHAT IS STILL NOT IMPLEMENTED (FUTURE WORK)
 ================================================================================

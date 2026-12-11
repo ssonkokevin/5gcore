@@ -21,6 +21,9 @@ SECURITY_MODE_COMMAND = 0x5D # 93  TS 24.501 §9.4.3.1
 SECURITY_MODE_COMPLETE = 0x5E # 94  TS 24.501 §9.4.3.2
 SECURITY_MODE_REJECT = 0x5F  # 95  TS 24.501 §9.4.3.3
 FIVEGMM_STATUS = 0x64        # 100 TS 24.501 §9.4.1.13
+UL_NAS_TRANSPORT = 0x67      # 103 TS 24.501 §8.4.1
+DL_NAS_TRANSPORT = 0x68      # 104 TS 24.501 §8.4.2
+PAYLOAD_CONTAINER_N1_SM = 0x1  # TS 24.501 §9.11.4.12, payload container type
 FIVE_GMM_EPD = 0x7E           # 126
 FIVE_GSM_EPD = 0xEE           # 238, 5G session management
 PDU_SESSION_ESTABLISHMENT_REQUEST = 0xC1  # 193 TS 24.501 §8.2.1
@@ -77,6 +80,8 @@ MESSAGE_TYPE_NAMES = {
     SECURITY_MODE_COMPLETE: "SECURITY MODE COMPLETE",
     SECURITY_MODE_REJECT: "SECURITY MODE REJECT",
     FIVEGMM_STATUS: "5GMM STATUS",
+    UL_NAS_TRANSPORT: "UL NAS TRANSPORT",
+    DL_NAS_TRANSPORT: "DL NAS TRANSPORT",
     PDU_SESSION_ESTABLISHMENT_REQUEST: "PDU SESSION ESTABLISHMENT REQUEST",
     PDU_SESSION_ESTABLISHMENT_ACCEPT: "PDU SESSION ESTABLISHMENT ACCEPT",
     PDU_SESSION_ESTABLISHMENT_REJECT: "PDU SESSION ESTABLISHMENT REJECT",
@@ -677,6 +682,33 @@ def pdu_session_establishment_reject(psi: int, pti: int, sm_cause: int) -> bytes
     ])
 
 
+def parse_ul_nas_transport(data: bytes) -> Tuple[int, bytes, Optional[int]]:
+    """Parse a plain (already security-unwrapped) UL NAS TRANSPORT PDU.
+
+    Layout (TS 24.501 §8.4.1): EPD, security header type (0 when plain),
+    message type 0x67, payload container type octet (low nibble),
+    payload container as a type-6 LV-E IE (2-octet BE length + value,
+    no IEI), then optional IEs. The PDU session ID2 IE (IEI 0x12, TV)
+    is returned when present.
+
+    Returns (payload_container_type, payload_container, psi).
+    """
+    if len(data) < 6:
+        raise Nas5gError("UL NAS TRANSPORT PDU too short")
+    if data[0] != FIVE_GMM_EPD or data[2] != UL_NAS_TRANSPORT:
+        raise Nas5gError("expected an UL NAS TRANSPORT PDU")
+    container_type = data[3] & 0x0F
+    length = (data[4] << 8) | data[5]
+    if 6 + length > len(data):
+        raise Nas5gError("UL NAS TRANSPORT payload container exceeds PDU length")
+    payload = bytes(data[6:6 + length])
+    psi: Optional[int] = None
+    rest = data[6 + length:]
+    if len(rest) >= 2 and rest[0] == 0x12:
+        psi = rest[1] & 0x0F
+    return container_type, payload, psi
+
+
 def parse_nas_pdu(data: bytes) -> Tuple[int, Any]:
     """Classify a 5GMM NAS PDU and return (message_type, parsed_body).
 
@@ -707,6 +739,13 @@ def parse_nas_pdu(data: bytes) -> Tuple[int, Any]:
         return msg_type, parse_security_mode_complete(data)
     if msg_type == REGISTRATION_COMPLETE:
         return msg_type, parse_registration_complete(data)
+    if msg_type == UL_NAS_TRANSPORT:
+        # UEs carry 5GSM messages inside UL NAS TRANSPORT as an N1 SM
+        # payload container; classify by the inner SM message instead.
+        container_type, payload, _psi = parse_ul_nas_transport(data)
+        if container_type == PAYLOAD_CONTAINER_N1_SM and payload[:1] == bytes([FIVE_GSM_EPD]):
+            return parse_nas_pdu(payload)
+        return msg_type, data[3:]
     # Authentication messages must be plain; unknown types are passed through
     # so callers can apply state-based handling (e.g. security-mode-pending).
     if msg_type in (AUTHENTICATION_RESPONSE, AUTHENTICATION_FAILURE):
@@ -797,7 +836,10 @@ def protect_downlink(
         raise
     except Exception as exc:  # e.g. milenage CryptoUnavailable (no AES backend)
         raise Nas5gError(f"NAS downlink protection failed: {exc}") from exc
-    return bytes([plain_nas[0], sht]) + mac + bytes([sequence_number]) + payload
+    # The security header always carries the 5GMM EPD, even when the
+    # ciphered inner message is a 5GSM PDU (whose own EPD stays inside
+    # the ciphered payload); receivers dispatch on the outer EPD.
+    return bytes([FIVE_GMM_EPD, sht]) + mac + bytes([sequence_number]) + payload
 
 
 def unprotect_uplink(

@@ -23,7 +23,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from corelib import diameter as d, wire  # noqa: E402
-from corelib.milenage import hxres_star, nea2_decrypt, nia2_mac  # noqa: E402
+from corelib.milenage import hxres_star, nea2_decrypt, nea2_encrypt, nia2_mac  # noqa: E402
 from lib.codecs import nas5g as nas5g_codec  # noqa: E402
 from lib.codecs import ngap as ngap_codec  # noqa: E402
 
@@ -507,7 +507,7 @@ class AMF(unittest.TestCase):
         )
 
     def _decrypt_downlink(self, context, protected, count):
-        self.assertEqual(protected[0], 0xEE)
+        self.assertEqual(protected[0], 0x7E)
         self.assertEqual(protected[1] & 0x0F, 2)
         payload = protected[7:]
         expected_mac = nia2_mac(
@@ -652,6 +652,68 @@ class AMF(unittest.TestCase):
             stored = self.mod._ue_contexts[(repr(peer), 1)]
             self.assertEqual(stored.pdu_sessions, {})
             self.assertEqual(stored.dl_count, 3)
+        finally:
+            self.mod._ue_contexts.pop((repr(peer), 1), None)
+
+    def test_uplink_nas_transport_establishment_reaches_smf(self):
+        # Real UEs send 5GSM inside a security-protected UL NAS
+        # TRANSPORT (0x67) payload container, not as a standalone
+        # top-level 5GSM PDU. Build the UL message the way UERANSIM
+        # does (NEA2/NIA2 uplink, bearer 1, direction 0) and drive it
+        # through handle_n2_pdu.
+        peer = ("192.0.2.23", 38412)
+        connection = type("TestConnection", (), {"peer": peer})()
+        context = self._registered_context(peer)
+        self.mod._ue_contexts[(repr(peer), 1)] = context
+        sm = bytes.fromhex("ee0501c1" "0133" "91" "21" "28020000")
+        plain_transport = (
+            bytes([0x7E, 0x00, 0x67, 0x01])
+            + len(sm).to_bytes(2, "big")
+            + sm
+            + bytes([0x12, 0x05, 0x81, 0x22, 0x04, 0x01, 0x01, 0x02, 0x03])
+            + bytes([0x25, 0x08])
+            + b"internet"
+        )
+        count = context.ul_count
+        cipher = nea2_encrypt(context.knas_enc, count, 1, 0, plain_transport)
+        mac = nia2_mac(
+            context.knas_int, count, 1, 0, bytes([count & 0xFF]) + cipher
+        )
+        protected = bytes([0x7E, 0x02]) + mac + bytes([count & 0xFF]) + cipher
+        calls = []
+
+        def fake_request_json(method, url, body=None, timeout=None):
+            calls.append((method, url, body))
+            return 201, {
+                "smContextRef": "ref-1",
+                "ipv4Address": "10.60.0.7",
+                "n2SmInfo": {
+                    "cnTunnelInfo": {"ipv4Addr": "10.99.0.1", "teid": "4660"},
+                    "qfiList": [9],
+                    "qosProfiles": [{"5qi": 9}],
+                },
+            }
+
+        try:
+            with mock.patch.object(
+                self.mod, "request_json", side_effect=fake_request_json
+            ):
+                setup = self.mod.handle_n2_pdu(
+                    uplink_nas_transport(41, 1, protected), connection
+                )
+
+            self.assertIsNotNone(setup)
+            message = ngap_codec.parse(setup)
+            self.assertEqual(message.name, "PDUSessionResourceSetupRequest")
+            self.assertEqual(len(calls), 1)
+            self.assertTrue(
+                calls[0][1].endswith("/nsmf-pdusession/v1/sm-contexts")
+            )
+
+            stored = self.mod._ue_contexts[(repr(peer), 1)]
+            self.assertEqual(stored.ul_count, count + 1)
+            self.assertEqual(stored.pdu_sessions[5]["state"], "pending-an")
+            self.assertEqual(stored.pdu_sessions[5]["ue_ipv4"], "10.60.0.7")
         finally:
             self.mod._ue_contexts.pop((repr(peer), 1), None)
 
