@@ -420,12 +420,15 @@ SECTION 7 — HOW TO RUN THE LAB AGAIN (VM COMMANDS)
 
 SSH into the VM: ssh sysadmin@10.44.44.121  →  sudo -i
 
-# 1. Pull the verified fix and rebuild/restart the custom core
-#    (do NOT start Free5GC alongside it — they share host networking)
+# 1. Pull the fix and rebuild/restart the custom core
+#    (do NOT start Free5GC alongside it — they share host networking).
+#    N11 (commit 0fa75fd): AMF now calls the SMF on PDU session setup,
+#    so custom-upf and custom-smf must also be up (SMF session creation
+#    needs a PFCP session with the UPF).
 cd /opt/net/5gcore
 git pull --ff-only
-git rev-parse --short HEAD            # expect a39ddb3 or later
-docker compose up -d --build custom-amf
+git rev-parse --short HEAD            # expect 0fa75fd or later
+docker compose up -d --build custom-upf custom-smf custom-amf
 
 # 2. Remove any stale gNB/UE containers, then start gNB first
 docker rm -f gnb ue ueransim-gnb ueransim-ue 2>/dev/null || true
@@ -447,8 +450,15 @@ docker run -d --name ueransim-ue --network host \
 #    fully registered". UE: "Selected integrity[2] ciphering[2]" ->
 #    "Registration accept received" -> "Initial Registration is
 #    successful". No "Security Mode Command integrity check failed".
+#    N11 PDU session (implemented in 0fa75fd, VM verification pending):
+#    AMF "PDU session PSI ... created ... sent
+#    PDUSessionResourceSetupRequest" -> "PDU session PSI ... active
+#    ... AN tunnel ..."; UE accepts the Establishment Accept and
+#    brings up its TUN interface with the assigned IPv4 (no "PDU
+#    address is missing"); SMF/UPF logs show the PFCP session.
 cd /opt/net/5gcore
 docker compose logs -f --tail=50 custom-amf 2>&1 | grep -v 'GET /health'
+docker compose logs -f --tail=50 custom-smf custom-upf
 docker logs -f ueransim-ue
 
 # 5. If the phone ever reports synch failure (cause #21) again, the
