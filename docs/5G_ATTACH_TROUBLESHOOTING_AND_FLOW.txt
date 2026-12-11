@@ -384,6 +384,18 @@ after commit 0fa75fd):
   outer EPD. Symptom before the fix: AMF logged "ignoring NAS
   message unknown (0x67) for registered UE" and the UE retransmitted
   the request until T3580 expiry.
+  Follow-up found on the VM: UERANSIM encodes the inner SM EPD as
+  0x2E (0b00101110), not the TS 24.501 value 0xEE, so the unwrap
+  must accept both EPDs. Symptom: AMF logged "ignoring NAS message
+  UL NAS TRANSPORT for registered UE".
+
+Problem 8 — SCTP association drops ~10 s after the last NGAP message:
+  corelib/wire.py set a 10-second timeout on accepted sockets, so an
+  idle NGAP association was torn down by the server 10 s after the
+  last received PDU (gNB: "SCTP association shutdown", then
+  "AMF context not found" for NAS retransmissions). Accepted
+  sockets now block indefinitely; _serve only ends on peer close or
+  server stop.
 
 ================================================================================
 SECTION 5 — WHAT IS STILL NOT IMPLEMENTED (FUTURE WORK)

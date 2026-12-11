@@ -277,7 +277,11 @@ class Server:
                 sock, peer = self._listener.accept()
             except (socket.timeout, OSError):
                 continue
-            sock.settimeout(10.0)
+            # Accepted associations are long-lived (e.g. NGAP SCTP):
+            # they must block indefinitely in _serve. A finite socket
+            # timeout here surfaces as a spurious receive timeout
+            # after that idle interval and tears the association down.
+            sock.settimeout(None)
             if self.sctp_ppid is not None:
                 try:
                     _configure_sctp_ppid(sock, self.sctp_ppid)

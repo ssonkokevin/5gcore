@@ -665,7 +665,8 @@ class AMF(unittest.TestCase):
         connection = type("TestConnection", (), {"peer": peer})()
         context = self._registered_context(peer)
         self.mod._ue_contexts[(repr(peer), 1)] = context
-        sm = bytes.fromhex("ee0501c1" "0133" "91" "21" "28020000")
+        # UERANSIM encodes the inner SM EPD as 0x2E, not spec 0xEE.
+        sm = bytes.fromhex("2e0501c1" "0133" "91" "21" "28020000")
         plain_transport = (
             bytes([0x7E, 0x00, 0x67, 0x01])
             + len(sm).to_bytes(2, "big")
