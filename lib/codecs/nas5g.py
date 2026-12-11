@@ -330,7 +330,8 @@ def parse_nas_pdu(data: bytes) -> Tuple[int, Any]:
     Authentication messages require a plain security header. Security Mode
     Complete is accepted regardless of security header type because UERANSIM
     may send it integrity-protected even though TS 24.501 §9.4.3.2 specifies
-    plain.
+    plain. Unknown message types are passed through so the caller can apply
+    state-based leniency (e.g. accepting any message while awaiting SMC).
     """
     if len(data) < 3:
         raise Nas5gError("5GMM NAS PDU too short for a 3-octet header")
@@ -339,13 +340,16 @@ def parse_nas_pdu(data: bytes) -> Tuple[int, Any]:
     msg_type = data[2]
     if msg_type == SECURITY_MODE_COMPLETE:
         return msg_type, parse_security_mode_complete(data)
-    if (data[1] >> 4) != SECURITY_HEADER_PLAIN:
-        raise Nas5gError("expected a plain 5GMM NAS PDU")
-    if msg_type == AUTHENTICATION_RESPONSE:
-        return msg_type, parse_authentication_response(data)
-    if msg_type == AUTHENTICATION_FAILURE:
+    # Authentication messages must be plain; unknown types are passed through
+    # so callers can apply state-based handling (e.g. security-mode-pending).
+    if msg_type in (AUTHENTICATION_RESPONSE, AUTHENTICATION_FAILURE):
+        if (data[1] >> 4) != SECURITY_HEADER_PLAIN:
+            raise Nas5gError("expected a plain 5GMM NAS PDU")
+        if msg_type == AUTHENTICATION_RESPONSE:
+            return msg_type, parse_authentication_response(data)
         return msg_type, parse_authentication_failure(data)
-    raise Nas5gError(f"unsupported 5GMM message type {message_type_name(msg_type)}")
+    # Unknown message type: return raw bytes for caller to handle.
+    return msg_type, data[3:]
 
 
 if __name__ == "__main__":
