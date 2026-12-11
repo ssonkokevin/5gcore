@@ -1151,6 +1151,7 @@ class SMFEngine:
         response = {
             "cause": "SUCCESS",
             "smContextRef": sm_context_ref,
+            "ipv4Address": ctx.ue_ipv4,
             "upCnxState": ctx.up_cnx_state.value,
             "n2SmInfo": self._build_n2_sm_info(ctx),
             "n2SmInfoType": "PDU_RES_SETUP",

@@ -6,6 +6,13 @@ Written for someone who wants to understand how a phone (UE) joins a private
 
 Written in plain language. No assumption you already know 5G.
 
+Last updated: 2026-12-11 (VM run at 18:45:29, commit a39ddb3).
+UE registration now completes end to end on the custom core: 5G-AKA,
+Security Mode Command accepted by UERANSIM, protected Security Mode
+Complete, ciphered Registration Accept, Registration Complete, and the
+AMF UE context reaches state "registered". PDU-session / user-plane work
+(N11, UPF N3/N6) is the next gate and has not been started here.
+
 ================================================================================
 SECTION 1 — THE BIG PICTURE: WHAT IS "ATTACH"?
 ================================================================================
@@ -78,21 +85,24 @@ STEP 7 — Network verifies the answer
   protect later messages.
 
 STEP 8 — Turn on NAS security (Security Mode Command / Complete)
-  The AMF derives encryption and integrity keys (K_NAS_enc, K_NAS_int) from
-  KSEAF, then sends a "Security Mode Command" telling the phone to start
-  encrypting and integrity-protecting all NAS messages. The phone answers
-  with "Security Mode Complete". From now on, all signaling is protected.
+  The AMF derives KAMF from KSEAF, then K_NAS_enc / K_NAS_int from KAMF
+  (TS 33.501 Annex A.8), then sends a "Security Mode Command" telling the
+  phone to start integrity-protecting and ciphering NAS messages. The
+  command itself is integrity-protected with the NEW keys (downlink
+  COUNT 0, security header type 3). The phone answers with a protected
+  and ciphered "Security Mode Complete" (security header type 4).
+  From now on, all signaling is protected.
 
-STEP 9 — Attach complete
-  The AMF now knows the phone is authenticated AND security is active. In a
-  full commercial network the next steps would be:
-    * Registration Accept — "you are officially attached, here is your temp ID"
-    * Registration Complete — phone says "thanks"
-    * PDU Session Setup — assign an IP address so data can flow
+STEP 9 — Registration Accept / Complete
+  The AMF sends a ciphered "Registration Accept" (temporary 5G-GUTI,
+  TAI list, allowed NSSAI). The phone answers with a protected
+  "Registration Complete" and is officially registered
+  (UE state MM-REGISTERED/NORMAL-SERVICE, AMF state "registered").
 
-In THIS lab, we complete through Step 8 (NAS Security Mode active).
-Registration Accept/Complete, N11 PDU sessions, and UPF N3/N6 forwarding are
-not implemented yet (known future work).
+In THIS lab, registration completes through Step 9 (verified on the VM,
+see Section 4). The UE then sends a PDU Session Establishment Request;
+N11 PDU sessions and UPF N3/N6 forwarding are not implemented yet
+(known future work, see Section 5).
 
 ================================================================================
 SECTION 3 — WHAT WENT WRONG (THE TROUBLESHOOTING STORY)
@@ -143,17 +153,23 @@ WHAT HAPPENED:
     * TS 23.003 (the official spec) says encode it as:  00 01 10
     * UERANSIM v3.3.0 (our lab tower) encodes it as:      00 01 01
 
-  The AMF's encoder followed the spec (00 01 10). UERANSIM sent 00 01 01.
-  They did not match, so the AMF still said "unknown PLMN".
+  The AMF's PLMN encoder had the MNC digits in the wrong nibble order
+  in the third byte, producing 00 01 01 instead of the spec/UERANSIM
+  00 01 10. They did not match, so the AMF still said "unknown PLMN".
+  (The proper code fix is Problem 3 below; the MNC change here was a
+  workaround to get the lab moving.)
 
-FIX:
-  Changed the MNC from 3-digit "010" to 2-digit "01" everywhere:
+FIX (first attempted):
+  Changed the MNC from 3-digit "010" to 2-digit "01" everywhere as a
+  workaround:
     * .env: PLMN_MNC=01
     * gnbcfg.yaml: mnc: "01"
     * uecfg.yaml: mnc: "01"
 
-  With a 2-digit MNC, both the AMF and UERANSIM encode the PLMN identically
-  as 00 f1 10, and they match.
+  With a 2-digit MNC, both sides encoded the PLMN identically and NG
+  Setup could proceed. This workaround was later superseded by the
+  proper octet-3 fix in Problem 3; the lab now runs the spec-correct
+  3-digit MNC 010 (PLMN 001/010) on the AMF, gNB, and UE.
 
 -------------------------------------------------------------------------------
 PROBLEM 3 — PLMN octet-3 nibble order (code fix)
@@ -205,43 +221,153 @@ and sends a new Authentication Request. Up to 2 resync attempts per UE.
 
 
 ================================================================================
-PROBLEM 5 — UERANSIM sends non-standard Security Mode Complete message type
+PROBLEM 5 — AMF container had no AES backend for NEA2/NIA2
 ================================================================================
 
 SYMPTOM:
-  After authentication succeeds, the AMF sends "Security Mode Command". The UE
-  replies with a NAS message, but the AMF rejects it:
-    "unsupported 5GMM message type unknown (0x64)"
+  When the AMF first tried to integrity-protect the Security Mode Command /
+  Registration Accept, it failed before sending a usable protected NAS
+  message. The AMF log showed a CryptoUnavailable error from the NAS
+  protection path ("no AES backend"), surfaced as a NAS codec failure.
 
 ROOT CAUSE:
-  TS 24.501 §9.4.3.2 says Security Mode Complete has message type 0x5E.
-  UERANSIM v3.3.0 appears to send it with message type 0x64 (or a different
-  security header encoding). The AMF's strict parser rejected it.
+  The AMF image did not install an AES library. Milenage/NEA2/NIA2 in
+  corelib/milenage.py deliberately fail closed (CryptoUnavailable) when
+  neither pycryptodome nor cryptography is present; there is no hash
+  fallback.
 
 FIX (implemented):
-  The AMF now accepts any NAS message type while awaiting Security Mode
-  Complete (lenient path), logging it as "Security Mode Complete (lenient)".
-  NAS security is then marked active. This is a lab workaround for UERANSIM's
-  non-standard encoding; a production gNB would send the spec-correct 0x5E.
+  Commit ea756d2: docker/amf/Dockerfile now installs
+  pycryptodome==3.19.0 (same backend as the UDM image), and NAS
+  protect/unprotect failures are wrapped as Nas5gError with a clear
+  message instead of leaking a bare traceback.
 
 ================================================================================
-SECTION 4 — WHAT WORKS NOW (VERIFIED ON THE VM)
+PROBLEM 6 — UE rejected Security Mode Command: MAC mismatch
 ================================================================================
-Running the lab on the VM at 10.44.44.121:
 
-  1. gNB starts and connects to AMF: "NG Setup procedure is successful"
-  2. UE finds the cell: "Selected cell plmn[001/01] tac[1] category[SUITABLE]"
-  3. UE sends Initial Registration
-  4. AMF sends Authentication Request (RAND + AUTN)
-  5. UE sends Authentication Response (RES*)
-  6. AMF verifies RES* against HXRES*: MATCH
-  7. AMF confirms with AUSF, gets KSEAF
-  8. AMF logs: "5G-AKA authentication succeeded for RAN UE NGAP ID 1"
-  9. AMF derives KAMF → K_NAS_enc / K_NAS_int, sends Security Mode Command
- 10. UE replies Security Mode Complete; AMF logs: "NAS security active"
+SYMPTOM:
+  Authentication succeeded and the AMF sent the Security Mode Command, but
+  UERANSIM rejected it:
+    UE:  "Security Mode Command integrity check failed"
+    UE:  "Rejecting Security Mode Command with cause
+          [SEC_MODE_REJECTED_UNSPECIFIED]"
+    AMF: "UE rejected Security Mode Command" (Security Mode Reject, 0x5F),
+         followed by a 5GMM Status message (0x64) that the AMF discarded.
+  Registration never reached Security Mode Complete or Registration
+  Accept. (An earlier, wrong diagnosis treated the follow-on 0x64 status
+  message as a non-standard Security Mode Complete and accepted it
+  leniently; that fallback was removed — a rejected SMC now fails
+  closed and is never treated as success.)
 
-Attach (authentication + NAS security) is complete. The phone is authenticated
-and NAS messages are protected.
+WHAT WAS CHECKED:
+  The full chain KAUSF -> KSEAF -> KAMF -> K_NASint/K_NASenc was traced
+  against UERANSIM v3.3.0 (keys.cpp / enc.cpp / eia2.cpp), TS 33.501
+  Annex A.8 and D.3.1.3, and the Free5GC NIA2 construction:
+    * SNN: 5G:mnc010.mcc001.3gppnetwork.org  (matched on UE and network;
+      RES* success already proved SNN, CK/IK, and the KDF encoding)
+    * SUPI input to KAMF: IMSI digits only, no "imsi-" prefix
+      (UERANSIM's supi.value is the digit string)
+    * ABBA: 00 00
+    * Selected algorithms 0x22 = NEA2/NIA2; UERANSIM enum value 2 for
+      both EA2_128 and IA2_128
+    * SMC: downlink COUNT 0, bearer 1, direction 1, MAC over SN||payload
+
+ROOT CAUSES (three bugs, all in corelib/milenage.py):
+  1. K_NAS truncation: knas_enc/knas_int took the FIRST 16 bytes of the
+     FC 0x69 KDF output. TS 33.501 Annex A.8 and UERANSIM
+     (subCopy(16, 16)) take the 128 LEAST significant bytes — the LAST
+     16 bytes. Wrong slice -> wrong keys -> wrong MAC (and wrong
+     ciphering).
+  2. NIA2 MAC input header too short: nia2_mac built
+     COUNT(4) || BEARER/DIRECTION(1) || data. 128-NIA2 (= 128-EIA2,
+     TS 33.401 Annex B) is CMAC over COUNT(4) || BEARER/DIRECTION(1)
+     || 26 zero bits || data — an 8-byte header with three zero octets
+     after the bearer/direction octet. Ours omitted the zero octets.
+  3. CMAC subkey bug: _cmac generated K1/K2 with rotate-left-by-1
+     instead of shift-left-by-1. Rotation wraps the dropped MSB into
+     the LSB of the last octet; when the MSB is 1 the required 0x87
+     XOR then clears a bit that must be set, corrupting K2 (last octet
+     off by one bit). K1-only cases (16-byte inputs) passed, which hid
+     the bug; any MAC input whose length is not a multiple of 16 uses
+     K2 and failed.
+
+FIX (implemented):
+  Commit 2c0d678 first corrected the KAMF input (digits-only SUPI) and
+  the K_NAS KDF parameters (FC 0x69, type distinguisher 0x01/0x02,
+  algorithm octet), and added explicit SMC Reject / 5GMM Status
+  handling. Commit a39ddb3 then fixed the three items above:
+  knas_enc/knas_int return kdf(...)[16:], nia2_mac uses the 8-byte
+  header, and _cmac uses proper shift-left subkey doubling
+  (RFC 4493). The NEA2 CTR counter increment was also made a proper
+  128-bit big-endian increment (no behaviour change for short NAS
+  messages).
+
+TESTS:
+  * RFC 4493 CMAC vectors (empty / complete-block / incomplete-block)
+    pin _cmac independently of the NAS code.
+  * test_knas_matches_ts33501_annex_a8 pins the [16:] slice;
+    test_nia2_mac_input_has_26_zero_bits_after_bearer_direction and
+    the SMC MAC-input test in tests/test_nas5g.py pin the exact MAC
+    input bytes; a COUNT sequence-number wrap test covers replay
+    sync. Focused suites: tests.test_nas5g + tests.test_crypto pass
+    (53 tests).
+  * An independent cross-check (stdlib HMAC + cryptography CMAC/CTR,
+    UE-style) verified the AMF<->UE key chain, SMC MAC, ciphered
+    Registration Accept, and uplink SMC Complete unwrapping.
+  * Full discovery on the dev host still shows only the pre-existing
+    unrelated failures (3 test_ausf_auth SNN expectations and
+    import errors in suites needing container-only dependencies);
+    counts are unchanged from before the fix.
+
+RESULT:
+  UERANSIM accepts the Security Mode Command ("Selected integrity[2]
+  ciphering[2]"), returns a protected SMC Complete, accepts the
+  ciphered Registration Accept, and sends Registration Complete.
+  See Section 4 for the verified log sequence.
+
+================================================================================
+SECTION 4 — WHAT WORKS NOW (VERIFIED ON THE VM, 2026-12-11 18:45)
+================================================================================
+Verified live on the VM (10.44.44.121) at commit a39ddb3, custom core
+only (Free5GC NOT running), UERANSIM v3.3.0 gNB + UE:
+
+  1. gNB starts; SCTP to the AMF establishes; "NG Setup procedure is
+     successful" (AMF: "answered NG Setup request").
+  2. UE finds the cell, RRC connection establishes, UE sends Initial
+     Registration (Registration Request with SUCI, PLMN 001/010).
+  3. AMF sends Authentication Request (RAND + AUTN).
+  4. UE sends Authentication Response (RES*); AUSF confirms — AMF logs
+     "5G-AKA authentication succeeded for RAN UE NGAP ID 1".
+  5. AMF derives KAMF -> K_NAS_enc/K_NAS_int and sends the
+     integrity-protected (new context, COUNT 0) Security Mode Command.
+     UE logs "Security Mode Command received" and
+     "Selected integrity[2] ciphering[2]" — accepted, no integrity
+     failure, no Security Mode Reject.
+  6. UE returns a protected/ciphered Security Mode Complete — AMF logs
+     "Security Mode Complete received ... sending Registration Accept".
+  7. AMF sends the ciphered Registration Accept — UE logs
+     "Registration accept received" and switches to
+     state MM-REGISTERED/NORMAL-SERVICE.
+  8. UE sends Registration Complete — AMF logs "Registration Complete
+     received ... UE fully registered" and the UE logs
+     "Initial Registration is successful".
+
+Full UE registration is complete: the phone is authenticated, NAS
+security is active, and the AMF context is in state "registered".
+
+Observed but non-blocking in this run:
+  * gNB logs "[gtp] GTP/UDP task could not be created. Socket bind
+    failed: Address already in use" on startup. This is the known
+    duplicate UDP/2152 bind from the leftover gNB-side listener;
+    NG Setup and all NAS signalling above still succeeded. It does
+    not affect registration (user plane is a later gate).
+  * Immediately after Registration Complete the UE sends a PDU
+    Session Establishment Request. The AMF logs it as an
+    UplinkNASTransport "without a matching authentication context"
+    because the registered-state PDU-session path is not implemented
+    yet (Section 5). This is expected next-gate behaviour, not a
+    registration failure.
 
 ================================================================================
 SECTION 5 — WHAT IS STILL NOT IMPLEMENTED (FUTURE WORK)
@@ -249,39 +375,44 @@ SECTION 5 — WHAT IS STILL NOT IMPLEMENTED (FUTURE WORK)
 
 From KILOCODE_HANDOFF.md, the remaining gates in order:
 
-1. Registration Accept / Complete
-   AMF sends "Registration Accept" with a temporary 5G-GUTI. Phone answers
-   with "Registration Complete". Now the phone is officially registered.
-
-2. N11 PDU Session Setup
+  1. N11 PDU Session Setup
    Phone requests a data session (PDU) for an APN/DNN (e.g. "internet").
    AMF talks to SMF (Session Management Function) over N11.
+   (Registration Accept / Complete — the previous gate 1 — is DONE,
+   see Section 4.)
 
-3. UPF N3 / N6 Forwarding
+  2. UPF N3 / N6 Forwarding
    UPF (User Plane Function) forwards data packets:
      * N3 — between gNB and UPF (the radio data path)
      * N6 — between UPF and the internet / data network
-   Without this, the phone is attached but cannot send or receive data.
+   Without this, the phone is registered but cannot send or receive data.
 
 ================================================================================
 SECTION 6 — FILES TOUCHED IN THIS LAB
 ================================================================================
 
   /opt/net/5gcore/lib/codecs/nas5g.py      — NAS message types, RES*/AUTS parsing,
-                                             Security Mode Command/Complete encoding
+                                             Security Mode Command/Complete encoding,
+                                             protect_downlink/unprotect_uplink, ciphered
+                                             Registration Accept encoding
   /opt/net/5gcore/lib/codecs/ngap.py       — NGAP PLMN encoding (octet-3 fix)
   /opt/net/5gcore/amf/src/amf_server.py    — AMF state machine, resync flow,
                                              NAS key derivation, Security Mode handling
-  /opt/net/5gcore/corelib/milenage.py      — NAS key derivation (K_NAS_enc/K_NAS_int),
-                                             128-NEA2 encryption, 128-NIA2 integrity
+  /opt/net/5gcore/corelib/milenage.py      — NAS key derivation (K_NAS_enc/K_NAS_int,
+                                             Annex A.8 LSB slice), 128-NEA2 encryption,
+                                             128-NIA2 integrity (8-byte MAC header),
+                                             RFC 4493 CMAC subkeys — Problem 6 fixes
+  /opt/net/5gcore/docker/amf/Dockerfile    — installs pycryptodome for NEA2/NIA2
+                                             (Problem 5 fix)
   /opt/net/5gcore/udm/src/udm_server.py    — UDM SQN debug logging
-  /opt/net/5gcore/tests/test_nas5g.py      — Unit tests for auth parse, SMC encode/parse
+  /opt/net/5gcore/tests/test_nas5g.py      — Unit tests for auth parse, SMC/RA encode,
+                                             NAS protect/unprotect, COUNT/SN sync
   /opt/net/5gcore/tests/test_ngap_codec.py — Unit tests for PLMN encoding
   /opt/net/5gcore/tests/test_crypto.py     — Unit tests for NAS key derivation,
-                                             NEA2/NIA2 algorithms
-  /opt/net/5gcore/.env                     — PLMN_MCC/MNC set to 001/01
-  /opt/net/free5gc-compose/config/gnbcfg.yaml — gNB MNC changed to "01"
-  /opt/net/free5gc-compose/config/uecfg.yaml  — UE MNC changed to "01"
+                                             NEA2/NIA2 algorithms, RFC 4493 CMAC vectors
+  /opt/net/5gcore/.env                     — PLMN_MCC/MNC set to 001/010
+  /opt/net/free5gc-compose/config/gnbcfg.yaml — gNB PLMN 001/010
+  /opt/net/free5gc-compose/config/uecfg.yaml  — UE PLMN 001/010
 
 ================================================================================
 SECTION 7 — HOW TO RUN THE LAB AGAIN (VM COMMANDS)
@@ -289,11 +420,15 @@ SECTION 7 — HOW TO RUN THE LAB AGAIN (VM COMMANDS)
 
 SSH into the VM: ssh sysadmin@10.44.44.121  →  sudo -i
 
-# 1. Rebuild and start the custom core (already done, but re-run if needed)
+# 1. Pull the verified fix and rebuild/restart the custom core
+#    (do NOT start Free5GC alongside it — they share host networking)
 cd /opt/net/5gcore
+git pull --ff-only
+git rev-parse --short HEAD            # expect a39ddb3 or later
 docker compose up -d --build custom-amf
 
-# 2. Start gNB (tower) first
+# 2. Remove any stale gNB/UE containers, then start gNB first
+docker rm -f gnb ue ueransim-gnb ueransim-ue 2>/dev/null || true
 cd /opt/net/free5gc-compose/config
 docker run -d --name ueransim-gnb --network host \
   -v "$(pwd):/config:ro" free5gc/ueransim:v4.3.0 \
@@ -305,13 +440,21 @@ docker run -d --name ueransim-ue --network host \
   -v "$(pwd):/config:ro" free5gc/ueransim:v4.3.0 \
   /ueransim/nr-ue -c /config/uecfg.yaml
 
-# 4. Watch the AMF logs (another terminal)
+# 4. Watch the logs (another terminal). Healthy registration shows:
+#    AMF: "answered NG Setup request" -> "5G-AKA authentication
+#    succeeded" -> "Security Mode Complete received" -> "sent
+#    Registration Accept" -> "Registration Complete received; UE
+#    fully registered". UE: "Selected integrity[2] ciphering[2]" ->
+#    "Registration accept received" -> "Initial Registration is
+#    successful". No "Security Mode Command integrity check failed".
 cd /opt/net/5gcore
 docker compose logs -f --tail=50 custom-amf 2>&1 | grep -v 'GET /health'
+docker logs -f ueransim-ue
 
-# 5. Quick SQN unblock (if phone says synch failure again)
-curl -s -X PUT http://127.0.0.1:8007/subscribers/001010000000191 \
-  -H "Content-Type: application/json" -d '{"sqn": 4096}'
+# 5. If the phone ever reports synch failure (cause #21) again, the
+#    AMF resync flow (Problem 4) handles AUTS automatically (up to 2
+#    attempts). Check the AMF/AUSF/UDM logs first; only reset SQN
+#    manually as a last resort.
 
 ================================================================================
 END OF DOCUMENT

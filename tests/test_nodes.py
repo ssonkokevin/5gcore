@@ -8,11 +8,12 @@ encoded Diameter messages, so the codec and the server are exercised together.
 
 import socket
 import sys
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from pycrate_asn1dir.NGAP import NGAP_PDU_Descriptions
+from pycrate_asn1dir.NGAP import NGAP_IEs, NGAP_PDU_Descriptions
 from pycrate_mobile.TS24501_FGMM import (
     FGMMAuthenticationRequest,
     FGMMAuthenticationResponse,
@@ -22,7 +23,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from corelib import diameter as d, wire  # noqa: E402
-from corelib.milenage import hxres_star  # noqa: E402
+from corelib.milenage import hxres_star, nea2_decrypt, nia2_mac  # noqa: E402
+from lib.codecs import nas5g as nas5g_codec  # noqa: E402
 from lib.codecs import ngap as ngap_codec  # noqa: E402
 
 try:
@@ -402,7 +404,7 @@ class AMF(unittest.TestCase):
             )
 
         authenticated = self.mod._ue_contexts[(repr(peer), 1)]
-        self.assertEqual(authenticated.state, "authenticated-awaiting-security-mode")
+        self.assertEqual(authenticated.state, "security-mode-pending")
         self.assertEqual(authenticated.supi, confirmation["supi"])
         self.assertEqual(authenticated.kseaf, bytes.fromhex(confirmation["kseaf"]))
         self.assertEqual(request_ausf.call_count, 2)
@@ -475,6 +477,183 @@ class AMF(unittest.TestCase):
             "/namf-loc/v1/imsi-641020123456789/event-notify", json={}
         )
         self.assertEqual(response.status_code, 501)
+
+    def _registered_context(self, peer):
+        return self.mod.UeContext(
+            ran_ue_ngap_id=1,
+            amf_ue_ngap_id=41,
+            peer=repr(peer),
+            state="registered",
+            registration_type=1,
+            nas_ksi=0,
+            identity_type=0,
+            mobile_identity={"supi": "imsi-001010000000191"},
+            supi_or_suci="imsi-001010000000191",
+            ausf_url=None,
+            auth_context_id=None,
+            rand=None,
+            hxres_star=None,
+            supi="imsi-001010000000191",
+            kseaf=None,
+            kamf=None,
+            knas_enc=bytes(range(16)),
+            knas_int=bytes(range(16, 32)),
+            dl_count=2,
+            ul_count=1,
+            security_active=True,
+            resync_attempts=0,
+            guti=None,
+            updated_at=time.time(),
+        )
+
+    def _decrypt_downlink(self, context, protected, count):
+        self.assertEqual(protected[0], 0xEE)
+        self.assertEqual(protected[1] & 0x0F, 2)
+        payload = protected[7:]
+        expected_mac = nia2_mac(
+            context.knas_int, count, 1, 1, bytes([protected[6]]) + payload
+        )
+        self.assertEqual(expected_mac, protected[2:6])
+        return nea2_decrypt(context.knas_enc, count, 1, 1, payload)
+
+    def test_pdu_session_establishment_creates_n11_and_relays_an_tunnel(self):
+        peer = ("192.0.2.21", 38412)
+        connection = type("TestConnection", (), {"peer": peer})()
+        context = self._registered_context(peer)
+        self.mod._ue_contexts[(repr(peer), 1)] = context
+        calls = []
+
+        def fake_request_json(method, url, body=None, timeout=None):
+            calls.append((method, url, body))
+            if url.endswith("/nsmf-pdusession/v1/sm-contexts"):
+                return 201, {
+                    "smContextRef": "ref-1",
+                    "ipv4Address": "10.60.0.7",
+                    "n2SmInfo": {
+                        "cnTunnelInfo": {"ipv4Addr": "10.99.0.1", "teid": "4660"},
+                        "qfiList": [9],
+                        "qosProfiles": [{"5qi": 9}],
+                    },
+                }
+            return 200, {}
+
+        request = nas5g_codec.parse_pdu_session_establishment_request(
+            bytes.fromhex("ee0501c1" "0133" "91" "21" "28020000")
+        )
+        try:
+            with mock.patch.object(
+                self.mod, "request_json", side_effect=fake_request_json
+            ):
+                setup = self.mod._handle_pdu_session_establishment(context, request)
+
+            self.assertIsNotNone(setup)
+            message = ngap_codec.parse(setup)
+            self.assertEqual(message.name, "PDUSessionResourceSetupRequest")
+            self.assertEqual(message.ie("AMF-UE-NGAP-ID"), 41)
+            self.assertEqual(message.ie("RAN-UE-NGAP-ID"), 1)
+            items = message.ie("PDUSessionResourceSetupListSUReq")
+            self.assertEqual(items[0]["pDUSessionID"], 5)
+            protected_accept = items[0]["pDUSessionNAS-PDU"]
+            self.assertEqual(protected_accept[6], 2)
+            plain_accept = self._decrypt_downlink(context, protected_accept, 2)
+            self.assertEqual(
+                plain_accept,
+                nas5g_codec.pdu_session_establishment_accept(5, 1, "10.60.0.7"),
+            )
+
+            self.assertEqual(len(calls), 1)
+            method, url, body = calls[0]
+            self.assertEqual(method, "POST")
+            self.assertTrue(url.endswith("/nsmf-pdusession/v1/sm-contexts"))
+            self.assertEqual(body["supi"], "imsi-001010000000191")
+            self.assertEqual(body["pduSessionId"], 5)
+            self.assertEqual(body["dnn"], "internet")
+            self.assertEqual(body["sNssai"], {"sst": 1, "sd": "010203"})
+
+            stored = self.mod._ue_contexts[(repr(peer), 1)]
+            self.assertEqual(stored.dl_count, 3)
+            session = stored.pdu_sessions[5]
+            self.assertEqual(session["state"], "pending-an")
+            self.assertEqual(session["sm_context_ref"], "ref-1")
+            self.assertEqual(session["cn_teid"], 0x1234)
+
+            transfer = NGAP_IEs.PDUSessionResourceSetupResponseTransfer
+            transfer.reset_val()
+            transfer.set_val({"dLQosFlowPerTNLInformation": {
+                "uPTransportLayerInformation": ("gTPTunnel", {
+                    "transportLayerAddress": (0x0A010101, 32),
+                    "gTP-TEID": b"\x00\x00\x30\x39",
+                }),
+                "associatedQosFlowList": [{"qosFlowIdentifier": 9}],
+            }})
+            pdu = NGAP_PDU_Descriptions.NGAP_PDU
+            pdu.set_val(("successfulOutcome", {
+                "procedureCode": ngap_codec.PROC_PDU_SESSION_RESOURCE_SETUP,
+                "criticality": "reject",
+                "value": ("PDUSessionResourceSetupResponse", {"protocolIEs": [
+                    {"id": 10, "criticality": "reject",
+                     "value": ("AMF-UE-NGAP-ID", 41)},
+                    {"id": 85, "criticality": "reject",
+                     "value": ("RAN-UE-NGAP-ID", 1)},
+                    {"id": 75, "criticality": "ignore", "value": (
+                        "PDUSessionResourceSetupListSURes",
+                        [{
+                            "pDUSessionID": 5,
+                            "pDUSessionResourceSetupResponseTransfer":
+                                transfer.to_aper(),
+                        }],
+                    )},
+                ]}),
+            }))
+            with mock.patch.object(
+                self.mod, "request_json", side_effect=fake_request_json
+            ):
+                self.mod._handle_pdu_session_resource_setup_response(
+                    pdu.to_aper(), connection
+                )
+
+            self.assertEqual(len(calls), 2)
+            method, url, body = calls[1]
+            self.assertTrue(url.endswith("/sm-contexts/ref-1/modify"))
+            tunnel = body["n2SmInfo"]["anTunnelInfo"]
+            self.assertEqual(tunnel, {"ipv4Addr": "10.1.1.1", "teid": "12345"})
+            self.assertEqual(body["n2SmInfo"]["acceptedQfiList"], [9])
+
+            stored = self.mod._ue_contexts[(repr(peer), 1)]
+            session = stored.pdu_sessions[5]
+            self.assertEqual(session["state"], "active")
+            self.assertEqual(session["an_ipv4"], "10.1.1.1")
+            self.assertEqual(session["an_teid"], 0x3039)
+        finally:
+            self.mod._ue_contexts.pop((repr(peer), 1), None)
+
+    def test_pdu_session_establishment_rejects_when_smf_fails(self):
+        peer = ("192.0.2.22", 38412)
+        context = self._registered_context(peer)
+        self.mod._ue_contexts[(repr(peer), 1)] = context
+        request = nas5g_codec.parse_pdu_session_establishment_request(
+            bytes.fromhex("ee0501c1" "0133" "91" "21")
+        )
+        try:
+            with mock.patch.object(
+                self.mod, "request_json", return_value=(500, {"cause": "down"})
+            ):
+                downlink = self.mod._handle_pdu_session_establishment(
+                    context, request
+                )
+
+            self.assertIsNotNone(downlink)
+            message = ngap_codec.parse(downlink)
+            self.assertEqual(message.name, "DownlinkNASTransport")
+            protected_reject = message.ie("NAS-PDU")
+            plain_reject = self._decrypt_downlink(context, protected_reject, 2)
+            self.assertEqual(plain_reject.hex(), "ee0501c3016f")
+
+            stored = self.mod._ue_contexts[(repr(peer), 1)]
+            self.assertEqual(stored.pdu_sessions, {})
+            self.assertEqual(stored.dl_count, 3)
+        finally:
+            self.mod._ue_contexts.pop((repr(peer), 1), None)
 
 
 if __name__ == "__main__":

@@ -10,8 +10,8 @@
       "n6_ipv4": "10.0.0.30",
       "n9_ipv4": "10.0.0.30",
       "tai_list": [
-        {"plmn_id": "64108", "tac": 1},
-        {"plmn_id": "64108", "tac": 2}
+        {"plmn_id": "001010", "tac": 1},
+        {"plmn_id": "001010", "tac": 2}
       ],
       "dnn_list": ["internet", "ims"],
       "snssai_list": [
@@ -49,8 +49,8 @@
       "n6_ipv4": "10.0.0.31",
       "n9_ipv4": "10.0.0.31",
       "tai_list": [
-        {"plmn_id": "64108", "tac": 10},
-        {"plmn_id": "64108", "tac": 11}
+        {"plmn_id": "001010", "tac": 10},
+        {"plmn_id": "001010", "tac": 11}
       ],
       "dnn_list": ["internet"],
       "snssai_list": [

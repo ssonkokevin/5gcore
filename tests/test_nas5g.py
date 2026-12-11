@@ -313,5 +313,55 @@ class NasSecurityProtection(unittest.TestCase):
         self.assertEqual(len(pdu), 42)
 
 
+class PduSessionSm(unittest.TestCase):
+    def test_parses_ueransim_style_establishment_request(self):
+        # 5GSM header (EPD, PSI, PTI, type), mandatory rate LV,
+        # TV PDU session type 0x91, TV SSC mode 0xA1, LV SM capability,
+        # LV-E extended protocol configuration options.
+        data = bytes.fromhex(
+            "ee 05 01 c1"
+            " 01 33"
+            " 91 21"
+            " 28 02 0000"
+            " 7b 0002 0000"
+        )
+        request = nas5g.parse_pdu_session_establishment_request(data)
+        self.assertEqual(request.pdu_session_id, 5)
+        self.assertEqual(request.pti, 1)
+        self.assertEqual(request.pdu_session_type, 1)
+        self.assertEqual(request.ssc_mode, 1)
+        self.assertEqual(request.integrity_protection_max_data_rate, b"\x33")
+
+        msg_type, body = nas5g.parse_nas_pdu(data)
+        self.assertEqual(msg_type, nas5g.PDU_SESSION_ESTABLISHMENT_REQUEST)
+        self.assertEqual(body, request)
+
+    def test_establishment_accept_layout(self):
+        accept = nas5g.pdu_session_establishment_accept(5, 1, "10.60.0.7")
+        # ee 05 01 c2 | 11 (SSC1/IPv4) | QoS rules LV-E: len 6,
+        # rule id 1, len 3, create+default, precedence 255, QFI 9 |
+        # session-AMBR LV: len 6, 1 Gbps unit 11 x2 | PDU address
+        # 0x29 len 5 type+IPv4 | S-NSSAI 0x22 len 4 sst+sd
+        self.assertEqual(
+            accept.hex(),
+            "ee0501c2"
+            "11"
+            "000601000330ff09"
+            "06" "0b0001" "0b0001"
+            "29" "05" "01" "0a3c0007"
+            "22" "04" "01" "010203",
+        )
+
+    def test_establishment_reject_layout(self):
+        reject = nas5g.pdu_session_establishment_reject(5, 1, 111)
+        self.assertEqual(reject.hex(), "ee0501c3016f")
+
+    def test_establishment_request_rejects_wrong_type(self):
+        with self.assertRaises(nas5g.Nas5gError):
+            nas5g.parse_pdu_session_establishment_request(
+                bytes.fromhex("ee0501c211")
+            )
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

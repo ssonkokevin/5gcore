@@ -4,7 +4,7 @@ import sys
 import unittest
 from pathlib import Path
 
-from pycrate_asn1dir.NGAP import NGAP_PDU_Descriptions
+from pycrate_asn1dir.NGAP import NGAP_IEs, NGAP_PDU_Descriptions
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -122,6 +122,81 @@ class NAStransport(unittest.TestCase):
         self.assertEqual(uplink.amf_ue_ngap_id, 0x1234)
         self.assertEqual(uplink.ran_ue_ngap_id, 0x5678)
         self.assertEqual(uplink.nas_pdu, b"\x7e\x00\x57")
+
+
+
+class PduSessionResourceSetup(unittest.TestCase):
+    def test_request_carries_nas_pdu_and_cn_tunnel(self):
+        nas_pdu = bytes.fromhex("ee0501c211")
+        encoded = ngap.pdu_session_resource_setup_request(
+            41, 1, 5, nas_pdu, "10.99.0.1", 0x1234,
+        )
+        decoded = ngap.parse(encoded)
+
+        self.assertEqual(decoded.kind, ngap.INITIATING)
+        self.assertEqual(decoded.procedure, ngap.PROC_PDU_SESSION_RESOURCE_SETUP)
+        self.assertEqual(decoded.name, "PDUSessionResourceSetupRequest")
+        self.assertEqual(decoded.ie("AMF-UE-NGAP-ID"), 41)
+        self.assertEqual(decoded.ie("RAN-UE-NGAP-ID"), 1)
+
+        items = decoded.ie("PDUSessionResourceSetupListSUReq")
+        self.assertEqual(len(items), 1)
+        item = items[0]
+        self.assertEqual(item["pDUSessionID"], 5)
+        self.assertEqual(item["pDUSessionNAS-PDU"], nas_pdu)
+        self.assertEqual(item["s-NSSAI"], {"sST": b"\x01", "sD": b"\x01\x02\x03"})
+
+        transfer = item["pDUSessionResourceSetupRequestTransfer"]
+        transfer_ies = transfer[1]["protocolIEs"] if isinstance(transfer, tuple) else transfer["protocolIEs"]
+        by_id = {ie["id"]: ie["value"] for ie in transfer_ies}
+        self.assertEqual(sorted(by_id), [130, 134, 136, 139])
+        self.assertEqual(by_id[134], ("PDUSessionType", "ipv4"))
+        tunnel = by_id[139][1][1]
+        self.assertEqual(tunnel["transportLayerAddress"], (0x0A630001, 32))
+        self.assertEqual(tunnel["gTP-TEID"], b"\x00\x00\x12\x34")
+        qos_item = by_id[136][1][0]
+        self.assertEqual(qos_item["qosFlowIdentifier"], 9)
+        params = qos_item["qosFlowLevelQosParameters"]
+        self.assertEqual(params["qosCharacteristics"], ("nonDynamic5QI", {"fiveQI": 9}))
+
+    def test_response_extracts_dl_tunnel_and_qfis(self):
+        transfer = NGAP_IEs.PDUSessionResourceSetupResponseTransfer
+        transfer.reset_val()
+        transfer.set_val({"dLQosFlowPerTNLInformation": {
+            "uPTransportLayerInformation": ("gTPTunnel", {
+                "transportLayerAddress": (0x0A010101, 32),
+                "gTP-TEID": b"\x00\x00\x30\x39",
+            }),
+            "associatedQosFlowList": [{"qosFlowIdentifier": 9}],
+        }})
+        pdu = NGAP_PDU_Descriptions.NGAP_PDU
+        pdu.set_val(("successfulOutcome", {
+            "procedureCode": ngap.PROC_PDU_SESSION_RESOURCE_SETUP,
+            "criticality": "reject",
+            "value": ("PDUSessionResourceSetupResponse", {"protocolIEs": [
+                {"id": 10, "criticality": "reject", "value": ("AMF-UE-NGAP-ID", 41)},
+                {"id": 85, "criticality": "reject", "value": ("RAN-UE-NGAP-ID", 1)},
+                {"id": 75, "criticality": "ignore", "value": (
+                    "PDUSessionResourceSetupListSURes",
+                    [{
+                        "pDUSessionID": 5,
+                        "pDUSessionResourceSetupResponseTransfer": transfer.to_aper(),
+                    }],
+                )},
+            ]}),
+        }))
+
+        response = ngap.parse_pdu_session_resource_setup_response(pdu.to_aper())
+
+        self.assertEqual(response.amf_ue_ngap_id, 41)
+        self.assertEqual(response.ran_ue_ngap_id, 1)
+        self.assertEqual(response.failed_session_ids, ())
+        self.assertEqual(len(response.results), 1)
+        result = response.results[0]
+        self.assertEqual(result.pdu_session_id, 5)
+        self.assertEqual(result.dl_ipv4, "10.1.1.1")
+        self.assertEqual(result.dl_teid, 0x3039)
+        self.assertEqual(result.qfis, (9,))
 
 
 if __name__ == "__main__":

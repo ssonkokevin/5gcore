@@ -9,8 +9,12 @@ Scope of this service, stated honestly:
                 with SQN resynchronization
                 NAS security mode (NEA2/NIA2), Registration Accept /
                 Registration Complete
+                N11 PDU session creation via the SMF (SM context +
+                UE IP + CN tunnel), NGAP PDU Session Resource Setup
+                carrying the NAS Establishment Accept, and the AN
+                tunnel update back to the SMF on setup response
 
-  not built     N11 PDU sessions and user-plane forwarding.
+  not built     user-plane packet forwarding through the UPF.
 
 The value of this service today is the service-based side: GMLC -> AMF ->
 LMF discovery and location request forwarding, with failure causes that do not
@@ -27,7 +31,7 @@ import threading
 import time
 import uuid
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any, Dict, List, Optional
 
 from fastapi import FastAPI, HTTPException
@@ -86,6 +90,12 @@ AMF_NG_SETUP = ngap_codec.NGSetupConfig(
 LMF_TIMEOUT = float(os.getenv("AMF_LMF_TIMEOUT", "5"))
 DISCOVERY_TTL = float(os.getenv("AMF_DISCOVERY_TTL", "10"))
 AUSF_TIMEOUT = float(os.getenv("AMF_AUSF_TIMEOUT", "5"))
+SMF_URL = os.getenv(
+    "SMF_URL",
+    f"http://{os.getenv('SMF_ADDR', 'custom-smf')}:{os.getenv('SMF_PORT', '7777')}",
+).rstrip("/")
+SMF_TIMEOUT = float(os.getenv("AMF_SMF_TIMEOUT", "10"))
+PDU_DNN = os.getenv("PDU_DNN", "internet")
 MAX_RESYNC_ATTEMPTS = 2
 SERVING_NETWORK_NAME = (
     f"5G:mnc{PLMN['mnc'].zfill(3)}.mcc{PLMN['mcc']}.3gppnetwork.org"
@@ -139,6 +149,7 @@ class UeContext:
     guti: Optional[bytes]
     updated_at: float
     ue_security_capabilities: bytes = b""
+    pdu_sessions: Dict[int, Dict[str, Any]] = field(default_factory=dict)
 
 
 _ue_context_lock = threading.Lock()
@@ -153,6 +164,8 @@ UE_CONTEXT_TTL_SECONDS = 300
 def _prune_ue_contexts(now: float) -> None:
     for key, context in list(_ue_contexts.items()):
         if now - context.updated_at > UE_CONTEXT_TTL_SECONDS:
+            if context.state == "registered" and context.pdu_sessions:
+                continue
             del _ue_contexts[key]
 
 
@@ -277,6 +290,305 @@ def _send_registration_accept(context: UeContext) -> Optional[bytes]:
         context.ran_ue_ngap_id,
     )
     return downlink
+
+
+def _slice_sst_sd() -> tuple[int, bytes]:
+    return (
+        int(os.getenv("AMF_SST", "01"), 16),
+        bytes.fromhex(os.getenv("AMF_SD") or "010203"),
+    )
+
+
+def _parse_teid(value: Any) -> Optional[int]:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if 0 <= value <= 0xFFFFFFFF else None
+    if isinstance(value, str):
+        text = value.strip()
+        try:
+            parsed = int(text, 0)
+        except ValueError:
+            try:
+                parsed = int(text, 16)
+            except ValueError:
+                return None
+        return parsed if 0 <= parsed <= 0xFFFFFFFF else None
+    return None
+
+
+def _protect_and_wrap_downlink(context: UeContext, plain_nas: bytes) -> Optional[bytes]:
+    """Cipher+integrity-protect a plain NAS PDU and wrap it in NGAP DLNASTransport."""
+    if context.knas_enc is None or context.knas_int is None:
+        return None
+    try:
+        nas_pdu = nas5g_codec.protect_downlink(
+            plain_nas,
+            knas_int=context.knas_int,
+            knas_enc=context.knas_enc,
+            count=context.dl_count,
+            ciphered=True,
+        )
+        return ngap_codec.downlink_nas_transport(
+            context.amf_ue_ngap_id, context.ran_ue_ngap_id, nas_pdu
+        )
+    except (nas5g_codec.Nas5gError, ngap_codec.NgapError) as exc:
+        logger.warning(
+            "could not protect downlink NAS for RAN UE NGAP ID %s: %s",
+            context.ran_ue_ngap_id, exc,
+        )
+        return None
+
+
+def _create_sm_context(
+    context: UeContext, psi: int
+) -> Optional[Dict[str, Any]]:
+    """N11: ask the SMF to create an SM context for this PDU session."""
+    sst, sd = _slice_sst_sd()
+    try:
+        tac = int(os.getenv("TAI_TAC", "1"))
+    except ValueError:
+        tac = 1
+    body = {
+        "supi": context.supi,
+        "pduSessionId": psi,
+        "dnn": PDU_DNN,
+        "sNssai": {"sst": sst, "sd": sd.hex()},
+        "servingNfId": "amf-1",
+        "servingNetwork": SERVING_NETWORK_NAME,
+        "anType": "3GPP_ACCESS",
+        "accessType": "3GPP_ACCESS",
+        "ratType": "NR",
+        "pduSessionType": "IPV4",
+        "userLocationInfo": {
+            "tai": {
+                "plmnId": {"mcc": PLMN["mcc"], "mnc": PLMN["mnc"]},
+                "tac": tac,
+            }
+        },
+    }
+    try:
+        status, response = request_json(
+            "POST", f"{SMF_URL}/nsmf-pdusession/v1/sm-contexts", body, timeout=SMF_TIMEOUT
+        )
+    except TransportError as exc:
+        logger.warning(
+            "SMF create SM context unavailable for RAN UE NGAP ID %s: %s",
+            context.ran_ue_ngap_id, exc,
+        )
+        return None
+    if status not in (200, 201) or not isinstance(response, dict):
+        logger.warning(
+            "SMF rejected SM context for RAN UE NGAP ID %s: HTTP %s %s",
+            context.ran_ue_ngap_id, status, response,
+        )
+        return None
+    return response
+
+
+def _handle_pdu_session_establishment(
+    context: UeContext,
+    request: nas5g_codec.PduSessionEstablishmentRequest,
+) -> Optional[bytes]:
+    """Registered-state UL NAS: create an N11 session and answer via NGAP."""
+    psi = request.pdu_session_id
+    if context.supi is None or context.knas_int is None or context.knas_enc is None:
+        logger.warning(
+            "PDU session request for RAN UE NGAP ID %s without SUPI/security context; ignoring",
+            context.ran_ue_ngap_id,
+        )
+        return None
+    existing = context.pdu_sessions.get(psi)
+    if existing is not None and existing.get("state") in ("pending-an", "active"):
+        logger.info(
+            "duplicate PDU Session Establishment Request (PSI %s) for RAN UE NGAP ID %s; ignoring",
+            psi, context.ran_ue_ngap_id,
+        )
+        return None
+
+    def reject(cause: int, reason: str) -> Optional[bytes]:
+        logger.warning(
+            "PDU session PSI %s rejected for RAN UE NGAP ID %s: %s (5GSM cause %s)",
+            psi, context.ran_ue_ngap_id, reason, cause,
+        )
+        plain = nas5g_codec.pdu_session_establishment_reject(psi, request.pti, cause)
+        downlink = _protect_and_wrap_downlink(context, plain)
+        if downlink is None:
+            return None
+        _set_ue_context(
+            replace(context, dl_count=(context.dl_count + 1) & 0xFFFFFF, updated_at=time.time()),
+            expected=context,
+        )
+        return downlink
+
+    if request.pdu_session_type != nas5g_codec.PDU_SESSION_TYPE_IPV4:
+        return reject(31, "only IPv4 PDU session type is supported")
+
+    sm_response = _create_sm_context(context, psi)
+    if sm_response is None:
+        return reject(111, "SMF session creation failed")
+
+    n2_sm_info = sm_response.get("n2SmInfo") or {}
+    cn_tunnel = n2_sm_info.get("cnTunnelInfo") or {}
+    cn_ipv4 = cn_tunnel.get("ipv4Addr")
+    cn_teid = _parse_teid(cn_tunnel.get("teid"))
+    ue_ipv4 = sm_response.get("ipv4Address")
+    sm_context_ref = sm_response.get("smContextRef")
+    qfi_list = n2_sm_info.get("qfiList") or [9]
+    try:
+        qfi = int(qfi_list[0])
+    except (TypeError, ValueError, IndexError):
+        qfi = 9
+    qos_profiles = n2_sm_info.get("qosProfiles") or [{}]
+    five_qi = 9
+    if qos_profiles and isinstance(qos_profiles[0], dict):
+        try:
+            five_qi = int(qos_profiles[0].get("5qi", 9))
+        except (TypeError, ValueError):
+            five_qi = 9
+    if not isinstance(cn_ipv4, str) or cn_teid is None or not isinstance(ue_ipv4, str) \
+            or not isinstance(sm_context_ref, str):
+        logger.warning(
+            "SMF response for PSI %s lacks tunnel/IP fields: %s",
+            psi, sm_response,
+        )
+        return reject(111, "SMF returned an incomplete session description")
+
+    sst, sd = _slice_sst_sd()
+    try:
+        plain_accept = nas5g_codec.pdu_session_establishment_accept(
+            psi, request.pti, ue_ipv4, qfi=qfi, sst=sst, sd=sd,
+            ssc_mode=request.ssc_mode or nas5g_codec.SSC_MODE_1,
+        )
+        protected_accept = nas5g_codec.protect_downlink(
+            plain_accept,
+            knas_int=context.knas_int,
+            knas_enc=context.knas_enc,
+            count=context.dl_count,
+            ciphered=True,
+        )
+        setup_request = ngap_codec.pdu_session_resource_setup_request(
+            context.amf_ue_ngap_id,
+            context.ran_ue_ngap_id,
+            psi,
+            protected_accept,
+            cn_ipv4,
+            cn_teid,
+            sst=sst,
+            sd=sd,
+            qfi=qfi,
+            five_qi=five_qi,
+        )
+    except (nas5g_codec.Nas5gError, ngap_codec.NgapError) as exc:
+        logger.warning(
+            "could not build PDU session setup for RAN UE NGAP ID %s: %s",
+            context.ran_ue_ngap_id, exc,
+        )
+        return reject(111, "session setup encoding failed")
+
+    sessions = dict(context.pdu_sessions)
+    sessions[psi] = {
+        "state": "pending-an",
+        "sm_context_ref": sm_context_ref,
+        "ue_ipv4": ue_ipv4,
+        "cn_ipv4": cn_ipv4,
+        "cn_teid": cn_teid,
+    }
+    updated = replace(
+        context,
+        pdu_sessions=sessions,
+        dl_count=(context.dl_count + 1) & 0xFFFFFF,
+        updated_at=time.time(),
+    )
+    if not _set_ue_context(updated, expected=context):
+        logger.info(
+            "discarded stale PDU session setup for RAN UE NGAP ID %s",
+            context.ran_ue_ngap_id,
+        )
+        return None
+    logger.info(
+        "PDU session PSI %s created for RAN UE NGAP ID %s: UE IPv4 %s, "
+        "SM context %s; sent PDUSessionResourceSetupRequest",
+        psi, context.ran_ue_ngap_id, ue_ipv4, sm_context_ref,
+    )
+    return setup_request
+
+
+def _handle_pdu_session_resource_setup_response(pdu: bytes, connection: wire.Connection) -> None:
+    response = ngap_codec.parse_pdu_session_resource_setup_response(pdu)
+    peer = repr(getattr(connection, "peer", None))
+    with _ue_context_lock:
+        context = _ue_contexts.get((peer, response.ran_ue_ngap_id))
+    if context is None or context.amf_ue_ngap_id != response.amf_ue_ngap_id:
+        logger.warning(
+            "PDU session setup response without matching UE context (RAN UE NGAP ID %s)",
+            response.ran_ue_ngap_id,
+        )
+        return
+
+    sessions = dict(context.pdu_sessions)
+    changed = False
+    for result in response.results:
+        session = sessions.get(result.pdu_session_id)
+        if session is None:
+            logger.warning(
+                "setup response for unknown PSI %s (RAN UE NGAP ID %s)",
+                result.pdu_session_id, context.ran_ue_ngap_id,
+            )
+            continue
+        session = {
+            **session,
+            "state": "active",
+            "an_ipv4": result.dl_ipv4,
+            "an_teid": result.dl_teid,
+            "qfis": list(result.qfis),
+        }
+        sessions[result.pdu_session_id] = session
+        changed = True
+        logger.info(
+            "PDU session PSI %s active for RAN UE NGAP ID %s: AN tunnel %s TEID %s",
+            result.pdu_session_id, context.ran_ue_ngap_id, result.dl_ipv4, result.dl_teid,
+        )
+        sm_ref = session.get("sm_context_ref")
+        if isinstance(sm_ref, str):
+            try:
+                status, body = request_json(
+                    "POST",
+                    f"{SMF_URL}/nsmf-pdusession/v1/sm-contexts/{sm_ref}/modify",
+                    {
+                        "n2SmInfo": {
+                            "anTunnelInfo": {
+                                "ipv4Addr": result.dl_ipv4,
+                                "teid": str(result.dl_teid),
+                            },
+                            "acceptedQfiList": list(result.qfis),
+                        }
+                    },
+                    timeout=SMF_TIMEOUT,
+                )
+                if status not in (200, 201):
+                    logger.warning(
+                        "SMF AN tunnel update for PSI %s returned HTTP %s: %s",
+                        result.pdu_session_id, status, body,
+                    )
+            except TransportError as exc:
+                logger.warning(
+                    "SMF AN tunnel update for PSI %s unavailable: %s",
+                    result.pdu_session_id, exc,
+                )
+    for psi in response.failed_session_ids:
+        if psi in sessions:
+            sessions[psi] = {**sessions[psi], "state": "failed"}
+            changed = True
+        logger.warning(
+            "gNB failed to set up PDU session PSI %s for RAN UE NGAP ID %s",
+            psi, context.ran_ue_ngap_id,
+        )
+    if changed:
+        _set_ue_context(
+            replace(context, pdu_sessions=sessions, updated_at=time.time()),
+            expected=context,
+        )
 
 
 def _handle_initial_ue_message(pdu: bytes, connection: wire.Connection) -> Optional[bytes]:
@@ -467,6 +779,7 @@ def _handle_uplink_nas_transport(pdu: bytes, connection: wire.Connection) -> Opt
                 "authentication-pending",
                 "security-mode-pending",
                 "registration-pending",
+                "registered",
             )):
         logger.warning(
             "ignored UplinkNASTransport without a matching authentication context "
@@ -511,6 +824,16 @@ def _handle_uplink_nas_transport(pdu: bytes, connection: wire.Connection) -> Opt
     except nas5g_codec.Nas5gError as exc:
         _mark_authentication_failed(context, f"invalid NAS PDU: {exc}")
         return
+
+    if msg_type == nas5g_codec.PDU_SESSION_ESTABLISHMENT_REQUEST:
+        if context.state != "registered":
+            logger.warning(
+                "PDU Session Establishment Request before registration completed "
+                "for RAN UE NGAP ID %s; discarding",
+                uplink.ran_ue_ngap_id,
+            )
+            return
+        return _handle_pdu_session_establishment(context, body)
 
     if msg_type == nas5g_codec.AUTHENTICATION_FAILURE:
         failure: nas5g_codec.AuthenticationFailure = body
@@ -605,6 +928,14 @@ def _handle_uplink_nas_transport(pdu: bytes, connection: wire.Connection) -> Opt
         logger.info(
             "Registration Complete received for RAN UE NGAP ID %s; "
             "UE fully registered",
+            uplink.ran_ue_ngap_id,
+        )
+        return
+
+    if context.state == "registered":
+        logger.info(
+            "ignoring NAS message %s for registered UE (RAN UE NGAP ID %s)",
+            nas5g_codec.message_type_name(msg_type),
             uplink.ran_ue_ngap_id,
         )
         return
@@ -746,6 +1077,13 @@ def handle_n2_pdu(pdu: bytes, connection: wire.Connection) -> Optional[bytes]:
             "UplinkNASTransport",
         ):
             return _handle_uplink_nas_transport(pdu, connection)
+        elif (message.kind, message.procedure, message.name) == (
+            ngap_codec.SUCCESSFUL,
+            ngap_codec.PROC_PDU_SESSION_RESOURCE_SETUP,
+            "PDUSessionResourceSetupResponse",
+        ):
+            _handle_pdu_session_resource_setup_response(pdu, connection)
+            return None
         else:
             logger.debug(
                 "NGAP procedure %s from %s is not implemented",

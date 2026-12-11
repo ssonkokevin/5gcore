@@ -7,12 +7,14 @@ its scope.
 
 from __future__ import annotations
 
+import copy
+import ipaddress
 import logging
 import threading
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
-from pycrate_asn1dir.NGAP import NGAP_PDU_Descriptions
+from pycrate_asn1dir.NGAP import NGAP_IEs, NGAP_PDU_Descriptions
 
 logger = logging.getLogger("ngap")
 
@@ -27,6 +29,7 @@ PROC_NG_SETUP = 21
 PROC_DOWNLINK_NAS_TRANSPORT = 4
 PROC_INITIAL_UE_MESSAGE = 15
 PROC_UPLINK_NAS_TRANSPORT = 46
+PROC_PDU_SESSION_RESOURCE_SETUP = 29
 
 IE_AMF_UE_NGAP_ID = 10
 IE_AMF_NAME = 1
@@ -41,6 +44,8 @@ IE_SERVED_GUAMI_LIST = 96
 IE_SUPPORTED_TA_LIST = 102
 IE_RRC_ESTABLISHMENT_CAUSE = 90
 IE_USER_LOCATION_INFORMATION = 121
+IE_PDU_SESSION_RESOURCE_SETUP_LIST_SUREQ = 74
+IE_PDU_SESSION_RESOURCE_SETUP_LIST_SURES = 75
 
 MAX_PDU_LENGTH = 1024 * 1024
 MAX_NAS_PDU_LENGTH = 65535
@@ -77,6 +82,22 @@ class UplinkNASTransport:
     amf_ue_ngap_id: int
     ran_ue_ngap_id: int
     nas_pdu: bytes
+
+
+@dataclass(frozen=True)
+class PduSessionResourceSetupResult:
+    pdu_session_id: int
+    dl_ipv4: str
+    dl_teid: int
+    qfis: Tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
+class PduSessionResourceSetupResponse:
+    amf_ue_ngap_id: int
+    ran_ue_ngap_id: int
+    results: Tuple[PduSessionResourceSetupResult, ...] = ()
+    failed_session_ids: Tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -419,4 +440,206 @@ def parse_uplink_nas_transport(data: bytes) -> UplinkNASTransport:
         amf_ue_ngap_id=amf_ue_ngap_id,
         ran_ue_ngap_id=ran_ue_ngap_id,
         nas_pdu=bytes(nas_pdu),
+    )
+
+
+# PDUSessionResourceSetupRequestTransfer IE ids (TS 38.413 §9.3.8):
+# the transfer container is a ProtocolIE list encoded as an OCTET STRING.
+_TRANSFER_IE_AMBR = 130
+_TRANSFER_IE_SESSION_TYPE = 134
+_TRANSFER_IE_QOS_FLOW_SETUP_LIST = 136
+_TRANSFER_IE_UL_NGU_UP_TNL = 139
+
+
+def _ipv4_bitstring(value: str) -> Tuple[int, int]:
+    try:
+        packed = ipaddress.IPv4Address(value).packed
+    except ValueError as exc:
+        raise NgapError(f"invalid IPv4 address: {value!r}") from exc
+    return (int.from_bytes(packed, "big"), 32)
+
+
+def _encode_session_transfer(
+    cn_ipv4: str,
+    cn_teid: int,
+    *,
+    qfi: int = 9,
+    five_qi: int = 9,
+    ambr_bps: int = 1_000_000_000,
+) -> bytes:
+    """APER-encode one PDUSessionResourceSetupRequestTransfer container."""
+    _check_id(cn_teid, 0xFFFFFFFF, "a CN tunnel TEID")
+    _check_id(qfi, 63, "a QFI")
+    _check_id(five_qi, 63, "a 5QI")
+    _check_id(ambr_bps, (1 << 40) - 1, "an aggregate maximum bit rate")
+    ies = [
+        _ie(_TRANSFER_IE_AMBR, "ignore", "PDUSessionAggregateMaximumBitRate", {
+            "pDUSessionAggregateMaximumBitRateDL": ambr_bps,
+            "pDUSessionAggregateMaximumBitRateUL": ambr_bps,
+        }),
+        _ie(_TRANSFER_IE_SESSION_TYPE, "ignore", "PDUSessionType", "ipv4"),
+        _ie(_TRANSFER_IE_QOS_FLOW_SETUP_LIST, "ignore", "QosFlowSetupRequestList", [{
+            "qosFlowIdentifier": qfi,
+            "qosFlowLevelQosParameters": {
+                "qosCharacteristics": ("nonDynamic5QI", {"fiveQI": five_qi}),
+                "allocationAndRetentionPriority": {
+                    "priorityLevelARP": 8,
+                    "pre-emptionCapability": "shall-not-trigger-pre-emption",
+                    "pre-emptionVulnerability": "not-pre-emptable",
+                },
+            },
+        }]),
+        _ie(_TRANSFER_IE_UL_NGU_UP_TNL, "ignore", "UPTransportLayerInformation", (
+            "gTPTunnel", {
+                "transportLayerAddress": _ipv4_bitstring(cn_ipv4),
+                "gTP-TEID": cn_teid.to_bytes(4, "big"),
+            },
+        )),
+    ]
+    try:
+        with _CODEC_LOCK:
+            transfer = copy.deepcopy(NGAP_IEs.PDUSessionResourceSetupRequestTransfer)
+            transfer.set_val({"protocolIEs": ies})
+            return transfer.to_aper()
+    except Exception as exc:
+        raise NgapError(f"PDUSessionResourceSetupRequestTransfer could not be encoded: {exc}") from exc
+
+
+def pdu_session_resource_setup_request(
+    amf_ue_ngap_id: int,
+    ran_ue_ngap_id: int,
+    pdu_session_id: int,
+    nas_pdu: bytes,
+    cn_ipv4: str,
+    cn_teid: int,
+    *,
+    sst: int = 1,
+    sd: bytes = b"\x01\x02\x03",
+    qfi: int = 9,
+    five_qi: int = 9,
+    ambr_bps: int = 1_000_000_000,
+) -> bytes:
+    """Encode NGAP PDUSessionResourceSetupRequest (initiating, proc 29).
+
+    Carries one session: the NAS Establishment Accept inside the
+    setup item, plus the core-network (UPF N3) GTP tunnel endpoint
+    in the transfer container.
+    """
+    _check_id(amf_ue_ngap_id, (1 << 40) - 1, "an AMF UE NGAP ID")
+    _check_id(ran_ue_ngap_id, (1 << 32) - 1, "a RAN UE NGAP ID")
+    _check_id(pdu_session_id, 255, "a PDU session ID")
+    _check_id(sst, 0xFF, "an SST")
+    if not isinstance(nas_pdu, (bytes, bytearray)) or not 1 <= len(nas_pdu) <= MAX_NAS_PDU_LENGTH:
+        raise NgapError(f"a NAS-PDU must contain 1..{MAX_NAS_PDU_LENGTH} octets")
+    if not isinstance(sd, (bytes, bytearray)) or len(sd) != 3:
+        raise NgapError("an SD must contain exactly 3 octets")
+    item: Dict[str, Any] = {
+        "pDUSessionID": pdu_session_id,
+        "pDUSessionNAS-PDU": bytes(nas_pdu),
+        "s-NSSAI": {"sST": bytes([sst]), "sD": bytes(sd)},
+        "pDUSessionResourceSetupRequestTransfer": _encode_session_transfer(
+            cn_ipv4, cn_teid, qfi=qfi, five_qi=five_qi, ambr_bps=ambr_bps,
+        ),
+    }
+    return _encode(
+        INITIATING,
+        "PDUSessionResourceSetupRequest",
+        [
+            _ie(IE_AMF_UE_NGAP_ID, "reject", "AMF-UE-NGAP-ID", amf_ue_ngap_id),
+            _ie(IE_RAN_UE_NGAP_ID, "reject", "RAN-UE-NGAP-ID", ran_ue_ngap_id),
+            _ie(IE_PDU_SESSION_RESOURCE_SETUP_LIST_SUREQ, "ignore",
+                "PDUSessionResourceSetupListSUReq", [item]),
+        ],
+        procedure=PROC_PDU_SESSION_RESOURCE_SETUP,
+        criticality="reject",
+    )
+
+
+def _transport_layer_address(value: Any) -> str:
+    if isinstance(value, tuple) and len(value) == 2 and isinstance(value[0], int):
+        number, bit_length = value
+        if bit_length != 32:
+            raise NgapError("only IPv4 transport layer addresses are supported")
+        return str(ipaddress.IPv4Address(number))
+    if isinstance(value, (bytes, bytearray)) and len(value) == 4:
+        return str(ipaddress.IPv4Address(bytes(value)))
+    raise NgapError(f"unsupported transport layer address form: {type(value).__name__}")
+
+
+def _decode_response_transfer(value: Any) -> Dict[str, Any]:
+    """Normalise a setup-response transfer (structured tuple or bytes)."""
+    if isinstance(value, tuple) and len(value) == 2 and isinstance(value[1], dict):
+        return value[1]
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, (bytes, bytearray)):
+        try:
+            with _CODEC_LOCK:
+                transfer = copy.deepcopy(NGAP_IEs.PDUSessionResourceSetupResponseTransfer)
+                transfer.from_aper(bytes(value))
+                decoded = transfer.get_val()
+        except Exception as exc:
+            raise NgapError(f"PDUSessionResourceSetupResponseTransfer could not be decoded: {exc}") from exc
+        if isinstance(decoded, tuple):
+            decoded = decoded[1]
+        if isinstance(decoded, dict):
+            return decoded
+    raise NgapError(f"unsupported response transfer form: {type(value).__name__}")
+
+
+def parse_pdu_session_resource_setup_response(
+    data: bytes,
+) -> PduSessionResourceSetupResponse:
+    """Parse a successful PDUSessionResourceSetupResponse (proc 29)."""
+    message = parse(data)
+    if (message.kind, message.procedure, message.name) != (
+        SUCCESSFUL,
+        PROC_PDU_SESSION_RESOURCE_SETUP,
+        "PDUSessionResourceSetupResponse",
+    ):
+        raise NgapError("expected a successful PDUSessionResourceSetupResponse")
+
+    amf_ue_ngap_id = message.ie("AMF-UE-NGAP-ID")
+    ran_ue_ngap_id = message.ie("RAN-UE-NGAP-ID")
+    if not isinstance(amf_ue_ngap_id, int) or not isinstance(ran_ue_ngap_id, int):
+        raise NgapError("setup response is missing UE NGAP IDs")
+
+    results: List[PduSessionResourceSetupResult] = []
+    failed: List[int] = []
+    for _ie_id, _crit, type_name, value in message.ies:
+        if type_name == "PDUSessionResourceSetupListSURes" and isinstance(value, list):
+            for item in value:
+                if not isinstance(item, dict) or "pDUSessionID" not in item:
+                    continue
+                transfer = _decode_response_transfer(
+                    item.get("pDUSessionResourceSetupResponseTransfer")
+                )
+                per_tnl = transfer.get("dLQosFlowPerTNLInformation") or {}
+                choice, tunnel = per_tnl.get("uPTransportLayerInformation") or (None, None)
+                if choice != "gTPTunnel" or not isinstance(tunnel, dict):
+                    raise NgapError("setup response item has no GTP tunnel")
+                teid_bytes = tunnel.get("gTP-TEID")
+                if not isinstance(teid_bytes, (bytes, bytearray)) or len(teid_bytes) != 4:
+                    raise NgapError("setup response item has an invalid TEID")
+                qfis = tuple(
+                    int(flow["qosFlowIdentifier"])
+                    for flow in per_tnl.get("associatedQosFlowList") or []
+                    if isinstance(flow, dict) and "qosFlowIdentifier" in flow
+                )
+                results.append(PduSessionResourceSetupResult(
+                    pdu_session_id=int(item["pDUSessionID"]),
+                    dl_ipv4=_transport_layer_address(tunnel.get("transportLayerAddress")),
+                    dl_teid=int.from_bytes(bytes(teid_bytes), "big"),
+                    qfis=qfis,
+                ))
+        elif "Failed" in type_name and isinstance(value, list):
+            for item in value:
+                if isinstance(item, dict) and "pDUSessionID" in item:
+                    failed.append(int(item["pDUSessionID"]))
+
+    return PduSessionResourceSetupResponse(
+        amf_ue_ngap_id=amf_ue_ngap_id,
+        ran_ue_ngap_id=ran_ue_ngap_id,
+        results=tuple(results),
+        failed_session_ids=tuple(failed),
     )

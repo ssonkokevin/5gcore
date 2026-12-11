@@ -1001,6 +1001,8 @@ services:
         condition: service_healthy
       custom-ausf:
         condition: service_healthy
+      custom-smf:
+        condition: service_healthy
     environment:
       - AMF_HOST=0.0.0.0
       - AMF_PORT=8001
@@ -1011,6 +1013,9 @@ services:
       - AMF_IPV4=${AMF_IPV4:-}
       - AMF_LMF_TIMEOUT=${AMF_LMF_TIMEOUT:-5}
       - AMF_DISCOVERY_TTL=${AMF_DISCOVERY_TTL:-10}
+      - SMF_ADDR=custom-smf
+      - SMF_PORT=${CUSTOM_SMF_PORT:-7777}
+      - PDU_DNN=${PDU_DNN:-internet}
       - NRF_ADDR=custom-nrf
       - NRF_PORT=${CUSTOM_NRF_PORT:-8000}
       - NRF_HEARTBEAT_TIMER=${NRF_HEARTBEAT_TIMER:-30}

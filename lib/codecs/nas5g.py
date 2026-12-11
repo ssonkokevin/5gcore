@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 from dataclasses import dataclass
 from typing import Any, Dict, Optional, Tuple
@@ -21,6 +22,10 @@ SECURITY_MODE_COMPLETE = 0x5E # 94  TS 24.501 §9.4.3.2
 SECURITY_MODE_REJECT = 0x5F  # 95  TS 24.501 §9.4.3.3
 FIVEGMM_STATUS = 0x64        # 100 TS 24.501 §9.4.1.13
 FIVE_GMM_EPD = 0x7E           # 126
+FIVE_GSM_EPD = 0xEE           # 238, 5G session management
+PDU_SESSION_ESTABLISHMENT_REQUEST = 0xC1  # 193 TS 24.501 §8.2.1
+PDU_SESSION_ESTABLISHMENT_ACCEPT = 0xC2   # 194 TS 24.501 §8.2.2
+PDU_SESSION_ESTABLISHMENT_REJECT = 0xC3   # 195 TS 24.501 §8.2.3
 SECURITY_HEADER_PLAIN = 0
 MAX_NAS_PDU_LENGTH = 65535
 
@@ -32,6 +37,12 @@ IEI_RAND = 0x21              # RAND in Authentication Request
 IEI_AUTN = 0x20              # AUTN in Authentication Request
 IEI_5GS_REG_TYPE = 0x20      # 5GS registration type
 IEI_UE_SECURITY_CAPABILITY = 0x2E  # UE security capability
+IEI_PDU_ADDRESS = 0x29             # PDU address (5GSM)
+IEI_SNSSAI = 0x22                  # S-NSSAI (5GSM)
+
+# 5GSM PDU session types (TS 24.501 §9.11.4.7) and SSC modes (§9.11.4.16)
+PDU_SESSION_TYPE_IPV4 = 1
+SSC_MODE_1 = 1
 
 # Security header types (TS 24.501 §9.3): octet 2 = spare half octet
 # (high nibble) followed by the security header type (low nibble).
@@ -66,6 +77,9 @@ MESSAGE_TYPE_NAMES = {
     SECURITY_MODE_COMPLETE: "SECURITY MODE COMPLETE",
     SECURITY_MODE_REJECT: "SECURITY MODE REJECT",
     FIVEGMM_STATUS: "5GMM STATUS",
+    PDU_SESSION_ESTABLISHMENT_REQUEST: "PDU SESSION ESTABLISHMENT REQUEST",
+    PDU_SESSION_ESTABLISHMENT_ACCEPT: "PDU SESSION ESTABLISHMENT ACCEPT",
+    PDU_SESSION_ESTABLISHMENT_REJECT: "PDU SESSION ESTABLISHMENT REJECT",
 }
 
 
@@ -520,6 +534,149 @@ def parse_security_mode_complete(data: bytes) -> None:
         raise Nas5gError(f"expected Security Mode Complete, got {message_type_name(data[2])}")
 
 
+@dataclass(frozen=True)
+class PduSessionEstablishmentRequest:
+    pdu_session_id: int
+    pti: int
+    pdu_session_type: int
+    ssc_mode: int
+    integrity_protection_max_data_rate: bytes
+
+
+def _check_sm_header(psi: int, pti: int) -> None:
+    if not 0 <= psi <= 15:
+        raise Nas5gError("PDU session identity must be in 0..15")
+    if not 0 <= pti <= 255:
+        raise Nas5gError("procedure transaction identity must be in 0..255")
+
+
+def parse_pdu_session_establishment_request(data: bytes) -> PduSessionEstablishmentRequest:
+    """Parse a plain (unwrapped) 5GSM PDU Session Establishment Request.
+
+    Header: EPD, PDU session identity octet, PTI octet, message type
+    (TS 24.501 §9.1, §8.2.1). Callers unwrap the protected uplink
+    message with :func:`unprotect_uplink` first. Body starts with the
+    mandatory integrity-protection maximum data rate LV IE, followed
+    by optional TV/TLV IEs (PDU session type 0x9, SSC mode 0xA, ...).
+    """
+    if len(data) < 6:
+        raise Nas5gError("5GSM NAS PDU too short for a PDU Session Establishment Request")
+    if data[0] != FIVE_GSM_EPD:
+        raise Nas5gError("expected 5GSM Extended Protocol Discriminator")
+    if data[3] != PDU_SESSION_ESTABLISHMENT_REQUEST:
+        raise Nas5gError(f"expected PDU Session Establishment Request, got {message_type_name(data[3])}")
+    psi, pti = data[1], data[2]
+    rate_len = data[4]
+    if not 1 <= rate_len <= 2 or 5 + rate_len > len(data):
+        raise Nas5gError("invalid integrity protection maximum data rate length")
+    rate = bytes(data[5:5 + rate_len])
+    offset = 5 + rate_len
+    pdu_session_type = PDU_SESSION_TYPE_IPV4
+    ssc_mode = SSC_MODE_1
+    while offset < len(data):
+        octet = data[offset]
+        high = octet >> 4
+        if high == 0x9:
+            pdu_session_type = octet & 0x0F
+            offset += 1
+        elif high == 0xA:
+            ssc_mode = octet & 0x0F
+            offset += 1
+        elif high == 0xB:
+            offset += 1
+        elif octet in (0x28, 0x39, 0x55):
+            if offset + 1 >= len(data) or offset + 2 + data[offset + 1] > len(data):
+                break
+            offset += 2 + data[offset + 1]
+        elif octet == 0x7B:
+            if offset + 2 >= len(data):
+                break
+            length = (data[offset + 1] << 8) | data[offset + 2]
+            offset += 3 + length
+        else:
+            break
+    return PduSessionEstablishmentRequest(
+        pdu_session_id=psi,
+        pti=pti,
+        pdu_session_type=pdu_session_type,
+        ssc_mode=ssc_mode,
+        integrity_protection_max_data_rate=rate,
+    )
+
+
+def _authorized_qos_rules(qfi: int) -> bytes:
+    """One create-new, default QoS rule mapping all traffic to ``qfi``.
+
+    TS 24.501 §9.11.4.13: rule identifier, 2-octet rule length,
+    operation/DQR/packet-filter-count octet (create new = 001,
+    DQR = 1, zero packet filters), precedence, segregation/QFI octet.
+    """
+    if not 1 <= qfi <= 63:
+        raise Nas5gError("QFI must be in 1..63")
+    rule = bytes([0x01]) + (3).to_bytes(2, "big") + bytes([0x30, 0xFF, qfi])
+    return len(rule).to_bytes(2, "big") + rule
+
+
+def _session_ambr(unit: int, value: int) -> bytes:
+    if not 0 <= unit <= 0xFF or not 0 <= value <= 0xFFFF:
+        raise Nas5gError("session-AMBR unit/value out of range")
+    body = bytes([unit]) + value.to_bytes(2, "big") + bytes([unit]) + value.to_bytes(2, "big")
+    return bytes([len(body)]) + body
+
+
+def pdu_session_establishment_accept(
+    psi: int,
+    pti: int,
+    ue_ipv4: str,
+    *,
+    qfi: int = 9,
+    sst: int = 1,
+    sd: bytes = b"\x01\x02\x03",
+    ssc_mode: int = SSC_MODE_1,
+    pdu_session_type: int = PDU_SESSION_TYPE_IPV4,
+    ambr_unit: int = 11,
+    ambr_value: int = 1,
+) -> bytes:
+    """Build a plain 5GSM PDU Session Establishment Accept (TS 24.501 §8.2.2).
+
+    Mandatory IEs: selected SSC mode / PDU session type octet,
+    authorized QoS rules (LV-E), session-AMBR (LV). Optional IEs:
+    PDU address (IPv4), S-NSSAI. Callers wrap with
+    :func:`protect_downlink` (ciphered).
+    """
+    _check_sm_header(psi, pti)
+    if not 0 <= sst <= 0xFF:
+        raise Nas5gError("SST must fit in one octet")
+    if len(sd) != 3:
+        raise Nas5gError("SD must contain exactly 3 octets")
+    try:
+        ipv4 = ipaddress.IPv4Address(ue_ipv4).packed
+    except ValueError as exc:
+        raise Nas5gError(f"invalid UE IPv4 address: {ue_ipv4!r}") from exc
+    header = bytes([FIVE_GSM_EPD, psi, pti, PDU_SESSION_ESTABLISHMENT_ACCEPT])
+    selected = bytes([(ssc_mode << 4) | (pdu_session_type & 0x0F)])
+    pdu_address = bytes([IEI_PDU_ADDRESS, 5, pdu_session_type & 0x07]) + ipv4
+    snssai = bytes([IEI_SNSSAI, 4, sst]) + bytes(sd)
+    return (
+        header
+        + selected
+        + _authorized_qos_rules(qfi)
+        + _session_ambr(ambr_unit, ambr_value)
+        + pdu_address
+        + snssai
+    )
+
+
+def pdu_session_establishment_reject(psi: int, pti: int, sm_cause: int) -> bytes:
+    """Build a plain 5GSM PDU Session Establishment Reject (TS 24.501 §8.2.3)."""
+    _check_sm_header(psi, pti)
+    if not 0 <= sm_cause <= 0xFF:
+        raise Nas5gError("5GSM cause must fit in one octet")
+    return bytes([
+        FIVE_GSM_EPD, psi, pti, PDU_SESSION_ESTABLISHMENT_REJECT, 1, sm_cause,
+    ])
+
+
 def parse_nas_pdu(data: bytes) -> Tuple[int, Any]:
     """Classify a 5GMM NAS PDU and return (message_type, parsed_body).
 
@@ -536,6 +693,13 @@ def parse_nas_pdu(data: bytes) -> Tuple[int, Any]:
     """
     if len(data) < 3:
         raise Nas5gError("5GMM NAS PDU too short for a 3-octet header")
+    if data[0] == FIVE_GSM_EPD:
+        if len(data) < 4:
+            raise Nas5gError("5GSM NAS PDU too short for a 4-octet header")
+        sm_type = data[3]
+        if sm_type == PDU_SESSION_ESTABLISHMENT_REQUEST:
+            return sm_type, parse_pdu_session_establishment_request(data)
+        return sm_type, data[4:]
     if data[0] != FIVE_GMM_EPD:
         raise Nas5gError("expected 5GMM Extended Protocol Discriminator")
     msg_type = data[2]
