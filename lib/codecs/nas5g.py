@@ -10,12 +10,14 @@ try:  # pycrate_mobile is installed in containers; absent on some dev hosts
     from pycrate_mobile.TS24501_FGMM import (
         FGMMAuthenticationRequest,
         FGMMRegistrationRequest,
+        FGMMAcceptance,
     )
     _PYCRATE = True
 except ImportError:  # pragma: no cover - dev host without pycrate
     _PYCRATE = False
     FGMMAuthenticationRequest = None  # type: ignore[assignment]
     FGMMRegistrationRequest = None  # type: ignore[assignment]
+    FGMMAcceptance = None  # type: ignore[assignment]
 
 
 REGISTRATION_REQUEST = 0x41  # 65  TS 24.501 §9.4.1.1
@@ -25,6 +27,8 @@ AUTHENTICATION_REJECT = 0x58  # 88  TS 24.501 §9.4.1.4
 AUTHENTICATION_FAILURE = 0x59  # 89  TS 24.501 §9.4.1.5
 SECURITY_MODE_COMMAND = 0x5D  # 93  TS 24.501 §9.4.3.1
 SECURITY_MODE_COMPLETE = 0x5E  # 94  TS 24.501 §9.4.3.2
+REGISTRATION_ACCEPT = 0x42  # 66  TS 24.501 §9.4.1.6
+REGISTRATION_COMPLETE = 0x43  # 67  TS 24.501 §9.4.1.7
 FIVE_GMM_EPD = 0x7E  # 126
 SECURITY_HEADER_PLAIN = 0
 MAX_NAS_PDU_LENGTH = 65535
@@ -42,6 +46,8 @@ class Nas5gError(ValueError):
 
 MESSAGE_TYPE_NAMES = {
     REGISTRATION_REQUEST: "REGISTRATION REQUEST",
+    REGISTRATION_ACCEPT: "REGISTRATION ACCEPT",
+    REGISTRATION_COMPLETE: "REGISTRATION COMPLETE",
     AUTHENTICATION_REQUEST: "AUTHENTICATION REQUEST",
     AUTHENTICATION_RESPONSE: "AUTHENTICATION RESPONSE",
     AUTHENTICATION_REJECT: "AUTHENTICATION REJECT",
@@ -69,6 +75,11 @@ class RegistrationRequest:
 class AuthenticationFailure:
     cause: int
     auts: Optional[bytes]
+
+
+@dataclass(frozen=True)
+class RegistrationAccept:
+    guti: bytes
 
 
 def _bcd_digits(data: bytes, *, allow_filler: bool) -> str:
@@ -205,6 +216,78 @@ def authentication_request(rand: bytes, autn: bytes, *, nas_ksi: int = 0) -> byt
     return message.to_bytes()
 
 
+def registration_accept(guti: bytes, *, nas_ksi: int = 7) -> bytes:
+    """Build a plain 5GMM Registration Accept (TS 24.501 §9.4.1.6).
+
+    Includes: 5GMM header, 5GS registration result (3GPP access allowed),
+    5G-GUTI IE, TAI list IE, Allowed NSSAI IE.
+    """
+    if len(guti) != 12:
+        raise Nas5gError("5G-GUTI must contain 12 octets")
+    if not 0 <= nas_ksi <= 7:
+        raise Nas5gError("NAS key set identifier must be in 0..7")
+
+    # Try pycrate first if FGMMAcceptance is available
+    if _PYCRATE and FGMMAcceptance is not None:
+        try:
+            message = FGMMAcceptance()
+            message["NAS_KSI"].set_val([nas_ksi])
+            message["NAS_KSI"].set_trans(False)
+            # Try common field names for GUTI
+            for guti_field in ("5GUTI", "GUTI", "5GGUTI"):
+                try:
+                    message[guti_field].set_val(list(guti))
+                    message[guti_field].set_trans(False)
+                    break
+                except (KeyError, TypeError, AttributeError):
+                    continue
+            return message.to_bytes()
+        except Exception:
+            pass  # Fall through to manual encoding
+
+    # Manual encoding
+    # Header: EPD=0x7E, SecHdr=plain(0), NAS-KSI=ngksi, Type=0x42
+    header = bytes([FIVE_GMM_EPD, (SECURITY_HEADER_PLAIN << 4) | nas_ksi, REGISTRATION_ACCEPT])
+
+    # 5GS registration result: 3GPP access allowed (bit 1 = 1)
+    reg_result = bytes([0x01])
+
+    # 5G-GUTI IE (IEI 0x77, length 12)
+    # Value: PLMN(3) + AMF Region ID(2) + AMF Set ID(2) + AMF Pointer(1) + 5-TMSI(4)
+    guti_ie = bytes([0x77, 12]) + guti
+
+    # TAI list IE (IEI 0x57)
+    # PLMN for MCC=001, MNC=01 (2-digit): 0x00 0xf1 0x10
+    # TAC: 0x00 0x01
+    tai_plmn = bytes([0x00, 0xf1, 0x10])
+    tai_tac = bytes([0x00, 0x01])
+    # Type of list: 0x01 = 1 TAI entry (PLMN + TAC)
+    tai_list_value = bytes([0x01]) + tai_plmn + tai_tac
+    tai_list_ie = bytes([0x57, len(tai_list_value)]) + tai_list_value
+
+    # Allowed NSSAI IE (IEI 0x20)
+    # Value: Number of NSSAI(1 octet) + SST(1 octet) + SD(3 octets)
+    nssai_value = bytes([0x01, 0x01, 0x01, 0x02, 0x03])  # 1 NSSAI: SST=1, SD=010203
+    nssai_ie = bytes([0x20, len(nssai_value)]) + nssai_value
+
+    return header + reg_result + guti_ie + tai_list_ie + nssai_ie
+
+
+def parse_registration_complete(data: bytes) -> None:
+    """Parse a 5GMM Registration Complete (TS 24.501 §9.4.1.7).
+
+    Returns None on success; raises Nas5gError on invalid input.
+    """
+    if len(data) < 3:
+        raise Nas5gError("5GMM NAS PDU too short for a 3-octet header")
+    if data[0] != FIVE_GMM_EPD:
+        raise Nas5gError("expected 5GMM Extended Protocol Discriminator")
+    if data[2] != REGISTRATION_COMPLETE:
+        raise Nas5gError(
+            f"expected Registration Complete, got {message_type_name(data[2])}"
+        )
+
+
 def _validate_header(data: bytes, expected_type: int) -> None:
     if len(data) < 3:
         raise Nas5gError("5GMM NAS PDU too short for a 3-octet header")
@@ -325,13 +408,14 @@ def parse_nas_pdu(data: bytes) -> Tuple[int, Any]:
 
     Supported bodies: AuthenticationResponse -> bytes (RES*),
     AuthenticationFailure -> AuthenticationFailure,
-    SecurityModeComplete -> None.
+    SecurityModeComplete -> None,
+    RegistrationComplete -> None.
 
     Authentication messages require a plain security header. Security Mode
-    Complete is accepted regardless of security header type because UERANSIM
-    may send it integrity-protected even though TS 24.501 §9.4.3.2 specifies
-    plain. Unknown message types are passed through so the caller can apply
-    state-based leniency (e.g. accepting any message while awaiting SMC).
+    Complete and Registration Complete are accepted regardless of security
+    header type because UERANSIM may send them integrity-protected even
+    though TS 24.501 specifies plain. Unknown message types are passed
+    through so the caller can apply state-based handling.
     """
     if len(data) < 3:
         raise Nas5gError("5GMM NAS PDU too short for a 3-octet header")
@@ -340,6 +424,8 @@ def parse_nas_pdu(data: bytes) -> Tuple[int, Any]:
     msg_type = data[2]
     if msg_type == SECURITY_MODE_COMPLETE:
         return msg_type, parse_security_mode_complete(data)
+    if msg_type == REGISTRATION_COMPLETE:
+        return msg_type, parse_registration_complete(data)
     # Authentication messages must be plain; unknown types are passed through
     # so callers can apply state-based handling (e.g. security-mode-pending).
     if msg_type in (AUTHENTICATION_RESPONSE, AUTHENTICATION_FAILURE):
