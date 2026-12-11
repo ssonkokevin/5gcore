@@ -306,33 +306,45 @@ def security_mode_command(ngksi: int = 7) -> bytes:
 
 
 def parse_security_mode_complete(data: bytes) -> None:
-    """Parse a plain 5GMM Security Mode Complete (TS 24.501 §9.4.3.2).
+    """Parse a 5GMM Security Mode Complete (TS 24.501 §9.4.3.2).
 
+    Accepts any security header type because UERANSIM may send it
+    integrity-protected even though TS 24.501 §9.4.3.2 specifies plain.
     Returns None on success; raises Nas5gError on invalid input.
-    """
-    _validate_header(data, SECURITY_MODE_COMPLETE)
-
-
-def parse_nas_pdu(data: bytes) -> Tuple[int, Any]:
-    """Classify a plain 5GMM NAS PDU and return (message_type, parsed_body).
-
-    Supported bodies: AuthenticationResponse -> bytes (RES*),
-    AuthenticationFailure -> AuthenticationFailure,
-    SecurityModeComplete -> None.
     """
     if len(data) < 3:
         raise Nas5gError("5GMM NAS PDU too short for a 3-octet header")
     if data[0] != FIVE_GMM_EPD:
         raise Nas5gError("expected 5GMM Extended Protocol Discriminator")
+    if data[2] != SECURITY_MODE_COMPLETE:
+        raise Nas5gError(f"expected Security Mode Complete, got {message_type_name(data[2])}")
+
+
+def parse_nas_pdu(data: bytes) -> Tuple[int, Any]:
+    """Classify a 5GMM NAS PDU and return (message_type, parsed_body).
+
+    Supported bodies: AuthenticationResponse -> bytes (RES*),
+    AuthenticationFailure -> AuthenticationFailure,
+    SecurityModeComplete -> None.
+
+    Authentication messages require a plain security header. Security Mode
+    Complete is accepted regardless of security header type because UERANSIM
+    may send it integrity-protected even though TS 24.501 §9.4.3.2 specifies
+    plain.
+    """
+    if len(data) < 3:
+        raise Nas5gError("5GMM NAS PDU too short for a 3-octet header")
+    if data[0] != FIVE_GMM_EPD:
+        raise Nas5gError("expected 5GMM Extended Protocol Discriminator")
+    msg_type = data[2]
+    if msg_type == SECURITY_MODE_COMPLETE:
+        return msg_type, parse_security_mode_complete(data)
     if (data[1] >> 4) != SECURITY_HEADER_PLAIN:
         raise Nas5gError("expected a plain 5GMM NAS PDU")
-    msg_type = data[2]
     if msg_type == AUTHENTICATION_RESPONSE:
         return msg_type, parse_authentication_response(data)
     if msg_type == AUTHENTICATION_FAILURE:
         return msg_type, parse_authentication_failure(data)
-    if msg_type == SECURITY_MODE_COMPLETE:
-        return msg_type, parse_security_mode_complete(data)
     raise Nas5gError(f"unsupported 5GMM message type {message_type_name(msg_type)}")
 
 
