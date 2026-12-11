@@ -142,49 +142,59 @@ def _supi_or_suci(mobile_identity: Dict[str, Any]) -> str:
 
 
 def parse_registration_request(data: bytes) -> RegistrationRequest:
-    """Decode a plain 5GMM Registration Request without pycrate (TS 24.501 §9.4.1.1)."""
+    """Decode a plain 5GMM Registration Request without pycrate (TS 24.501 §8.2.6.1).
+
+    Layout after the 3-octet header (EPD, security header, message type):
+    one octet packing ngKSI (bits 8-5: TSC + NAS KSI) and the 5GS
+    registration type (bit 4 = follow-on-request, bits 3-1 = value),
+    then the mandatory 5GS mobile identity IE in LV-E format -- a
+    2-octet length followed by the value, with no IEI octet (IEI 0x77
+    is only used by the optional Additional GUTI IE). Example:
+    ``7e 00 41 79 00 0d 01 ...`` = plain, Registration Request,
+    ngKSI 7 / initial registration, mobile identity length 13.
+    """
     if not isinstance(data, (bytes, bytearray)) or not data:
         raise Nas5gError("a 5GMM NAS PDU is non-empty bytes")
     if len(data) > MAX_NAS_PDU_LENGTH:
         raise Nas5gError(f"a 5GMM NAS PDU is limited to {MAX_NAS_PDU_LENGTH} octets")
-    if len(data) < 4:
+    if len(data) < 6:
         raise Nas5gError("Registration Request too short for header")
 
     # Validate header: EPD=0x7E, SecHdr=plain(0), Type=0x41
     if data[0] != FIVE_GMM_EPD:
+        logger.warning("5GMM NAS PDU raw bytes: %s", data.hex())
         raise Nas5gError("expected 5GMM Extended Protocol Discriminator")
     if (data[1] >> 4) != SECURITY_HEADER_PLAIN:
+        logger.warning("5GMM NAS PDU raw bytes: %s", data.hex())
         raise Nas5gError("expected a plain 5GMM NAS PDU")
     if data[2] != REGISTRATION_REQUEST:
+        logger.warning(
+            "5GMM NAS PDU raw bytes: %s, expected REGISTRATION REQUEST, got %s",
+            data.hex(),
+            message_type_name(data[2]),
+        )
         raise Nas5gError("expected a plain 5GMM Registration Request")
 
-    # Byte 3: NAS KSI (bits 8-5 = NAS-KSI, bit 4 = TSC, bits 3-1 = spare)
-    nas_ksi = (data[3] >> 4) & 0x0F
+    # Octet 4 packs two half-octet fields (TS 24.501 §9.11.3.32 / §9.11.3.7):
+    # bits 8-5 = TSC + ngKSI, bit 4 = follow-on request, bits 3-1 = reg. type.
+    nas_ksi = (data[3] >> 4) & 0x07
+    registration_type = data[3] & 0x07
 
-    # Byte 4: 5GS registration type (bits 8-5 = value, bits 4-1 = spare)
-    registration_type = (data[4] >> 4) & 0x0F
-
-    # Parse IEs starting from byte 5 to find 5GS mobile identity (IEI 0x77)
-    mobile_identity: Dict[str, Any] = {}
-    idx = 5
-    while idx + 1 <= len(data):
-        iei = data[idx]
-        if idx + 2 > len(data):
-            break
-        length = data[idx + 1]
-        end = idx + 2 + length
-        if end > len(data):
-            break
-        value = data[idx + 2:end]
-
-        if iei == IEI_5GS_MOBILE_IDENTITY:
-            mobile_identity = _parse_5gs_mobile_identity(value)
-            break
-
-        idx = end
-
-    if not mobile_identity:
+    # Mandatory 5GS mobile identity (LV-E): 2-octet length, then value.
+    # Tolerate a single-octet LV length from non-conformant senders when
+    # the LV-E length cannot fit the remaining PDU.
+    lv_e_length = (data[4] << 8) | data[5]
+    if 1 <= lv_e_length <= len(data) - 6:
+        value_start = 6
+        value_end = value_start + lv_e_length
+    elif 1 <= data[4] <= len(data) - 5:
+        value_start = 5
+        value_end = value_start + data[4]
+    else:
+        logger.warning("Registration Request raw bytes: %s", data.hex())
         raise Nas5gError("Registration Request missing 5GS mobile identity IE")
+
+    mobile_identity = _parse_5gs_mobile_identity(bytes(data[value_start:value_end]))
 
     identity_type = mobile_identity.get("Type", 0)
     if identity_type != 1:
@@ -200,15 +210,23 @@ def parse_registration_request(data: bytes) -> RegistrationRequest:
 
 
 def _parse_5gs_mobile_identity(value: bytes) -> Dict[str, Any]:
-    """Parse 5GS mobile identity IE value (TS 24.501 §9.9.3.14)."""
+    """Parse 5GS mobile identity IE value (TS 24.501 §9.11.3.4).
+
+    Octet 1: bit 8 spare/odd-even, bits 7-5 SUPI format (0 = IMSI),
+    bit 4 spare, bits 3-1 type of identity (1 = SUCI, 2 = 5G-GUTI).
+    For a SUCI (Fig. 9.11.3.4.3): octets 2-4 PLMN, octets 5-6 routing
+    indicator (BCD), octet 7 protection scheme (bits 4-1), octet 8
+    home network public key ID, octets 9-n scheme output (BCD MSIN
+    for the null scheme).
+    """
     if not value or len(value) < 1:
         raise Nas5gError("5GS mobile identity IE value is empty")
 
-    type_of_identity = value[0] >> 4
-    odd_even = value[0] & 0x01
+    type_of_identity = value[0] & 0x07
+    supi_format = (value[0] >> 4) & 0x07
 
     mobile_identity: Dict[str, Any] = {
-        "Fmt": 0,
+        "Fmt": supi_format,
         "Type": type_of_identity,
         "Value": {
             "ProtSchemeID": 0,
@@ -219,9 +237,23 @@ def _parse_5gs_mobile_identity(value: bytes) -> Dict[str, Any]:
         },
     }
 
-    # PLMN is at value[1:4]
     if len(value) >= 4:
         mobile_identity["Value"]["PLMN"] = value[1:4]
+
+    if type_of_identity == 1 and supi_format == 0 and len(value) >= 9:
+        mobile_identity["Value"]["RoutingInd"] = value[4:6]
+        scheme_octet = value[6]
+        # Spec: scheme is bits 4-1; tolerate encoders that place a
+        # non-zero scheme only in the high nibble.
+        mobile_identity["Value"]["ProtSchemeID"] = (
+            scheme_octet & 0x0F or (scheme_octet >> 4)
+        )
+        kid_octet = value[7]
+        # UERANSIM/free5GC carry the key ID as a whole octet (0 for the
+        # null scheme); the spec reserves the low nibble as spare. The
+        # whole octet matches the lab peer and is 0 for null-scheme SUCI.
+        mobile_identity["Value"]["HNPKID"] = kid_octet
+        mobile_identity["Value"]["Output"] = value[8:]
 
     return mobile_identity
 

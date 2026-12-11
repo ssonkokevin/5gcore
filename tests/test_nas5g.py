@@ -34,7 +34,6 @@ AUTH_FAILURE_SYNCH_BYTES = (
 
 
 class RegistrationRequest(unittest.TestCase):
-    @unittest.skipUnless(_PYCRATE, "pycrate_mobile not installed")
     def test_decodes_plain_suci_registration_request(self):
         decoded = nas5g.parse_registration_request(REGISTRATION_REQUEST)
 
@@ -49,7 +48,33 @@ class RegistrationRequest(unittest.TestCase):
             "suci-0-001-01-0-0-0-0123456789",
         )
 
-    @unittest.skipUnless(_PYCRATE, "pycrate_mobile not installed")
+    def test_decodes_ueransim_style_registration_request(self):
+        # UERANSIM (v4.3.0) initial Registration Request for
+        # imsi-001010000000191: 0x79 packs ngKSI 7 (high nibble) with
+        # FOR=1 + initial registration (low nibble); the mandatory
+        # mobile identity is LV-E (00 0d, no IEI) followed by the UE
+        # security capability IE (2e 02 f0 f0).
+        data = bytes.fromhex(
+            "7e 00 41 79 00 0d"
+            " 01"                # SUCI, IMSI format
+            " 00 01 10"          # PLMN 001/010
+            " 00 00"             # routing indicator 0000
+            " 00"                # protection scheme: null
+            " 00"                # home network public key ID
+            " 00 00 00 91 f1"    # MSIN 000000191 (BCD, filler padded)
+            " 2e 02 f0 f0"       # UE security capability IE
+        )
+        decoded = nas5g.parse_registration_request(data)
+
+        self.assertEqual(decoded.nas_ksi, 7)
+        self.assertEqual(decoded.registration_type, 1)
+        self.assertEqual(decoded.identity_type, 1)
+        self.assertEqual(decoded.mobile_identity["Value"]["PLMN"], b"\x00\x01\x10")
+        self.assertEqual(
+            decoded.supi_or_suci,
+            "suci-0-001-010-0000-0-0-000000191",
+        )
+
     def test_rejects_another_message_type_and_malformed_input(self):
         other_message = REGISTRATION_REQUEST[:2] + b"\x42" + REGISTRATION_REQUEST[3:]
         for data in (other_message, b"", b"\x7e\x00\x41"):
