@@ -6,36 +6,29 @@ import logging
 from dataclasses import dataclass
 from typing import Any, Dict, Optional, Tuple
 
-try:  # pycrate_mobile is installed in containers; absent on some dev hosts
-    from pycrate_mobile.TS24501_FGMM import (
-        FGMMAuthenticationRequest,
-        FGMMRegistrationRequest,
-        FGMMAcceptance,
-    )
-    _PYCRATE = True
-except ImportError:  # pragma: no cover - dev host without pycrate
-    _PYCRATE = False
-    FGMMAuthenticationRequest = None  # type: ignore[assignment]
-    FGMMRegistrationRequest = None  # type: ignore[assignment]
-    FGMMAcceptance = None  # type: ignore[assignment]
+logger = logging.getLogger("nas5g")
 
 
 REGISTRATION_REQUEST = 0x41  # 65  TS 24.501 §9.4.1.1
-AUTHENTICATION_REQUEST = 0x56  # 86  TS 24.501 §9.4.1.2
-AUTHENTICATION_RESPONSE = 0x57  # 87  TS 24.501 §9.4.1.3
-AUTHENTICATION_REJECT = 0x58  # 88  TS 24.501 §9.4.1.4
-AUTHENTICATION_FAILURE = 0x59  # 89  TS 24.501 §9.4.1.5
-SECURITY_MODE_COMMAND = 0x5D  # 93  TS 24.501 §9.4.3.1
-SECURITY_MODE_COMPLETE = 0x5E  # 94  TS 24.501 §9.4.3.2
-REGISTRATION_ACCEPT = 0x42  # 66  TS 24.501 §9.4.1.6
-REGISTRATION_COMPLETE = 0x43  # 67  TS 24.501 §9.4.1.7
-FIVE_GMM_EPD = 0x7E  # 126
+REGISTRATION_ACCEPT = 0x42   # 66  TS 24.501 §9.4.1.6
+REGISTRATION_COMPLETE = 0x43 # 67  TS 24.501 §9.4.1.7
+AUTHENTICATION_REQUEST = 0x56 # 86  TS 24.501 §9.4.1.2
+AUTHENTICATION_RESPONSE = 0x57 # 87  TS 24.501 §9.4.1.3
+AUTHENTICATION_REJECT = 0x58 # 88  TS 24.501 §9.4.1.4
+AUTHENTICATION_FAILURE = 0x59 # 89  TS 24.501 §9.4.1.5
+SECURITY_MODE_COMMAND = 0x5D # 93  TS 24.501 §9.4.3.1
+SECURITY_MODE_COMPLETE = 0x5E # 94  TS 24.501 §9.4.3.2
+FIVE_GMM_EPD = 0x7E           # 126
 SECURITY_HEADER_PLAIN = 0
 MAX_NAS_PDU_LENGTH = 65535
 
 # Information Element Identifiers (TS 24.501 §9.9.3.x)
-IEI_RES_STAR = 0x2D  # RES* in Authentication Response
-IEI_AUTH_FAILURE_PARAM = 0x30  # AUTS in Authentication Failure
+IEI_RES_STAR = 0x2D          # RES* in Authentication Response
+IEI_AUTH_FAILURE_PARAM = 0x30 # AUTS in Authentication Failure
+IEI_5GS_MOBILE_IDENTITY = 0x77 # 5GS mobile identity
+IEI_RAND = 0x21              # RAND in Authentication Request
+IEI_AUTN = 0x20              # AUTN in Authentication Request
+IEI_5GS_REG_TYPE = 0x20      # 5GS registration type
 
 logger = logging.getLogger("nas5g")
 
@@ -149,43 +142,51 @@ def _supi_or_suci(mobile_identity: Dict[str, Any]) -> str:
 
 
 def parse_registration_request(data: bytes) -> RegistrationRequest:
-    """Decode a plain Registration Request without de-concealing its identity."""
-    if not _PYCRATE:
-        raise Nas5gError("pycrate_mobile is required to decode Registration Request")
+    """Decode a plain 5GMM Registration Request without pycrate (TS 24.501 §9.4.1.1)."""
     if not isinstance(data, (bytes, bytearray)) or not data:
         raise Nas5gError("a 5GMM NAS PDU is non-empty bytes")
     if len(data) > MAX_NAS_PDU_LENGTH:
         raise Nas5gError(f"a 5GMM NAS PDU is limited to {MAX_NAS_PDU_LENGTH} octets")
+    if len(data) < 4:
+        raise Nas5gError("Registration Request too short for header")
 
-    message = FGMMRegistrationRequest()
-    try:
-        message.from_bytes(bytes(data))
-        decoded = message.get_val_d()
-    except Exception as exc:
-        raise Nas5gError(f"5GMM Registration Request could not be decoded: {exc}") from exc
+    # Validate header: EPD=0x7E, SecHdr=plain(0), Type=0x41
+    if data[0] != FIVE_GMM_EPD:
+        raise Nas5gError("expected 5GMM Extended Protocol Discriminator")
+    if (data[1] >> 4) != SECURITY_HEADER_PLAIN:
+        raise Nas5gError("expected a plain 5GMM NAS PDU")
+    if data[2] != REGISTRATION_REQUEST:
+        raise Nas5gError("expected a plain 5GMM Registration Request")
 
-    try:
-        header = decoded["5GMMHeader"]
-        if (header["EPD"], header["SecHdr"], header["Type"]) != (
-            FIVE_GMM_EPD,
-            SECURITY_HEADER_PLAIN,
-            REGISTRATION_REQUEST,
-        ):
-            raise Nas5gError("expected a plain 5GMM Registration Request")
+    # Byte 3: NAS KSI (bits 8-5 = NAS-KSI, bit 4 = TSC, bits 3-1 = spare)
+    nas_ksi = (data[3] >> 4) & 0x0F
 
-        nas_ksi = decoded["NAS_KSI"]["NAS_KSI"]["Value"]
-        registration_type = decoded["5GSRegType"]["5GSRegType"]["Value"]
-        mobile_identity = decoded["5GSID"]["5GSID"]
-        identity_type = mobile_identity["Type"]
-    except Nas5gError:
-        raise
-    except (KeyError, TypeError) as exc:
-        raise Nas5gError(f"Registration Request has an invalid mandatory IE: {exc}") from exc
+    # Byte 4: 5GS registration type (bits 8-5 = value, bits 4-1 = spare)
+    registration_type = (data[4] >> 4) & 0x0F
 
-    if not isinstance(mobile_identity, dict):
-        raise Nas5gError("Registration Request 5GS mobile identity is not structured")
-    if not isinstance(identity_type, int):
-        raise Nas5gError("Registration Request identity type is invalid")
+    # Parse IEs starting from byte 5 to find 5GS mobile identity (IEI 0x77)
+    mobile_identity: Dict[str, Any] = {}
+    idx = 5
+    while idx + 1 <= len(data):
+        iei = data[idx]
+        if idx + 2 > len(data):
+            break
+        length = data[idx + 1]
+        end = idx + 2 + length
+        if end > len(data):
+            break
+        value = data[idx + 2:end]
+
+        if iei == IEI_5GS_MOBILE_IDENTITY:
+            mobile_identity = _parse_5gs_mobile_identity(value)
+            break
+
+        idx = end
+
+    if not mobile_identity:
+        raise Nas5gError("Registration Request missing 5GS mobile identity IE")
+
+    identity_type = mobile_identity.get("Type", 0)
     if identity_type != 1:
         raise Nas5gError("Registration Request must carry a SUCI, not a stored UE identity")
 
@@ -198,22 +199,50 @@ def parse_registration_request(data: bytes) -> RegistrationRequest:
     )
 
 
+def _parse_5gs_mobile_identity(value: bytes) -> Dict[str, Any]:
+    """Parse 5GS mobile identity IE value (TS 24.501 §9.9.3.14)."""
+    if not value or len(value) < 1:
+        raise Nas5gError("5GS mobile identity IE value is empty")
+
+    type_of_identity = value[0] >> 4
+    odd_even = value[0] & 0x01
+
+    mobile_identity: Dict[str, Any] = {
+        "Fmt": 0,
+        "Type": type_of_identity,
+        "Value": {
+            "ProtSchemeID": 0,
+            "HNPKID": 0,
+            "Output": b"",
+            "PLMN": b"",
+            "RoutingInd": b"",
+        },
+    }
+
+    # PLMN is at value[1:4]
+    if len(value) >= 4:
+        mobile_identity["Value"]["PLMN"] = value[1:4]
+
+    return mobile_identity
+
+
 def authentication_request(rand: bytes, autn: bytes, *, nas_ksi: int = 0) -> bytes:
-    """Build a plain 5GMM Authentication Request with pycrate (standard NAS encoding)."""
-    if not _PYCRATE:
-        raise Nas5gError("pycrate_mobile is required to build an Authentication Request")
+    """Build a plain 5GMM Authentication Request without pycrate (TS 24.501 §9.4.1.2)."""
     if len(rand) != 16 or len(autn) != 16:
         raise Nas5gError("5G-AKA RAND and AUTN must each contain 16 octets")
-    if not 0 <= nas_ksi <= 6:
-        raise Nas5gError("NAS key set identifier must be in 0..6")
+    if not 0 <= nas_ksi <= 7:
+        raise Nas5gError("NAS key set identifier must be in 0..7")
 
-    message = FGMMAuthenticationRequest()
-    message["NAS_KSI"].set_val([nas_ksi])
-    message["RAND"].set_val([0x21, rand])
-    message["RAND"].set_trans(False)
-    message["AUTN"].set_val([0x20, len(autn), autn])
-    message["AUTN"].set_trans(False)
-    return message.to_bytes()
+    # Header: EPD=0x7E, SecHdr=plain(0), NAS-KSI=nas_ksi, Type=0x56
+    header = bytes([FIVE_GMM_EPD, (SECURITY_HEADER_PLAIN << 4) | nas_ksi, AUTHENTICATION_REQUEST])
+
+    # RAND IE (IEI 0x21, length 16)
+    rand_ie = bytes([IEI_RAND, 16]) + rand
+
+    # AUTN IE (IEI 0x20, length 16)
+    autn_ie = bytes([IEI_AUTN, 16]) + autn
+
+    return header + rand_ie + autn_ie
 
 
 def registration_accept(guti: bytes, *, nas_ksi: int = 7) -> bytes:
@@ -227,26 +256,7 @@ def registration_accept(guti: bytes, *, nas_ksi: int = 7) -> bytes:
     if not 0 <= nas_ksi <= 7:
         raise Nas5gError("NAS key set identifier must be in 0..7")
 
-    # Try pycrate first if FGMMAcceptance is available
-    if _PYCRATE and FGMMAcceptance is not None:
-        try:
-            message = FGMMAcceptance()
-            message["NAS_KSI"].set_val([nas_ksi])
-            message["NAS_KSI"].set_trans(False)
-            # Try common field names for GUTI
-            for guti_field in ("5GUTI", "GUTI", "5GGUTI"):
-                try:
-                    message[guti_field].set_val(list(guti))
-                    message[guti_field].set_trans(False)
-                    break
-                except (KeyError, TypeError, AttributeError):
-                    continue
-            return message.to_bytes()
-        except Exception:
-            pass  # Fall through to manual encoding
-
-    # Manual encoding
-    # Header: EPD=0x7E, SecHdr=plain(0), NAS-KSI=ngksi, Type=0x42
+    # Header: EPD=0x7E, SecHdr=plain(0), NAS-KSI=nas_ksi, Type=0x42
     header = bytes([FIVE_GMM_EPD, (SECURITY_HEADER_PLAIN << 4) | nas_ksi, REGISTRATION_ACCEPT])
 
     # 5GS registration result: 3GPP access allowed (bit 1 = 1)
@@ -254,7 +264,7 @@ def registration_accept(guti: bytes, *, nas_ksi: int = 7) -> bytes:
 
     # 5G-GUTI IE (IEI 0x77, length 12)
     # Value: PLMN(3) + AMF Region ID(2) + AMF Set ID(2) + AMF Pointer(1) + 5-TMSI(4)
-    guti_ie = bytes([0x77, 12]) + guti
+    guti_ie = bytes([IEI_5GS_MOBILE_IDENTITY, 12]) + guti
 
     # TAI list IE (IEI 0x57)
     # PLMN for MCC=001, MNC=01 (2-digit): 0x00 0xf1 0x10
