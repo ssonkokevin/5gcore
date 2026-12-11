@@ -273,10 +273,12 @@ class NasSecurityProtection(unittest.TestCase):
         self.assertEqual(pdu[:3], bytes.fromhex("7e0056"))
         self.assertEqual(pdu[3], 0x00)  # ngKSI octet
         self.assertEqual(pdu[4:7], bytes.fromhex("020000"))  # ABBA LV
-        self.assertEqual(pdu[7:9], bytes.fromhex("2110"))  # RAND IE
-        self.assertEqual(pdu[9:25], rand)
-        self.assertEqual(pdu[25:27], bytes.fromhex("2010"))  # AUTN IE
-        self.assertEqual(pdu[27:43], autn)
+        # RAND is a TV IE: IEI 0x21 then 16 octets, no length octet
+        self.assertEqual(pdu[7], 0x21)
+        self.assertEqual(pdu[8:24], rand)
+        self.assertEqual(pdu[24:26], bytes.fromhex("2010"))  # AUTN TLV
+        self.assertEqual(pdu[26:42], autn)
+        self.assertEqual(len(pdu), 42)
 
 
 if __name__ == "__main__":

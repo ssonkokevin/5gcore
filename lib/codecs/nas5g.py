@@ -321,7 +321,8 @@ def authentication_request(rand: bytes, autn: bytes, *, nas_ksi: int = 0) -> byt
     """Build a plain 5GMM Authentication Request (TS 24.501 §8.2.1).
 
     Body: ngKSI octet (TSC=0 native, KSI in low nibble), ABBA LV
-    (length 2, zero), RAND IE (0x21, 16) and AUTN IE (0x20, 16).
+    (length 2, zero), RAND IE (0x21, TV -- IEI then 16 octets, no
+    length octet), AUTN IE (0x20, TLV, length 16).
     """
     if len(rand) != 16 or len(autn) != 16:
         raise Nas5gError("5G-AKA RAND and AUTN must each contain 16 octets")
@@ -331,7 +332,7 @@ def authentication_request(rand: bytes, autn: bytes, *, nas_ksi: int = 0) -> byt
     header = bytes([FIVE_GMM_EPD, SECURITY_HEADER_PLAIN, AUTHENTICATION_REQUEST])
     ngksi_ie = bytes([nas_ksi & 0x07])
     abba_ie = bytes([2, 0x00, 0x00])
-    rand_ie = bytes([IEI_RAND, 16]) + rand
+    rand_ie = bytes([IEI_RAND]) + rand
     autn_ie = bytes([IEI_AUTN, 16]) + autn
 
     return header + ngksi_ie + abba_ie + rand_ie + autn_ie
