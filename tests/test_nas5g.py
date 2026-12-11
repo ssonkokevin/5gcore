@@ -226,6 +226,24 @@ class NasSecurityProtection(unittest.TestCase):
         expected_mac = nia2_mac(self.K_INT, 0, 1, 1, b"\x00" + plain)
         self.assertEqual(protected[2:6], expected_mac)
 
+    def test_protect_downlink_smc_mac_input_format(self):
+        from corelib.milenage import _cmac
+
+        plain = nas5g.security_mode_command(
+            ngksi=0, replayed_ue_security_capabilities=bytes.fromhex("f0f0")
+        )
+        protected = nas5g.protect_downlink(
+            plain, knas_int=self.K_INT, count=0, ciphered=False, new_context=True
+        )
+        mac_input = (
+            (0).to_bytes(4, "big")
+            + bytes([(1 << 3) | (1 << 2)])
+            + b"\x00\x00\x00"
+            + b"\x00"
+            + plain
+        )
+        self.assertEqual(protected[2:6], _cmac(self.K_INT, mac_input)[:4])
+
     def test_protect_downlink_ciphered_roundtrip(self):
         from corelib.milenage import nea2_decrypt
 
@@ -252,6 +270,20 @@ class NasSecurityProtection(unittest.TestCase):
         )
         self.assertEqual(inner, plain)
         self.assertEqual(next_count, 1)
+
+    def test_unprotect_uplink_count_sync_across_sn_wrap(self):
+        from corelib.milenage import nea2_encrypt, nia2_mac
+
+        plain = bytes.fromhex("7e005e")
+        payload = nea2_encrypt(self.K_ENC, 256, 1, 0, plain)
+        mac = nia2_mac(self.K_INT, 256, 1, 0, b"\x00" + payload)
+        protected = bytes([0x7E, 4]) + mac + b"\x00" + payload
+
+        inner, next_count = nas5g.unprotect_uplink(
+            protected, knas_int=self.K_INT, knas_enc=self.K_ENC, ul_count=255
+        )
+        self.assertEqual(inner, plain)
+        self.assertEqual(next_count, 257)
 
     def test_unprotect_uplink_rejects_bad_mac(self):
         plain = bytes.fromhex("7e005e")

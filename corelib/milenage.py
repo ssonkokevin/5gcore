@@ -131,24 +131,26 @@ def knas_enc(kamf_value: bytes, alg: int = 2) -> bytes:
     """K_NASenc — TS 33.501 Annex A.7. 128-bit NAS encryption key.
 
     KDF(KAMF, FC=0x69, P0=0x01 (NAS encryption key), P1=ciphering
-    algorithm identifier), first 128 bits. ``alg`` defaults to
+    algorithm identifier); the 128 least significant bits of the
+    256-bit KDF output (TS 33.501 Annex A.8). ``alg`` defaults to
     128-NEA2 (2).
     """
     if not 0 <= alg <= 0xFF:
         raise ValueError("NAS ciphering algorithm identifier must fit in one octet")
-    return kdf(kamf_value, FC_NAS_KEYS, b"\x01", bytes([alg]))[:16]
+    return kdf(kamf_value, FC_NAS_KEYS, b"\x01", bytes([alg]))[16:]
 
 
 def knas_int(kamf_value: bytes, alg: int = 2) -> bytes:
     """K_NASint — TS 33.501 Annex A.7. 128-bit NAS integrity key.
 
     KDF(KAMF, FC=0x69, P0=0x02 (NAS integrity key), P1=integrity
-    algorithm identifier), first 128 bits. ``alg`` defaults to
+    algorithm identifier); the 128 least significant bits of the
+    256-bit KDF output (TS 33.501 Annex A.8). ``alg`` defaults to
     128-NIA2 (2).
     """
     if not 0 <= alg <= 0xFF:
         raise ValueError("NAS integrity algorithm identifier must fit in one octet")
-    return kdf(kamf_value, FC_NAS_KEYS, b"\x02", bytes([alg]))[:16]
+    return kdf(kamf_value, FC_NAS_KEYS, b"\x02", bytes([alg]))[16:]
 
 
 # ---------------------------------------------------------------------------
@@ -160,11 +162,18 @@ def _cmac(key: bytes, data: bytes) -> bytes:
     block_size = 16
     zero = b"\x00" * block_size
 
-    # Subkey generation: L = AES(K, 0)
+    # Subkey generation: L = AES(K, 0); K1/K2 are L/K1 shifted left
+    # one bit (MSB dropped, LSB zero), XORed with 0x87 in the last
+    # octet when the dropped MSB was 1 (RFC 4493 §2.3).
+    def _double(block: bytes) -> bytes:
+        shifted = ((int.from_bytes(block, "big") << 1) & ((1 << 128) - 1)).to_bytes(16, "big")
+        if block[0] >> 7:
+            return _xor(shifted, b"\x00" * 15 + b"\x87")
+        return shifted
+
     l = _encrypt(key, zero)
-    msb = l[0] >> 7
-    k1 = _xor(rotate_left(l, 1), b"\x00" * 15 + b"\x87") if msb else _xor(rotate_left(l, 1), zero)
-    k2 = _xor(rotate_left(k1, 1), b"\x00" * 15 + b"\x87") if k1[0] >> 7 else _xor(rotate_left(k1, 1), zero)
+    k1 = _double(l)
+    k2 = _double(k1)
 
     # Split data into complete blocks
     n = (len(data) + block_size - 1) // block_size
@@ -202,8 +211,10 @@ def nea2_encrypt(key: bytes, count: int, bearer: int, direction: int, data: byte
         keystream = _encrypt(key, block)
         chunk = data[i:i + block_size]
         out.extend(_xor(keystream, chunk)[:len(chunk)])
-        # Increment counter (128-bit big-endian)
-        ctr[15] = (ctr[15] + 1) & 0xFF
+        for j in range(15, -1, -1):
+            ctr[j] = (ctr[j] + 1) & 0xFF
+            if ctr[j] != 0:
+                break
     return bytes(out)
 
 
@@ -214,12 +225,15 @@ def nea2_decrypt(key: bytes, count: int, bearer: int, direction: int, data: byte
 
 def nia2_mac(key: bytes, count: int, bearer: int, direction: int, data: bytes) -> bytes:
     """128-NIA2 integrity (AES-CMAC). Returns 4-byte MAC (MSB 32 bits).
-    TS 33.501 Annex A.5 — input is COUNT || bearer || direction || data.
+
+    TS 33.501 Annex D.3.1.3 (128-NIA2 identical to 128-EIA2 in
+    TS 33.401 Annex B): CMAC over COUNT(4) | BEARER(5b) |
+    DIRECTION(1b) | 26 zero bits | data, where data is the MAC input
+    message (for NAS, SN octet || payload).
     """
     if len(key) != 16:
         raise ValueError("K_NAS_int must be 16 bytes")
-    # NAS MAC input: COUNT(4) | bearer(5b) | direction(1b) | spare(2b) | data
-    header = bytearray(5)
+    header = bytearray(8)
     header[0:4] = count.to_bytes(4, "big")
     header[4] = ((bearer & 0x1F) << 3) | ((direction & 0x1) << 2)
     mac_input = bytes(header) + data

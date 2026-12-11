@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from corelib.milenage import (  # noqa: E402
     CryptoUnavailable,
     Milenage,
+    _cmac,
     derive_opc,
     hxres_star,
     kamf,
@@ -218,12 +219,14 @@ class TestNASSecurity(unittest.TestCase):
         self.assertEqual(kamf(kseaf, "imsi-001010000000191"), expected)
         self.assertEqual(kamf(kseaf, "001010000000191"), expected)
 
-    def test_knas_matches_ts33501_annex_a7(self):
+    def test_knas_matches_ts33501_annex_a8(self):
+        # TS 33.501 Annex A.8: the algorithm key is the n least
+        # significant bits of the 256-bit KDF output.
         self.assertEqual(
-            knas_enc(self.kamf), kdf(self.kamf, 0x69, b"\x01", b"\x02")[:16]
+            knas_enc(self.kamf), kdf(self.kamf, 0x69, b"\x01", b"\x02")[16:]
         )
         self.assertEqual(
-            knas_int(self.kamf), kdf(self.kamf, 0x69, b"\x02", b"\x02")[:16]
+            knas_int(self.kamf), kdf(self.kamf, 0x69, b"\x02", b"\x02")[16:]
         )
         self.assertNotEqual(knas_enc(self.kamf, alg=1), knas_enc(self.kamf, alg=2))
 
@@ -266,6 +269,40 @@ class TestNASSecurity(unittest.TestCase):
         m1 = nia2_mac(self.k_int, count, bearer, direction, b"\x00" * 4)
         m2 = nia2_mac(self.k_int, count, bearer, direction, b"\x01" * 4)
         self.assertNotEqual(m1, m2)
+
+    def test_cmac_matches_rfc4493_vectors(self):
+        key = h("2b7e151628aed2a6abf7158809cf4f3c")
+        self.assertEqual(
+            _cmac(key, b""),
+            h("bb1d6929e95937287fa37d129b756746"),
+        )
+        self.assertEqual(
+            _cmac(key, h("6bc1bee22e409f96e93d7e117393172a")),
+            h("070a16b46b4d4144f79bdd9dd04a287c"),
+        )
+        self.assertEqual(
+            _cmac(key, h(
+                "6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51"
+                "30c81c46a35ce411"
+            )),
+            h("dfa66747de9ae63030ca32611497c827"),
+        )
+
+    def test_nia2_mac_input_has_26_zero_bits_after_bearer_direction(self):
+        count = 0x01020304
+        bearer = 1
+        direction = 1
+        data = b"\x00\x7e\x00\x5d\x22"
+        mac_input = (
+            count.to_bytes(4, "big")
+            + bytes([(bearer << 3) | (direction << 2)])
+            + b"\x00\x00\x00"
+            + data
+        )
+        self.assertEqual(
+            nia2_mac(self.k_int, count, bearer, direction, data),
+            _cmac(self.k_int, mac_input)[:4],
+        )
 
 
 if __name__ == "__main__":
