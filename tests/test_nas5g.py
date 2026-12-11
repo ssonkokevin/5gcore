@@ -127,6 +127,44 @@ class RegistrationRequest(unittest.TestCase):
         with self.assertRaises(nas5g.Nas5gError):
             nas5g.parse_security_mode_complete(bytes.fromhex("7e0057"))
 
+    def test_message_type_names_registration(self):
+        self.assertEqual(nas5g.message_type_name(0x42), "REGISTRATION ACCEPT")
+        self.assertEqual(nas5g.message_type_name(0x43), "REGISTRATION COMPLETE")
+
+    def test_registration_accept_encoding(self):
+        guti = bytes.fromhex("00f110000100010001020304")
+        nas_pdu = nas5g.registration_accept(guti, nas_ksi=7)
+        self.assertEqual(nas_pdu[0], 0x7E)  # EPD
+        self.assertEqual(nas_pdu[1], 0x07)  # plain header, NAS-KSI=7
+        self.assertEqual(nas_pdu[2], 0x42)  # Registration Accept
+        self.assertEqual(nas_pdu[3], 0x01)  # 5GS registration result: 3GPP access
+        # GUTI IE (IEI 0x77, length 12)
+        self.assertEqual(nas_pdu[4], 0x77)
+        self.assertEqual(nas_pdu[5], 12)
+        self.assertEqual(nas_pdu[6:18], guti)
+        # TAI list IE (IEI 0x57)
+        tai_iei = nas_pdu[18]
+        self.assertEqual(tai_iei, 0x57)
+        # Allowed NSSAI IE (IEI 0x20)
+        nssai_iei = nas_pdu[-7]  # last IE's IEI
+        self.assertEqual(nssai_iei, 0x20)
+
+    def test_registration_accept_rejects_bad_guti(self):
+        with self.assertRaises(nas5g.Nas5gError):
+            nas5g.registration_accept(b"\x00" * 8)  # too short
+        with self.assertRaises(nas5g.Nas5gError):
+            nas5g.registration_accept(b"\x00" * 20)  # too long
+
+    def test_registration_complete_parsing(self):
+        reg_complete = bytes.fromhex("7e0043")
+        msg_type, body = nas5g.parse_nas_pdu(reg_complete)
+        self.assertEqual(msg_type, nas5g.REGISTRATION_COMPLETE)
+        self.assertIsNone(body)
+
+    def test_registration_complete_rejects_wrong_type(self):
+        with self.assertRaises(nas5g.Nas5gError):
+            nas5g.parse_registration_complete(bytes.fromhex("7e0042"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
