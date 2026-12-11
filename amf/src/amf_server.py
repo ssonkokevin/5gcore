@@ -573,19 +573,22 @@ def _handle_uplink_nas_transport(pdu: bytes, connection: wire.Connection) -> Opt
         )
         return _send_registration_accept(context)
 
-    # Lenient fallback: accept any NAS PDU while awaiting Security Mode
-    # Complete so the attach can proceed (protected SMC Complete is
-    # unwrapped above and normally takes the branch above).
-    if context.state == "security-mode-pending":
+    if msg_type == nas5g_codec.SECURITY_MODE_REJECT:
         logger.warning(
-            "received unexpected NAS message 0x%02x (%s) while awaiting "
-            "Security Mode Complete for RAN UE NGAP ID %s; treating as "
-            "Security Mode Complete",
-            msg_type,
-            nas5g_codec.message_type_name(msg_type),
+            "UE rejected Security Mode Command for RAN UE NGAP ID %s (raw=%s)",
             uplink.ran_ue_ngap_id,
+            nas_plain.hex(),
         )
-        return _send_registration_accept(context)
+        _mark_authentication_failed(context, "UE rejected Security Mode Command")
+        return
+
+    if msg_type == nas5g_codec.FIVEGMM_STATUS:
+        logger.warning(
+            "UE sent 5GMM Status for RAN UE NGAP ID %s (raw=%s); discarding",
+            uplink.ran_ue_ngap_id,
+            nas_plain.hex(),
+        )
+        return
 
     if msg_type == nas5g_codec.REGISTRATION_COMPLETE:
         if context.state != "registration-pending":
@@ -659,8 +662,9 @@ def _handle_uplink_nas_transport(pdu: bytes, connection: wire.Connection) -> Opt
         _mark_authentication_failed(context, "AUSF returned invalid SUPI or KSEAF")
         return
 
-    # Derive KAMF and K_NAS keys from KSEAF.
-    k_amf = kamf(kseaf_value, SERVING_NETWORK_NAME)
+    # Derive KAMF and K_NAS keys from KSEAF (ABBA is all-zero, matching
+    # the Authentication Request sent above).
+    k_amf = kamf(kseaf_value, supi)
     k_enc = knas_enc(k_amf)
     k_int = knas_int(k_amf)
 

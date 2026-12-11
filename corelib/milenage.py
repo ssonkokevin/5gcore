@@ -81,8 +81,7 @@ FC_KSEAF = 0x6C         # KSEAF from KAUSF       (TS 33.501 A.7)
 FC_KAMF = 0x6D          # KAMF from KSEAF        (TS 33.501 A.7)
 FC_KASME = 0x10         # KASME from CK||IK      (TS 33.401 A.2)
 FC_CK_IK_PRIME = 0x20   # CK'/IK' for EAP-AKA'   (TS 33.402)
-FC_KNAS_ENC = 0x40      # K_NAS_enc from KAMF      (TS 33.501 A.7)
-FC_KNAS_INT = 0x41      # K_NAS_int from KAMF      (TS 33.501 A.7)
+FC_NAS_KEYS = 0x69      # K_NASenc/K_NASint from KAMF (TS 33.501 A.7)
 
 
 def kdf(key: bytes, fc: int, *params: bytes) -> bytes:
@@ -113,8 +112,14 @@ def kseaf(kausf_value: bytes, snn: str) -> bytes:
 
 
 def kamf(kseaf_value: bytes, supi: str, abba: bytes = b"\x00\x00") -> bytes:
-    """KAMF — TS 33.501 Annex A.7. 256 bits."""
-    return kdf(kseaf_value, FC_KAMF, supi.encode(), abba)
+    """KAMF — TS 33.501 Annex A.7. 256 bits.
+
+    P0 is the IMSI as a character string of digits (TS 33.501
+    A.7.0 / TS 23.003 §2.2): an ``imsi-``/``supi-`` prefix on the
+    SUPI is stripped before encoding.
+    """
+    imsi_digits = supi[5:] if supi.startswith(("imsi-", "supi-")) else supi
+    return kdf(kseaf_value, FC_KAMF, imsi_digits.encode(), abba)
 
 
 def kasme(ck: bytes, ik: bytes, sn_id: bytes, sqn_xor_ak: bytes) -> bytes:
@@ -122,14 +127,28 @@ def kasme(ck: bytes, ik: bytes, sn_id: bytes, sqn_xor_ak: bytes) -> bytes:
     return kdf(ck + ik, FC_KASME, sn_id, sqn_xor_ak)
 
 
-def knas_enc(kamf: bytes) -> bytes:
-    """K_NAS_enc — TS 33.501 Annex A.7. 128-bit NAS encryption key."""
-    return kdf(kamf, FC_KNAS_ENC, b"enc")[:16]
+def knas_enc(kamf_value: bytes, alg: int = 2) -> bytes:
+    """K_NASenc — TS 33.501 Annex A.7. 128-bit NAS encryption key.
+
+    KDF(KAMF, FC=0x69, P0=0x01 (NAS encryption key), P1=ciphering
+    algorithm identifier), first 128 bits. ``alg`` defaults to
+    128-NEA2 (2).
+    """
+    if not 0 <= alg <= 0xFF:
+        raise ValueError("NAS ciphering algorithm identifier must fit in one octet")
+    return kdf(kamf_value, FC_NAS_KEYS, b"\x01", bytes([alg]))[:16]
 
 
-def knas_int(kamf: bytes) -> bytes:
-    """K_NAS_int — TS 33.501 Annex A.7. 128-bit NAS integrity key."""
-    return kdf(kamf, FC_KNAS_INT, b"int")[:16]
+def knas_int(kamf_value: bytes, alg: int = 2) -> bytes:
+    """K_NASint — TS 33.501 Annex A.7. 128-bit NAS integrity key.
+
+    KDF(KAMF, FC=0x69, P0=0x02 (NAS integrity key), P1=integrity
+    algorithm identifier), first 128 bits. ``alg`` defaults to
+    128-NIA2 (2).
+    """
+    if not 0 <= alg <= 0xFF:
+        raise ValueError("NAS integrity algorithm identifier must fit in one octet")
+    return kdf(kamf_value, FC_NAS_KEYS, b"\x02", bytes([alg]))[:16]
 
 
 # ---------------------------------------------------------------------------

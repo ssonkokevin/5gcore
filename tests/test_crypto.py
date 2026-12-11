@@ -20,6 +20,7 @@ from corelib.milenage import (  # noqa: E402
     Milenage,
     derive_opc,
     hxres_star,
+    kamf,
     kasme,
     kdf,
     kausf,
@@ -209,6 +210,22 @@ class TestNASSecurity(unittest.TestCase):
     def test_knas_deterministic(self):
         self.assertEqual(knas_enc(self.kamf), self.k_enc)
         self.assertEqual(knas_int(self.kamf), self.k_int)
+
+    def test_kamf_uses_imsi_digits_without_prefix(self):
+        # TS 33.501 A.7.0: P0 is the IMSI digit string, no "imsi-" prefix
+        kseaf = b"\x46" * 32
+        expected = kdf(kseaf, 0x6D, b"001010000000191", b"\x00\x00")
+        self.assertEqual(kamf(kseaf, "imsi-001010000000191"), expected)
+        self.assertEqual(kamf(kseaf, "001010000000191"), expected)
+
+    def test_knas_matches_ts33501_annex_a7(self):
+        self.assertEqual(
+            knas_enc(self.kamf), kdf(self.kamf, 0x69, b"\x01", b"\x02")[:16]
+        )
+        self.assertEqual(
+            knas_int(self.kamf), kdf(self.kamf, 0x69, b"\x02", b"\x02")[:16]
+        )
+        self.assertNotEqual(knas_enc(self.kamf, alg=1), knas_enc(self.kamf, alg=2))
 
     def test_nea2_encrypt_decrypt_round_trip(self):
         count = 0
