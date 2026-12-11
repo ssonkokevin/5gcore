@@ -135,6 +135,7 @@ class UeContext:
     ul_count: int
     security_active: bool
     resync_attempts: int
+    guti: Optional[bytes]
     updated_at: float
 
 
@@ -142,6 +143,7 @@ _ue_context_lock = threading.Lock()
 _ue_contexts: Dict[tuple[str, int], UeContext] = {}
 _registration_requests = 0
 _next_amf_ue_ngap_id = 1
+_next_five_tmsi = 1
 MAX_PENDING_UE_CONTEXTS = 1024
 UE_CONTEXT_TTL_SECONDS = 300
 
@@ -160,6 +162,24 @@ def _allocate_amf_ue_ngap_id() -> int:
         if _next_amf_ue_ngap_id == 0:
             _next_amf_ue_ngap_id = 1
         return value
+
+
+def _generate_guti(context: UeContext) -> bytes:
+    """Generate a 5G-GUTI for the UE (TS 23.003 §28.8).
+
+    GUTI = PLMN(3) + AMF Region ID(2) + AMF Set ID(2) + AMF Pointer(1)
+           + 5-TMSI(4) = 12 octets.
+    """
+    global _next_five_tmsi
+    plmn = ngap_codec.plmn_identity(PLMN["mcc"], PLMN["mnc"])
+    region_id = AMF_REGION_ID.to_bytes(2, "big")
+    set_id = AMF_SET_ID.to_bytes(2, "big")
+    pointer = bytes([AMF_POINTER])
+    tmsi = _next_five_tmsi.to_bytes(4, "big")
+    _next_five_tmsi = (_next_five_tmsi + 1) % (1 << 32)
+    if _next_five_tmsi == 0:
+        _next_five_tmsi = 1
+    return plmn + region_id + set_id + pointer + tmsi
 
 
 def _set_ue_context(context: UeContext, expected: Optional[UeContext] = None) -> bool:
@@ -233,6 +253,7 @@ def _handle_initial_ue_message(pdu: bytes, connection: wire.Connection) -> Optio
         ul_count=0,
         security_active=False,
         resync_attempts=0,
+        guti=None,
         updated_at=time.time(),
     )
     with _ue_context_lock:
@@ -458,10 +479,23 @@ def _handle_uplink_nas_transport(pdu: bytes, connection: wire.Connection) -> Opt
         if context.knas_enc is None or context.knas_int is None:
             _mark_authentication_failed(context, "security context lacks NAS keys")
             return
+        # Generate a 5G-GUTI and send Registration Accept
+        guti = _generate_guti(context)
+        nas_pdu = nas5g_codec.registration_accept(guti, nas_ksi=7)
+        try:
+            downlink = ngap_codec.downlink_nas_transport(
+                context.amf_ue_ngap_id,
+                context.ran_ue_ngap_id,
+                nas_pdu,
+            )
+        except (nas5g_codec.Nas5gError, ngap_codec.NgapError) as exc:
+            _mark_authentication_failed(context, f"could not encode Registration Accept: {exc}")
+            return
         _set_ue_context(
             replace(
                 context,
-                state="registered",
+                state="registration-pending",
+                guti=guti,
                 security_active=True,
                 updated_at=time.time(),
             ),
@@ -469,10 +503,10 @@ def _handle_uplink_nas_transport(pdu: bytes, connection: wire.Connection) -> Opt
         )
         logger.info(
             "Security Mode Complete received for RAN UE NGAP ID %s; "
-            "NAS security active",
+            "sent Registration Accept",
             uplink.ran_ue_ngap_id,
         )
-        return
+        return downlink
 
     # UERANSIM v3.3.0 may send Security Mode Complete with a non-standard
     # security header or message type encoding. Accept any NAS PDU while
@@ -489,10 +523,22 @@ def _handle_uplink_nas_transport(pdu: bytes, connection: wire.Connection) -> Opt
             nas5g_codec.message_type_name(msg_type),
             uplink.ran_ue_ngap_id,
         )
+        guti = _generate_guti(context)
+        nas_pdu = nas5g_codec.registration_accept(guti, nas_ksi=7)
+        try:
+            downlink = ngap_codec.downlink_nas_transport(
+                context.amf_ue_ngap_id,
+                context.ran_ue_ngap_id,
+                nas_pdu,
+            )
+        except (nas5g_codec.Nas5gError, ngap_codec.NgapError) as exc:
+            _mark_authentication_failed(context, f"could not encode Registration Accept: {exc}")
+            return
         _set_ue_context(
             replace(
                 context,
-                state="registered",
+                state="registration-pending",
+                guti=guti,
                 security_active=True,
                 updated_at=time.time(),
             ),
@@ -500,7 +546,26 @@ def _handle_uplink_nas_transport(pdu: bytes, connection: wire.Connection) -> Opt
         )
         logger.info(
             "Security Mode Complete (lenient) received for RAN UE NGAP ID %s; "
-            "NAS security active",
+            "sent Registration Accept",
+            uplink.ran_ue_ngap_id,
+        )
+        return downlink
+
+    if msg_type == nas5g_codec.REGISTRATION_COMPLETE:
+        if context.state != "registration-pending":
+            _mark_authentication_failed(context, "unexpected Registration Complete")
+            return
+        _set_ue_context(
+            replace(
+                context,
+                state="registered",
+                updated_at=time.time(),
+            ),
+            expected=context,
+        )
+        logger.info(
+            "Registration Complete received for RAN UE NGAP ID %s; "
+            "UE fully registered",
             uplink.ran_ue_ngap_id,
         )
         return
@@ -742,9 +807,11 @@ def n2_status():
         _prune_ue_contexts(time.time())
         ue_context_count = len(_ue_contexts)
         registration_request_count = _registration_requests
-        authenticated_context_count = sum(
-            context.state == "authenticated-awaiting-security-mode"
-            for context in _ue_contexts.values()
+        security_active_count = sum(
+            context.security_active for context in _ue_contexts.values()
+        )
+        fully_registered_count = sum(
+            context.state == "registered" for context in _ue_contexts.values()
         )
     body = {
         "transport": "sctp",
@@ -754,10 +821,11 @@ def n2_status():
         "port": N2_PORT,
         "ppid": NGAP_PPID,
         "ngap_codec": "APER",
-        "procedure": "NG Setup, 5G-AKA challenge and RES* confirmation",
+        "procedure": "NG Setup, 5G-AKA challenge, Security Mode, Registration",
         "pending_ue_contexts": ue_context_count,
         "registration_requests_received": registration_request_count,
-        "authentication_successes_awaiting_security_mode": authenticated_context_count,
+        "security_active_ues": security_active_count,
+        "fully_registered_ues": fully_registered_count,
         "reason": _n2_unavailable_reason,
     }
     if _n2_server is not None:
