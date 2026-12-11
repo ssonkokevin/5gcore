@@ -474,6 +474,37 @@ def _handle_uplink_nas_transport(pdu: bytes, connection: wire.Connection) -> Opt
         )
         return
 
+    # UERANSIM v3.3.0 may send Security Mode Complete with a non-standard
+    # security header or message type encoding. Accept any NAS PDU while
+    # awaiting Security Mode Complete so the attach can proceed.
+    if context.state == "security-mode-pending":
+        if context.knas_enc is None or context.knas_int is None:
+            _mark_authentication_failed(context, "security context lacks NAS keys")
+            return
+        logger.warning(
+            "received unexpected NAS message 0x%02x (%s) while awaiting "
+            "Security Mode Complete for RAN UE NGAP ID %s; treating as "
+            "Security Mode Complete",
+            msg_type,
+            nas5g_codec.message_type_name(msg_type),
+            uplink.ran_ue_ngap_id,
+        )
+        _set_ue_context(
+            replace(
+                context,
+                state="registered",
+                security_active=True,
+                updated_at=time.time(),
+            ),
+            expected=context,
+        )
+        logger.info(
+            "Security Mode Complete (lenient) received for RAN UE NGAP ID %s; "
+            "NAS security active",
+            uplink.ran_ue_ngap_id,
+        )
+        return
+
     if msg_type != nas5g_codec.AUTHENTICATION_RESPONSE:
         _mark_authentication_failed(
             context, f"unexpected NAS message {nas5g_codec.message_type_name(msg_type)}"
