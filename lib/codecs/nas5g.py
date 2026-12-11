@@ -594,8 +594,6 @@ def protect_downlink(
     messages use SHT=2 (integrity + ciphering) or SHT=1 when
     ``ciphered`` is False.
     """
-    from corelib.milenage import nea2_encrypt, nia2_mac
-
     if not plain_nas:
         raise Nas5gError("cannot protect an empty NAS message")
     if knas_int is None or len(knas_int) != 16:
@@ -611,19 +609,26 @@ def protect_downlink(
     else:
         sht = SECURITY_HEADER_INTEGRITY
 
-    payload = (
-        nea2_encrypt(knas_enc, count, NAS_BEARER_3GPP, _DIRECTION_DOWNLINK, bytes(plain_nas))
-        if ciphered
-        else bytes(plain_nas)
-    )
-    sequence_number = count & 0xFF
-    mac = nia2_mac(
-        knas_int,
-        count,
-        NAS_BEARER_3GPP,
-        _DIRECTION_DOWNLINK,
-        bytes([sequence_number]) + payload,
-    )
+    try:
+        from corelib.milenage import nea2_encrypt, nia2_mac
+
+        payload = (
+            nea2_encrypt(knas_enc, count, NAS_BEARER_3GPP, _DIRECTION_DOWNLINK, bytes(plain_nas))
+            if ciphered
+            else bytes(plain_nas)
+        )
+        sequence_number = count & 0xFF
+        mac = nia2_mac(
+            knas_int,
+            count,
+            NAS_BEARER_3GPP,
+            _DIRECTION_DOWNLINK,
+            bytes([sequence_number]) + payload,
+        )
+    except Nas5gError:
+        raise
+    except Exception as exc:  # e.g. milenage CryptoUnavailable (no AES backend)
+        raise Nas5gError(f"NAS downlink protection failed: {exc}") from exc
     return bytes([plain_nas[0], sht]) + mac + bytes([sequence_number]) + payload
 
 
@@ -639,8 +644,6 @@ def unprotect_uplink(
     Returns ``(inner_plain_nas, next_ul_count)``. Raises Nas5gError
     on a plain header, malformed PDU or MAC mismatch.
     """
-    from corelib.milenage import nea2_decrypt, nia2_mac
-
     if len(data) < 7:
         raise Nas5gError("protected NAS PDU too short for the 7-octet security header")
     sht = security_header_type(data)
@@ -660,13 +663,20 @@ def unprotect_uplink(
     count = _sync_count(ul_count, sequence_number)
     payload = bytes(data[7:])
 
-    expected_mac = nia2_mac(
-        knas_int,
-        count,
-        NAS_BEARER_3GPP,
-        _DIRECTION_UPLINK,
-        bytes([sequence_number]) + payload,
-    )
+    try:
+        from corelib.milenage import nea2_decrypt, nia2_mac
+
+        expected_mac = nia2_mac(
+            knas_int,
+            count,
+            NAS_BEARER_3GPP,
+            _DIRECTION_UPLINK,
+            bytes([sequence_number]) + payload,
+        )
+    except Nas5gError:
+        raise
+    except Exception as exc:  # e.g. milenage CryptoUnavailable (no AES backend)
+        raise Nas5gError(f"NAS uplink protection failed: {exc}") from exc
     if expected_mac != bytes(data[2:6]):
         logger.warning(
             "NAS integrity check failed (count=%d, sht=%d, raw=%s)",
@@ -679,7 +689,10 @@ def unprotect_uplink(
     if sht in (SECURITY_HEADER_INTEGRITY_CIPHERED, SECURITY_HEADER_INTEGRITY_CIPHERED_NEW_CONTEXT):
         if knas_enc is None or len(knas_enc) != 16:
             raise Nas5gError("K_NAS_enc must contain 16 octets for ciphered NAS")
-        inner = nea2_decrypt(knas_enc, count, NAS_BEARER_3GPP, _DIRECTION_UPLINK, payload)
+        try:
+            inner = nea2_decrypt(knas_enc, count, NAS_BEARER_3GPP, _DIRECTION_UPLINK, payload)
+        except Exception as exc:  # e.g. milenage CryptoUnavailable (no AES backend)
+            raise Nas5gError(f"NAS uplink deciphering failed: {exc}") from exc
     else:
         inner = payload
 
