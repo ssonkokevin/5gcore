@@ -1,0 +1,509 @@
+PROJECT NOTES — Private 5G Core (and future converged 4G/5G)
+================================================================
+Written in plain, beginner-friendly language, but complete: every
+milestone, every bug we hit, and exactly how it was fixed, so anyone
+can follow up from here without re-deriving anything.
+
+Last updated: 2026-12-12 (after end-to-end VM verification, ping OK)
+Repo:       C:\Users\KEVIN\Downloads\libraries\5gcore  (branch main)
+VM:         sysadmin@10.44.44.121  (repo at /opt/net/5gcore, run `sudo -i`)
+Remote:     https://github.com/ssonkokevin/5gcore.git
+
+
+1. THE GOAL
+-----------
+Final goal (see image "Private 5g network converged.png"): a
+CONVERGED 4G/5G core — one private network that serves both LTE (4G)
+and NR (5G) devices:
+  - 5G side: AMF, SMF, UPF, AUSF, UDM/UDR, NRF, PCF
+  - 4G side: MME, SGW, PGW, HSS, PCRF, Diameter (S6a/Gx/Gy)
+  - Shared subscriber database and policy, seamless interworking.
+
+Milestones planned in order:
+  A. (DONE) Simulated 5G: UERANSIM gNB + UE attach to our custom 5G
+     core and can reach the internet. Verified on the VM.
+  B. (NEXT) Real radio: srsRAN gNB with a Nuand bladeRF, physical
+     SIM, attach + browse test over the air.
+  C. (AFTER) Converged 4G/5G core: implement/complete MME, SGW+PGW,
+     HSS, PCRF and interworking with the 5G functions.
+
+
+2. THE PIECES (plain English)
+-----------------------------
+Think of a mobile network like a hotel:
+
+  UE (phone/SIM)        The guest. Asks to check in and to use data.
+  gNB (cell tower)      The front door. The phone connects here first
+                        over the air waves, then talks to the core.
+  AMF                   Front desk. Handles check-in (registration),
+                        identity and security. Says "you are known".
+  AUSF + UDM/UDR        Security office + filing cabinet. Verifies the
+                        SIM is genuine using secret keys (5G-AKA).
+  SMF                   Receptionist. When the guest wants internet,
+                        assigns an IP address and tells the UPF where
+                        to deliver packets.
+  UPF                   The elevator/hallway that physically carries
+                        every data packet between tower and internet.
+  PCF                   Rule book for quality: how fast, which type of
+                        traffic gets priority. (Not running yet.)
+  NRF                   Telephone directory so functions find each other.
+  Docker container      Each function runs in its own isolated box.
+
+The phone and tower talk in "NGAP" (signaling) and GTP-U (data
+packets). The phone and core talk in "NAS" messages (also signaling).
+
+
+3. ENVIRONMENT CHEAT SHEET
+--------------------------
+VM host interfaces:
+  ens18  10.44.44.121/24   management + internet breakout (via 10.44.44.1)
+  ens19  192.168.168.32/24 secondary lab interface
+Docker bridge "core-net": 172.30.0.0/16, gateway 172.30.0.1
+  (gateway IP matters: the gNB advertises it as its GTP address)
+
+Key containers (host publish in brackets):
+  core-custom-amf   172.30.0.x   [127.0.0.1:8001 API, 38412/SCTP N2]
+  core-custom-smf   172.30.0.4   [127.0.0.1:8002 -> 7777 SBI]
+  core-custom-upf   172.30.0.30  STATIC IP (see bug #13) [8805 PFCP, 42050 mgmt]
+  core-custom-udm   [127.0.0.1:8007 -> 8080]
+  core-custom-ausf, core-custom-udr, core-custom-lmf, core-nrf-custom,
+  core-db (MySQL), core-hssdb (MySQL), core-redis
+  core-custom-pcf   DEFINED but not started yet (see section 8)
+
+Lab subscriber (test SIM identity):
+  PLMN (network ID): MCC 001 / MNC 010 everywhere
+  IMSI: 001010000000191     SUPI: imsi-001010000000191
+  Key K:  465B5CE8B199B49FAA5F7A28DA232EF5            (lab only)
+  OPc:    E8ED289DEBA952E4283B54E88E6183CA            (lab only)
+  Slice:  SST 1, SD 010203     DNN: "internet"
+  UE IP pool: 10.60.0.0/16    (UE got 10.60.0.2 in the verified run)
+
+Radio side (UERANSIM, runs on the VM host network, not in compose):
+  Image: free5gc/ueransim:v4.3.0 (binary reports "UERANSIM v3.3.0")
+  Config dir on VM: /opt/net/free5gc-compose/config
+    gnbcfg.yaml  (PLMN 001/010, ngapIp 127.0.0.1, gtpIp = bridge gateway)
+    uecfg.yaml   (imsi-001010000000191, sst 1 / sd 010203, apn "internet")
+  Free5GC stack is STOPPED on the VM on purpose: it must never run at
+  the same time as our custom stack (they share the network name).
+
+
+4. WHAT WAS DONE, STEP BY STEP (the whole story)
+------------------------------------------------
+Constraints we set ourselves early:
+  * Do NOT redo NAS authentication/security once they work.
+  * Do NOT change the NGAP PLMN fix or NG Setup once they work.
+  * Keep NAS security failures closed (never "accept anyway").
+  * Every fix: reproduce -> fix -> unit tests -> commit -> push -> VM verify.
+
+-- Phase 0: inherited state --------------------------------------------
+The repo already had: AMF with NG Setup and much of registration, AUSF/
+UDM authentication, an osmo-STP Diameter router (needed later for 4G),
+PFCP control plane in the UPF (stores rules, can't forward yet), SMF
+with PFCP client, and a large test suite.
+
+-- Fix 1: osmo-stp container entrypoint (commits 99d2f7b, a30977c) -----
+The STP container crashed on startup because of how its entrypoint
+script brought up the daemon. Fixed in docker/stp/entrypoint.sh.
+(VM-side edit to that file is preserved uncommitted on the VM too.)
+
+-- Fix 2: PLMN encoding byte order (commit 74674fe) ---------------------
+Symptom: NG Setup failed; the AMF could not answer the tower.
+Cause: for a 3-digit MNC, the last two digits were packed in the wrong
+order in one byte (TS 23.003 octet 3 is MNC2<<4 | MNC1; we sent the
+reverse). The tower saw a different network ID and rejected us.
+Fix: swapped the nibbles in lib/codecs/ngap.py.
+Result: "answered NG Setup request" — gNB/AMF association works.
+
+-- Fix 3: the long NAS security saga (commits 2c0d678, a39ddb3) --------
+Symptom: registration kept failing at Security Mode Command. The
+phone checked our integrity proof (MAC) and rejected it. This took
+several careful fixes, all in corelib/milenage.py + NAS builders:
+  a) K_NAS keys: we used the first 16 bytes; spec (TS 33.501 Annex
+     A.8) says take the LAST 16 bytes ("[16:]").
+  b) The key-derivation function code for NAS keys must be 0x69.
+  c) NIA2 integrity MAC: the input must include 26 ZERO bits after
+     the bearer/direction byte (COUNT || BEARER||DIR || 0x000000 ||
+     SN || payload), not ASCII spaces.
+  d) CMAC subkeys must be derived by shifting LEFT (we had it right-
+     ward, silently producing wrong keys).
+  e) NEA2 cipher uses big-endian counter mode.
+  f) Serving network name must be "5G:mnc010.mcc001.3gppnetwork.org"
+     to match the SIM's calculation, and the key for AMF must be
+     derived from the digits-only SUPI, not "imsi-..." text.
+  g) ABBA must be "0000"; security algorithm enum EA2/IA2 = 2.
+Result (2026-12-11): full registration verified on the VM:
+  InitialUEMessage -> 5G-AKA (AUSF/UDM) -> SecurityModeCommand
+  accepted ("Selected integrity[2] ciphering[2]") -> Registration
+  Accept/Complete -> MM-REGISTERED -> "Initial Registration is
+  successful". The phone was IN the network. No internet yet.
+
+-- Phase N11: PDU session (data connection) support (0fa75fd, 9cb0e8f)
+The phone now registers, but must also ask for a data session and get
+an IP. Built end to end:
+  * NAS 5GSM codec: parse/build Establishment Request/Accept/Reject.
+  * NGAP procedure 29 (PDUSessionResourceSetupRequest/Response) with
+    the CN tunnel (UPF IP/TEID) and the NAS Accept inside it.
+  * AMF: call SMF over N11 to create a session (POST sm-contexts),
+    relay Accept to the phone, relay the tower's tunnel back to the
+    SMF (POST .../modify). If SMF create fails -> NAS Reject cause 111.
+  * SMF create response gained the allocated "ipv4Address".
+  * UPF topology PLMN corrected to 001010; AMF depends_on SMF healthy.
+
+-- Fix 4: UL NAS Transport unwrapping (commit 20ca987) ------------------
+Symptom: after Fix 3, the phone sent "I want internet" but the AMF
+ignored it.
+Cause: real phones wrap the data request inside a UL NAS TRANSPORT
+message (type 0x67) with a payload container, using the 5GMM header
+outside. We only looked for a bare 5GSM message.
+Fix: parse and unwrap UL NAS Transport (container low nibble, 2-octet
+length, optional PDU Session ID IE), then parse the inner 5GSM.
+Downlink protection always uses the 5GMM outer header.
+
+-- Fix 5: UERANSIM's non-standard SM header (commit 3e614a9) ------------
+UERANSIM encodes the inner session message with protocol header 0x2E
+instead of spec 0xEE. Accept 0x2E on decode (we still send 0xEE).
+Same commit: accepted SCTP sockets had a 10-second timeout, so the
+tower connection died 10 seconds after the last message ("SCTP
+association shutdown"). Removed the timeout: block until peer closes.
+
+-- Fix 6: integrity-rate IE is fixed-size, no length byte (0a124fc) ----
+The "Integrity Protection Maximum Data Rate" IE is a fixed Type-3 IE:
+UL rate at bytes 4-5, DL at 6-7, next IE right after. We read a
+length byte that doesn't exist, garbling everything after it.
+Fix: fixed offsets; corrected test vectors (01 33 -> 00 3f).
+
+VM evidence at 0a124fc: registration OK, Establishment Accept OK,
+"PDU Session establishment is successful PSI[1]", SMF create 201,
+PFCP Association + Session established with UPF (F-SEID 1).
+BUT traffic still could not flow. A read-only assessment found why:
+
+-- Assessment findings (no code yet) ------------------------------------
+  F1. SMF modify (AN tunnel programming) could NEVER work: the HTTP
+      handler used the path segment "modify" as the session ID.
+  F2. AMF marked sessions "active" BEFORE the SMF modify succeeded.
+  F3. No InitialContextSetupRequest was ever sent, so the gNB had no
+      per-UE GTP context and rejected session setup ("UE context with
+      ID[1] not found").
+  F4. SMF looked for UDM/PCF at hostnames "udm"/"pcf" that don't exist
+      in compose (real names: custom-udm/custom-pcf); also used the
+      old /v1/ UDM path while our UDM implements /v2/.
+  F5. UE container lacked /dev/net/tun (TUN allocation failure).
+  F6. UDP 2152 conflict: compose published 127.0.0.1:2152 on the host;
+      the host-networked gNB also binds 2152 -> bind failure.
+  F7. The UPF only stored PFCP rules; its GTP-U listener received and
+      discarded every packet. No forwarding at all.
+
+-- Fix 7: SMF routing + discovery (commit 435ead9) -----------------------
+  * Segment-based routing for all sm-contexts routes (create, modify,
+    update, release, retrieve, status-notify, send-mo-data). The ref
+    is the segment right after "sm-contexts" — previously the handler
+    read the wrong segment and looked up a context named "modify".
+  * /retrieve no longer returns HTTP 200 when the lookup fails.
+  * GET returns the actual context summary instead of placeholders.
+  * UDM/PCF endpoints resolved from environment (UDM_ADDR/UDM_PORT,
+    PCF_ADDR/PCF_PORT on custom-smf), defaulting to
+    custom-udm:8080 / custom-pcf:7777; smf.yaml corrected to match.
+  * SDM path changed to /nudm-sdm/v2/{imsi}/sm-data; PCF notification
+    URI host set to custom-smf. Fallbacks now log clearly.
+  * 25 new HTTP-level tests (tests/test_smf_routing.py).
+
+-- Fix 8: InitialContextSetup + honest "active" (commit 3e55230) --------
+  * NGAP procedure 14 builder: AMF-UE-NGAP-ID, RAN-UE-NGAP-ID,
+    UEAggregateMaximumBitRate. (Note: proc 9 is ErrorIndication —
+    we verified proc 14 against the pycrate ASN.1 definitions.)
+  * AMF sends it right after Registration Complete; the gNB then
+    creates its GTP UE context (UERANSIM: UE_CONTEXT_UPDATE).
+  * AMF logs InitialContextSetupResponse/Failure.
+  * Session marked "active" ONLY after SMF modify returns 2xx;
+    otherwise "failed". New tests in test_ngap_codec + test_nodes.
+
+-- Fix 9: UPF actually forwards packets (e13552e, d0b9173) --------------
+New module upf/src/gtpu_forward.py consults the live PFCP tables:
+  * UL: GTP-U arrives on a TEID -> Access PDR -> FAR must be FORW to
+    Core -> inner source IP must match the PDR's UE IP (anti-spoof)
+    -> inject raw IP packet onto a TUN device (gtpu0) in the UPF
+    container. Linux then forwards + NATs it out (MASQUERADE).
+  * DL: packet read from TUN -> destination UE IP -> Core-source PDR
+    -> FAR FORW to Access with Outer Header Creation (gNB IP/TEID
+    learned from the SMF modify) -> encapsulate in GTP-U to the gNB.
+  * Echo requests answered. Deleting the PFCP session stops
+    forwarding immediately (lookups hit the live table).
+  * QER rate enforcement intentionally NOT implemented (lab).
+  * Compose: custom-upf gained NET_ADMIN + /dev/net/tun; the host
+    127.0.0.1:2152 publish was REMOVED (fixes the bind conflict).
+  * 12 new forwarding tests (tests/test_upf_forwarding.py).
+
+-- Fix 10: startup crashes found during VM bring-up (031579e) -----------
+Symptom: core-custom-upf crash-looped (Restarting (1)).
+Cause: ensure_network() ran `sysctl`, which does not exist in the
+slim image -> FileNotFoundError killed the process.
+Fix: all setup commands are best-effort (warn, never crash);
+ip_forward enabled by writing /proc/sys/net/ipv4/ip_forward.
+
+-- Fix 11: ip_forward + NAT + static UPF IP (commit f3f2b80) ------------
+  * ip_forward was read-only inside the container -> compose
+    sysctls: net.ipv4.ip_forward=1 (verified =1 after this).
+  * NAT rule failed on both iptables backends with "-P requires a
+    chain and a policy" — root cause found next (Fix 12).
+  * UPF had a dynamic IP (172.30.0.13) while upf_topology.json still
+    said 10.0.0.30. Now static: UPF_CORE_IP=172.30.0.30 in compose
+    and topology updated to match. Deterministic dialing forever.
+
+-- Fix 12: iptables token bug (commit 5aac98c) ---------------------------
+"-POSTROUTING" written as ONE argument is parsed by iptables as
+"-P OSTROUTING" (set-policy!), hence the exact error above. Correct
+form is two arguments: "-A", "POSTROUTING". Rules are now built by a
+pure function (forwarding_rules) with a regression test, and the
+legacy-backend fallback kept. After this: MASQUERADE rule present,
+zero warnings in UPF log.
+
+-- MILESTONE VERIFIED ON VM (2026-12-12 ~14:07) --------------------------
+Radio runbook (see section 7) executed cleanly:
+  gNB: "Initial Context Setup Request received" ->
+       "PDU session resource(s) setup for UE[1] count[1]"
+  UE:  MM-REGISTERED -> "PDU Session establishment is successful
+       PSI[1]" -> "TUN interface[uesimtun0, 10.60.0.2] is up"
+  AMF: PSI 1 created (SM ctx 47d20021-...) -> InitialContextSetup-
+       Response received -> "PDU session PSI 1 active ... TEID 1"
+  SMF: PFCP Association + Session F-SEID=1 -> POST sm-contexts 201 ->
+       PFCP Session Modification successful -> POST .../modify 200
+  UE ping 8.8.8.8: 3 transmitted, 3 received, 0% loss, ~17 ms.
+Traffic flows BOTH ways through the real chain:
+  UE -> gNB -> UPF (decap, TUN, NAT) -> Docker host NAT -> ens18 ->
+  10.44.44.1 -> internet, and back the same way in reverse.
+
+-- Fix 13 (in progress now): UDM sm-data 404 + PCF not running ----------
+Two benign residuals seen in the verified run:
+  a) UDM sm-data HTTP 404. TWO causes:
+     (1) Format: SMF sent SUPI "imsi-001010000000191" in the URL, but
+         the DB stores bare digits "001010000000191" (VARCHAR(15)).
+         FIXED: SMF now strips the "imsi-" prefix.
+     (2) Shape: our UDM returns snake_case dnn_configurations{...}
+         while the SMF reads flat camelCase keys (subsSessAmbr,
+         subsDefQos, ...). FIXED: _normalize_sm_data() maps between
+         them (AMBR, 5QI/ARP, session types IPv4/IPv6..., SSC modes,
+         charging characteristics). Unit-tested.
+     (3) Data: tbl_5g_subscription / tbl_apn_profile rows for this
+         IMSI must exist. Provision via UDM REST (see section 7).
+  b) PCF: service defined but never started on the VM (DNS fail for
+     custom-pcf). PCF implements POST /npcf-smpolicycontrol/v1/
+     sm-policies already — just start the container (section 7).
+
+
+5. CHALLENGES -> SOLUTIONS (one-line summary table)
+---------------------------------------------------
+  PLMN digits reversed          -> swap nibbles (TS 23.003 octet 3)
+  NAS keys wrong half           -> K_NAS = last 16 bytes
+  MAC input missing zero bits   -> COUNT||BEARER||DIR||0x000000||SN
+  CMAC shift direction wrong    -> shift LEFT for subkeys
+  Data request wrapped in UL    -> unwrap UL NAS Transport container
+  UERANSIM header 0x2E not 0xEE -> accept both on decode
+  Fixed IE read with length     -> integrity-rate is Type-3, offsets 4/6
+  SCTP died after 10 s idle     -> no timeout on accepted sockets
+  SMF used "modify" as ref      -> segment-based routing
+  gNB: UE context not found     -> send InitialContextSetup (proc 14)
+  Session "active" too early    -> active only after SMF modify 2xx
+  SMF can't find UDM/PCF        -> custom-* names via env + /v2/ path
+  UPF discarded packets         -> gtpu_forward.py (UL decap/TUN, DL encap)
+  UPF crash: sysctl missing     -> best-effort setup, /proc write
+  ip_forward read-only in box   -> compose sysctls at creation
+  "MASQUERADE" rule rejected    -> "-A POSTROUTING" two tokens, not one
+  UPF IP kept changing          -> static 172.30.0.30 (UPF_CORE_IP)
+  Port 2152 bound twice         -> removed host publish; bridge-only
+  DL outer IP 127.0.0.1 unusable-> gNB gtpIp = bridge gateway 172.30.0.1
+  UE TUN allocation failure     -> --device=/dev/net/tun --cap-add=NET_ADMIN
+  UDM sm-data 404               -> strip "imsi-", normalize response,
+                                   provision subscription rows
+
+
+6. CURRENT STATE CHECKLIST
+--------------------------
+[x] NG Setup / SCTP association
+[x] 5G-AKA authentication (AUSF/UDM/UDR)
+[x] NAS security (ARC: SMC accepted, ciphering+integrity on)
+[x] Registration (MM-REGISTERED)
+[x] PDU session establishment (IP 10.60.0.2 assigned)
+[x] PFCP association/session/modify to UPF
+[x] GTP-U forwarding UL+DL (ping 8.8.8.8 = 3/3)
+[x] GDP: no Free5GC stack alongside (VM rule)
+[ ] UDM subscription data served to SMF (code fixed; needs VM data)
+[ ] PCF running and creating policies (needs container start)
+[ ] QER rate enforcement in UPF (deliberately skipped for lab)
+[ ] TCP test from UE (curl) — ping already proves ICMP path
+[ ] Real radio: srsRAN + bladeRF + physical SIM
+[ ] Converged 4G: MME/SGW/PGW/HSS/PCRF completion + interworking
+
+
+7. RUNBOOK (how to reproduce the verified state)
+------------------------------------------------
+On the VM (user runs these; this dev host has no VM SSH access):
+
+  cd /opt/net/5gcore
+  git pull --ff-only
+  docker compose up -d --force-recreate custom-upf custom-smf custom-amf custom-pcf
+
+Provision UDM subscription data for the lab SIM (host port 8007):
+  curl -s http://127.0.0.1:8007/subscribers/001010000000191
+  curl -s -X PUT http://127.0.0.1:8007/subscribers/001010000000191/5g-subscription \
+    -H 'Content-Type: application/json' \
+    -d '{"ue_ambr_ul":1000000000,"ue_ambr_dl":1000000000}'
+  curl -s -X POST http://127.0.0.1:8007/subscribers/001010000000191/apn-profiles \
+    -H 'Content-Type: application/json' \
+    -d '{"apn":"internet","apn_type":"internet","qci":9,"pdn_type":"ipv4",
+         "apn_ambr_ul":100000000,"apn_ambr_dl":100000000,"is_default":true}'
+
+Radio side (config dir /opt/net/free5gc-compose/config):
+  GW=$(docker network inspect $(docker network ls -q --filter name=core-net | head -1) \
+    --format '{{range .IPAM.Config}}{{.Gateway}}{{end}}')   # expect 172.30.0.1
+  sed -i -E "s/^gtpIp:.*/gtpIp: $GW/" gnbcfg.yaml            # DL needs routable N3 IP
+  grep -E "gtpIp|ngapIp" gnbcfg.yaml                        # ngapIp stays 127.0.0.1
+
+  docker rm -f ueransim-gnb ueransim-ue 2>/dev/null
+  docker run -d --name ueransim-gnb --network host \
+    -v "$(pwd):/config:ro" free5gc/ueransim:v4.3.0 \
+    /ueransim/nr-gnb -c /config/gnbcfg.yaml
+  sleep 8
+  ss -lunp | grep 2152          # exactly ONE listener (the gNB)
+
+  docker run -d --name ueransim-ue --network host \
+    --device=/dev/net/tun --cap-add=NET_ADMIN \
+    -v "$(pwd):/config:ro" free5gc/ueransim:v4.3.0 \
+    /ueransim/nr-ue -c /config/uecfg.yaml
+  sleep 10
+  docker exec ueransim-ue ip addr show        # expect uesimtun0 10.60.0.2
+  docker exec ueransim-ue ping -c 3 8.8.8.8    # expect 3/3 replies
+
+Logs (one container per command — docker logs fails with 2 names):
+  docker logs --tail=100 core-custom-amf
+  docker logs --tail=100 core-custom-smf
+  docker logs --tail=100 core-custom-upf
+  docker logs --tail=100 ueransim-gnb
+  docker logs --tail=100 ueransim-ue
+
+Healthy log lines to look for:
+  AMF: "fully registered", "received InitialContextSetupResponse",
+       "PDU session PSI 1 active"
+  SMF: "PFCP Session Modification successful", POST .../modify 200,
+       NO "UDM sm-data lookup ... 404", NO "Failed to resolve 'custom-pcf'"
+  UE:  "PDU Session establishment is successful", TUN up
+
+
+8. TROUBLESHOOTING QUICK REFERENCE
+----------------------------------
+  "UE context with ID[1] not found" (gNB) -> ICS not sent / AMF old code
+  "SCTP association shutdown" ~10s        -> socket timeout regression
+  "host udm/pcf did not resolve"          -> wrong names; use custom-*
+  "UDM sm-data ... HTTP 404"              -> prefix format or missing rows
+  "Failed to resolve 'custom-pcf'"        -> PCF container not started
+  "TUN allocation failure" (UE)           -> add --device + NET_ADMIN
+  "Socket bind failed: 2152" (gNB)        -> something publishes 2152 on host
+  UPF container Restarting (1)            -> docker logs core-custom-upf
+  "-P requires a chain and a policy"      -> "-POSTROUTING" one-token bug
+  Ping out, no replies                    -> check MASQUERADE rule + DL FAR
+                                             (outer header = gNB gateway IP)
+  SMF modify 404 CONTEXT_NOT_FOUND        -> routing regression (ref segment)
+
+
+9. LIMITATIONS / KNOWN GAPS (honest list)
+-----------------------------------------
+  * Single UE, single slice/DNN lab setup. No mobility/handover testing.
+  * UPF forwarding is minimal: no QER rate enforcement, no IPv6, no
+    GTP-U extension headers beyond basic decode, no multi-UPF failover.
+  * NAT (double: container MASQUERADE + Docker host NAT) hides UE IPs
+    from the internet — fine for lab browsing, not for inbound services.
+  * PCF policies exist but SMF only applies basic QoS from them.
+  * Pre-existing unrelated test failures on the dev host remain
+    (test_ausf_auth SNN expectations, test_stack_contract env docs,
+    test_udm_auth needs redis) — verified identical before/after our
+    changes via git stash baseline. Not part of this milestone.
+  * VM config (gnbcfg/uecfg) lives outside the repo; keep gtpIp updated
+    if the Docker bridge subnet ever changes (UPF_CORE_IP + gw must
+    match CORE_SUBNET).
+  * Free5GC must stay stopped while the custom stack runs (same
+    core-net network name). Do not start both.
+
+
+10. NEXT PHASES
+---------------
+Phase B — srsRAN + Nuand bladeRF (real radio):
+  * Install srsRAN gNB on the VM; bladeRF attached (USB passthrough if
+    VM, or bare-metal host). Match PLMN 001/010, gNB ID, TAC 1,
+    slice SST1/SD010203, AMF at 127.0.0.1:38412 (host) and N3 IP =
+    bridge gateway 172.30.0.1 (same trick as gtpIp).
+  * Physical SIM: provision the SAME lab IMSI/keys in UDM DB (or issue
+    a real SIM with matching IMSI/K/OPc from the lab). Test attach,
+    PDU session, ping, then TCP browse (curl/http) from a real UE.
+  * Watch for: RF regulatory/domain settings, bladeRF driver/libusb
+    permissions, srsRAN config differences (ngap/gtp bind addresses).
+
+Phase C — converged 4G/5G core (goal image):
+  * 4G: MME (S1-MME to eNB, NAS EPS), SGW-C/SGW-U, PGW-C/PGW-U,
+    HSS (Diameter S6a to MME; reuse UDM/UDR subscriber data),
+    PCRF (Diameter Gx to PGW, Gy charging) mirroring PCF policy.
+  * Reuse what exists: osmo-STP Diameter router is already fixed;
+    UDM already exposes EPS subscription + APN profiles; PCF code
+    already speaks Gx/Gy ports. Audit stubs before building new.
+  * Interworking: N26 (AMF-MME), SMSF, EPS fallback/inter-RAT
+    mobility, shared UDM subscription (one record serves 4G+5G).
+  * Order of work: HSS/UDM data unification -> MME attach with
+    simulated eNB (srsRAN eNB or UERANSIM LTE mode) -> SGW/PGW data
+    path reusing the UPF forwarding approach -> PCRF policy -> N26.
+
+Documentation trail (this repo):
+  docs/5G_ATTACH_TROUBLESHOOTING_AND_FLOW.txt  (Problems 1-11, fixes)
+  KILOCODE_HANDOFF.md                            (handoff gates)
+  PROJECT_NOTES.txt                              (this file)
+
+
+11. GIT HISTORY OF THIS MILESTONE (main, newest last)
+-----------------------------------------------------
+  99d2f7b, a30997c   osmo-stp entrypoint fixes
+  74674fe            NGAP PLMN octet-3 nibble fix
+  2c0d678, a39ddb3   NAS security: K_NAS [16:], FC=0x69, NIA2 MAC
+                     zero bits, CMAC subkeys, NEA2 BE-CTR, SNN, ABBA
+  0fa75fd, 9cb0e8f   N11 PDU session end-to-end (NAS 5GSM, NGAP p29)
+  20ca987            unwrap UL NAS Transport; outer EPD always 5GMM
+  3e614a9            accept SM EPD 0x2E; SCTP socket no-timeout
+  0a124fc            integrity-rate IE fixed Type-3 parsing
+  435ead9            SMF segment routing + custom-udm/custom-pcf + /v2/
+  3e55230            InitialContextSetup (p14); active only after modify
+  e13552e            UPF GTP-U forwarding (TUN/NAT); drop 2152 publish
+  d0b9173            /dev/net/tun device to custom-upf
+  031579e            tolerate missing sysctl at UPF startup
+  f3f2b80            ip_forward sysctl, static UPF IP 172.30.0.30
+  5aac98c            iptables "-A POSTROUTING" tokenisation fix
+  (this change)      UDM sm-data IMSI prefix + normalization, tests,
+                     PROJECT_NOTES.txt
+
+Test suites: tests/test_smf_routing.py, tests/test_upf_forwarding.py,
+tests/test_upf_pfcp_server.py, tests/test_ngap_codec.py,
+tests/test_nodes.py (AMF), tests/test_nas5g.py, tests/test_crypto.py.
+Focused run: py -m unittest tests.test_nodes tests.test_upf_pfcp_server
+  tests.test_upf_forwarding tests.test_smf_routing tests.test_ngap_codec
+  tests.test_nas5g tests.test_crypto
+
+
+12. GLOSSARY
+------------
+  5G-AKA      Authentication protocol proving SIM + network are genuine.
+  AMF         Access & Mobility Function — registration/mobility brain.
+  AUSF        Authentication Server Function — runs 5G-AKA with UDM.
+  DNN         Data Network Name — like an APN; "internet" here.
+  FAR/PDR/QER PFCP rules in UPF: Forwarding Action / Packet Detection /
+              QoS Enforcement.
+  GTP-U       Tunnel protocol carrying user data tower<->UPF (port 2152).
+  ICS         Initial Context Setup (NGAP p14) — creates UE context at gNB.
+  IMSI/SUPI   Subscriber identity; SUPI = "imsi-" + IMSI digits.
+  MASQUERADE  NAT that rewrites source IP to the egress interface IP.
+  NAS         Signaling between phone and core (5GMM + 5GSM).
+  NGAP        Signaling between tower (gNB) and core (AMF).
+  N11/N2/N3/N4/N6  Interfaces: AMF-SMF / gNB-AMF / gNB-UPF / SMF-UPF / UPF-DN.
+  PDU Session A data connection with its own IP address (PSI = its ID).
+  PFCP        Control protocol SMF->UPF programming forwarding rules.
+  PLMN        Network ID (MCC+MNC), here 001/010.
+  S-NSSAI     Network slice ID (SST/SD).
+  SMC         Security Mode Command — activates NAS ciphering/integrity.
+  TUN         Virtual network interface used to inject/deinject IP packets.
+
+
+End of PROJECT_NOTES.txt — keep it updated as phases B and C progress.
