@@ -199,5 +199,31 @@ class PduSessionResourceSetup(unittest.TestCase):
         self.assertEqual(result.qfis, (9,))
 
 
+class InitialContextSetup(unittest.TestCase):
+    def test_request_round_trips_with_ids_and_ambr(self):
+        encoded = ngap.initial_context_setup_request(41, 1)
+        decoded = ngap.parse(encoded)
+
+        self.assertEqual(decoded.kind, ngap.INITIATING)
+        self.assertEqual(decoded.procedure, ngap.PROC_INITIAL_CONTEXT_SETUP)
+        self.assertEqual(decoded.procedure, 14)
+        self.assertEqual(decoded.name, "InitialContextSetupRequest")
+        self.assertEqual(decoded.ie("AMF-UE-NGAP-ID"), 41)
+        self.assertEqual(decoded.ie("RAN-UE-NGAP-ID"), 1)
+        self.assertEqual(
+            decoded.ie("UEAggregateMaximumBitRate"),
+            {
+                "uEAggregateMaximumBitRateDL": 1_000_000_000,
+                "uEAggregateMaximumBitRateUL": 1_000_000_000,
+            },
+        )
+
+    def test_request_rejects_out_of_range_ids(self):
+        with self.assertRaises(ngap.NgapError):
+            ngap.initial_context_setup_request(-1, 1)
+        with self.assertRaises(ngap.NgapError):
+            ngap.initial_context_setup_request(1, 1 << 32)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

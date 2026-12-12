@@ -422,6 +422,22 @@ Problem 9 — SMF modify 404: handler used the action as the context ref
   "host pcf did not resolve" and every PDU session fell back to
   default QoS silently.
 
+Problem 10 — gNB rejects PDU session setup: "UE context with ID[1]
+not found" (fixed after commit 435ead9):
+  UERANSIM's gNB creates its per-UE GTP context only when it receives
+  an NGAP InitialContextSetupRequest (procedure 14, UEContextUpdate;
+  src/gnb/ngap/context.cpp receiveInitialContextSetup). The AMF never
+  sent one, so the later PDUSessionResourceSetupRequest (procedure
+  29) failed in the gNB GTP task ("PDU session resource could not be
+  created, UE context with ID[1] not found",
+  src/gnb/gtp/task.cpp). The AMF now sends InitialContextSetupRequest
+  (AMF-UE-NGAP-ID, RAN-UE-NGAP-ID, UEAggregateMaximumBitRate) right
+  after Registration Complete, and logs the gNB's
+  InitialContextSetupResponse/Failure. Same commit: the AMF marks a
+  PDU session "active" only after the SMF modify call (programming
+  the AN tunnel into the UPF over PFCP) succeeds; a failed modify
+  now leaves the session "failed" instead of silently active.
+
 ================================================================================
 SECTION 5 — WHAT IS STILL NOT IMPLEMENTED (FUTURE WORK)
 ================================================================================

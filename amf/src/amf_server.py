@@ -150,6 +150,7 @@ class UeContext:
     updated_at: float
     ue_security_capabilities: bytes = b""
     pdu_sessions: Dict[int, Dict[str, Any]] = field(default_factory=dict)
+    initial_context_setup_sent: bool = False
 
 
 _ue_context_lock = threading.Lock()
@@ -536,20 +537,8 @@ def _handle_pdu_session_resource_setup_response(pdu: bytes, connection: wire.Con
                 result.pdu_session_id, context.ran_ue_ngap_id,
             )
             continue
-        session = {
-            **session,
-            "state": "active",
-            "an_ipv4": result.dl_ipv4,
-            "an_teid": result.dl_teid,
-            "qfis": list(result.qfis),
-        }
-        sessions[result.pdu_session_id] = session
-        changed = True
-        logger.info(
-            "PDU session PSI %s active for RAN UE NGAP ID %s: AN tunnel %s TEID %s",
-            result.pdu_session_id, context.ran_ue_ngap_id, result.dl_ipv4, result.dl_teid,
-        )
         sm_ref = session.get("sm_context_ref")
+        modify_ok = False
         if isinstance(sm_ref, str):
             try:
                 status, body = request_json(
@@ -566,7 +555,9 @@ def _handle_pdu_session_resource_setup_response(pdu: bytes, connection: wire.Con
                     },
                     timeout=SMF_TIMEOUT,
                 )
-                if status not in (200, 201):
+                if status in (200, 201):
+                    modify_ok = True
+                else:
                     logger.warning(
                         "SMF AN tunnel update for PSI %s returned HTTP %s: %s",
                         result.pdu_session_id, status, body,
@@ -576,6 +567,31 @@ def _handle_pdu_session_resource_setup_response(pdu: bytes, connection: wire.Con
                     "SMF AN tunnel update for PSI %s unavailable: %s",
                     result.pdu_session_id, exc,
                 )
+        else:
+            logger.warning(
+                "PDU session PSI %s has no SM context reference; cannot activate",
+                result.pdu_session_id,
+            )
+        session = {
+            **session,
+            "state": "active" if modify_ok else "failed",
+            "an_ipv4": result.dl_ipv4,
+            "an_teid": result.dl_teid,
+            "qfis": list(result.qfis),
+        }
+        sessions[result.pdu_session_id] = session
+        changed = True
+        if modify_ok:
+            logger.info(
+                "PDU session PSI %s active for RAN UE NGAP ID %s: AN tunnel %s TEID %s",
+                result.pdu_session_id, context.ran_ue_ngap_id, result.dl_ipv4, result.dl_teid,
+            )
+        else:
+            logger.warning(
+                "PDU session PSI %s for RAN UE NGAP ID %s not activated: "
+                "SMF AN tunnel update failed",
+                result.pdu_session_id, context.ran_ue_ngap_id,
+            )
     for psi in response.failed_session_ids:
         if psi in sessions:
             sessions[psi] = {**sessions[psi], "state": "failed"}
@@ -917,10 +933,21 @@ def _handle_uplink_nas_transport(pdu: bytes, connection: wire.Connection) -> Opt
         if context.state != "registration-pending":
             _mark_authentication_failed(context, "unexpected Registration Complete")
             return
+        try:
+            setup_request = ngap_codec.initial_context_setup_request(
+                context.amf_ue_ngap_id, context.ran_ue_ngap_id
+            )
+        except ngap_codec.NgapError as exc:
+            logger.warning(
+                "could not build InitialContextSetupRequest for RAN UE NGAP ID %s: %s",
+                uplink.ran_ue_ngap_id, exc,
+            )
+            setup_request = None
         _set_ue_context(
             replace(
                 context,
                 state="registered",
+                initial_context_setup_sent=setup_request is not None,
                 updated_at=time.time(),
             ),
             expected=context,
@@ -930,7 +957,7 @@ def _handle_uplink_nas_transport(pdu: bytes, connection: wire.Connection) -> Opt
             "UE fully registered",
             uplink.ran_ue_ngap_id,
         )
-        return
+        return setup_request
 
     if context.state == "registered":
         logger.info(
@@ -1083,6 +1110,19 @@ def handle_n2_pdu(pdu: bytes, connection: wire.Connection) -> Optional[bytes]:
             "PDUSessionResourceSetupResponse",
         ):
             _handle_pdu_session_resource_setup_response(pdu, connection)
+            return None
+        elif (message.kind, message.procedure, message.name) in (
+            (ngap_codec.SUCCESSFUL, ngap_codec.PROC_INITIAL_CONTEXT_SETUP,
+             "InitialContextSetupResponse"),
+            (ngap_codec.UNSUCCESSFUL, ngap_codec.PROC_INITIAL_CONTEXT_SETUP,
+             "InitialContextSetupFailure"),
+        ):
+            logger.info(
+                "received %s for RAN UE NGAP ID %s from %s",
+                message.name,
+                message.ie("RAN-UE-NGAP-ID"),
+                getattr(connection, "peer", None),
+            )
             return None
         else:
             logger.debug(

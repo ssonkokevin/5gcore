@@ -9,6 +9,7 @@ encoded Diameter messages, so the codec and the server are exercised together.
 import socket
 import sys
 import time
+from dataclasses import replace
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -652,6 +653,87 @@ class AMF(unittest.TestCase):
             stored = self.mod._ue_contexts[(repr(peer), 1)]
             self.assertEqual(stored.pdu_sessions, {})
             self.assertEqual(stored.dl_count, 3)
+        finally:
+            self.mod._ue_contexts.pop((repr(peer), 1), None)
+
+    def test_registration_complete_sends_initial_context_setup(self):
+        peer = ("192.0.2.24", 38412)
+        connection = type("TestConnection", (), {"peer": peer})()
+        context = replace(self._registered_context(peer), state="registration-pending")
+        self.mod._ue_contexts[(repr(peer), 1)] = context
+        plain = bytes.fromhex("7e0043")
+        count = context.ul_count
+        cipher = nea2_encrypt(context.knas_enc, count, 1, 0, plain)
+        mac = nia2_mac(context.knas_int, count, 1, 0, bytes([count & 0xFF]) + cipher)
+        protected = bytes([0x7E, 0x02]) + mac + bytes([count & 0xFF]) + cipher
+        try:
+            reply = self.mod.handle_n2_pdu(
+                uplink_nas_transport(41, 1, protected), connection
+            )
+            self.assertIsNotNone(reply)
+            message = ngap_codec.parse(reply)
+            self.assertEqual(message.kind, ngap_codec.INITIATING)
+            self.assertEqual(message.name, "InitialContextSetupRequest")
+            self.assertEqual(message.procedure, ngap_codec.PROC_INITIAL_CONTEXT_SETUP)
+            self.assertEqual(message.ie("AMF-UE-NGAP-ID"), 41)
+            self.assertEqual(message.ie("RAN-UE-NGAP-ID"), 1)
+
+            stored = self.mod._ue_contexts[(repr(peer), 1)]
+            self.assertEqual(stored.state, "registered")
+            self.assertTrue(stored.initial_context_setup_sent)
+        finally:
+            self.mod._ue_contexts.pop((repr(peer), 1), None)
+
+    def test_setup_response_not_active_when_smf_modify_fails(self):
+        peer = ("192.0.2.25", 38412)
+        connection = type("TestConnection", (), {"peer": peer})()
+        context = replace(
+            self._registered_context(peer),
+            pdu_sessions={5: {
+                "state": "pending-an",
+                "sm_context_ref": "ref-1",
+                "ue_ipv4": "10.60.0.7",
+                "cn_ipv4": "10.99.0.1",
+                "cn_teid": 0x1234,
+            }},
+        )
+        self.mod._ue_contexts[(repr(peer), 1)] = context
+        transfer = NGAP_IEs.PDUSessionResourceSetupResponseTransfer
+        transfer.reset_val()
+        transfer.set_val({"dLQosFlowPerTNLInformation": {
+            "uPTransportLayerInformation": ("gTPTunnel", {
+                "transportLayerAddress": (0x0A010101, 32),
+                "gTP-TEID": b"\x00\x00\x30\x39",
+            }),
+            "associatedQosFlowList": [{"qosFlowIdentifier": 9}],
+        }})
+        pdu = NGAP_PDU_Descriptions.NGAP_PDU
+        pdu.set_val(("successfulOutcome", {
+            "procedureCode": ngap_codec.PROC_PDU_SESSION_RESOURCE_SETUP,
+            "criticality": "reject",
+            "value": ("PDUSessionResourceSetupResponse", {"protocolIEs": [
+                {"id": 10, "criticality": "reject", "value": ("AMF-UE-NGAP-ID", 41)},
+                {"id": 85, "criticality": "reject", "value": ("RAN-UE-NGAP-ID", 1)},
+                {"id": 75, "criticality": "ignore", "value": (
+                    "PDUSessionResourceSetupListSURes",
+                    [{
+                        "pDUSessionID": 5,
+                        "pDUSessionResourceSetupResponseTransfer": transfer.to_aper(),
+                    }],
+                )},
+            ]}),
+        }))
+        try:
+            with mock.patch.object(
+                self.mod, "request_json", return_value=(500, {"cause": "down"})
+            ):
+                self.mod._handle_pdu_session_resource_setup_response(
+                    pdu.to_aper(), connection
+                )
+
+            stored = self.mod._ue_contexts[(repr(peer), 1)]
+            self.assertEqual(stored.pdu_sessions[5]["state"], "failed")
+            self.assertEqual(stored.pdu_sessions[5]["an_teid"], 0x3039)
         finally:
             self.mod._ue_contexts.pop((repr(peer), 1), None)
 

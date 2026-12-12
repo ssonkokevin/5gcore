@@ -30,6 +30,7 @@ PROC_DOWNLINK_NAS_TRANSPORT = 4
 PROC_INITIAL_UE_MESSAGE = 15
 PROC_UPLINK_NAS_TRANSPORT = 46
 PROC_PDU_SESSION_RESOURCE_SETUP = 29
+PROC_INITIAL_CONTEXT_SETUP = 14
 
 IE_AMF_UE_NGAP_ID = 10
 IE_AMF_NAME = 1
@@ -46,6 +47,7 @@ IE_RRC_ESTABLISHMENT_CAUSE = 90
 IE_USER_LOCATION_INFORMATION = 121
 IE_PDU_SESSION_RESOURCE_SETUP_LIST_SUREQ = 74
 IE_PDU_SESSION_RESOURCE_SETUP_LIST_SURES = 75
+IE_UE_AGGREGATE_MAXIMUM_BIT_RATE = 110
 
 MAX_PDU_LENGTH = 1024 * 1024
 MAX_NAS_PDU_LENGTH = 65535
@@ -551,6 +553,42 @@ def pdu_session_resource_setup_request(
                 "PDUSessionResourceSetupListSUReq", [item]),
         ],
         procedure=PROC_PDU_SESSION_RESOURCE_SETUP,
+        criticality="reject",
+    )
+
+
+def initial_context_setup_request(
+    amf_ue_ngap_id: int,
+    ran_ue_ngap_id: int,
+    *,
+    dl_ambr_bps: int = 1_000_000_000,
+    ul_ambr_bps: int = 1_000_000_000,
+) -> bytes:
+    """Encode NGAP InitialContextSetupRequest (initiating, proc 14).
+
+    Sent by the AMF after Registration Complete. The gNB creates its
+    per-UE GTP context on receipt (UERANSIM: UE_CONTEXT_UPDATE); without
+    it, a later PDUSessionResourceSetupRequest is rejected with
+    "UE context not found". No PDU session resources are carried here —
+    sessions are set up afterwards with procedure 29.
+    """
+    _check_id(amf_ue_ngap_id, (1 << 40) - 1, "an AMF UE NGAP ID")
+    _check_id(ran_ue_ngap_id, (1 << 32) - 1, "a RAN UE NGAP ID")
+    _check_id(dl_ambr_bps, (1 << 40) - 1, "a DL AMBR")
+    _check_id(ul_ambr_bps, (1 << 40) - 1, "an UL AMBR")
+    return _encode(
+        INITIATING,
+        "InitialContextSetupRequest",
+        [
+            _ie(IE_AMF_UE_NGAP_ID, "reject", "AMF-UE-NGAP-ID", amf_ue_ngap_id),
+            _ie(IE_RAN_UE_NGAP_ID, "reject", "RAN-UE-NGAP-ID", ran_ue_ngap_id),
+            _ie(IE_UE_AGGREGATE_MAXIMUM_BIT_RATE, "ignore",
+                "UEAggregateMaximumBitRate", {
+                    "uEAggregateMaximumBitRateDL": dl_ambr_bps,
+                    "uEAggregateMaximumBitRateUL": ul_ambr_bps,
+                }),
+        ],
+        procedure=PROC_INITIAL_CONTEXT_SETUP,
         criticality="reject",
     )
 
