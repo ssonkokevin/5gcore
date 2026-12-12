@@ -563,6 +563,15 @@ Problem 15 — VM release verification was silent; codec Cause IE id wrong:
   `docker logs core-custom-amf 2>&1 | grep -E "UEContextRelease|UE
   context released|SMF released"` and the SMF for "PFCP Session
   Deletion successful"; then start a fresh UE and confirm ping 3/3.
+  VM CONFIRMED 2026-12-12 21:19:43 UTC: ping 3/3 (~17 ms) before
+  removal; AMF logged "UEContextReleaseRequest from ('172.30.0.1',
+  46853): AMF UE NGAP ID 1, RAN UE NGAP ID 1, cause
+  ('radioNetwork', 'radio-connection-with-ue-lost'), PDU session(s)
+  [1]", then "UE context released ... releasing 1 SMF session(s)",
+  SMF "POST /nsmf-pdusession/v1/sm-contexts/{ref}/release 200" with
+  "PFCP Session Deletion successful". Release gate cleared; next is
+  re-attach IP reuse (allocator is lowest-free, so the same address
+  is expected) and then multi-user dynamic IP assignment.
 
 ================================================================================
 SECTION 5 — WHAT IS STILL NOT IMPLEMENTED (FUTURE WORK)
