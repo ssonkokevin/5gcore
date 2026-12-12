@@ -664,6 +664,8 @@ services:
       - ./upf/src:/app/src
     cap_add:
       - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
     ports:
       - "${LAB_BIND_IP:-127.0.0.1}:${UPF_PFCP_HOST_PORT:-8805}:8805/udp"
       - "${LAB_BIND_IP:-127.0.0.1}:${UPF_MGMT_HOST_PORT:-42050}:42050/tcp"
