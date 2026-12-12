@@ -535,6 +535,35 @@ Problem 14 — detached UEs leak sessions and IP addresses (no release
   context released" -> SMF "PFCP Session Deletion successful"; a fresh
   UE re-attaches and should receive the freed address again.
 
+Problem 15 — VM release verification was silent; codec Cause IE id wrong:
+  after Problem 14, the VM attach+ping worked and the gNB logged
+  "Sending UE Context release request (NG-RAN node initiated)" on UE
+  removal, but filtered AMF/SMF log windows showed nothing, so the
+  handler could not be confirmed. Local audit against the UERANSIM
+  source (gnb/ngap/context.cpp sendContextRelease) found: (a) the real
+  message carries Cause as IE id 15 (our builder wrongly used id 25,
+  which pycrate decodes as _unk_004 raw bytes -- harmless for parsing
+  real traffic, since pycrate maps id 15 correctly, but wrong on the
+  wire we generate) and an optional PDUSessionResourceListCxtRelReq IE
+  (id 133) listing the UE's PDU sessions, which our parser dropped;
+  (b) a byte-shape reproduction of the exact UERANSIM PDU parses and
+  dispatches correctly, so the parser was never the blocker;
+  (c) the AMF fallback context lookup required the SCTP peer to match,
+  so a re-established association (new peer port) would miss, and
+  unimplemented NGAP procedures logged only at DEBUG (invisible at the
+  default INFO level), which can make a failure look like silence.
+  Fix: builder/parser use IE_CAUSE=15 and capture pdu_session_ids from
+  IE 133; the AMF logs every UEContextReleaseRequest receipt (ids,
+  cause, sessions) at INFO, falls back to matching by AMF UE NGAP ID
+  alone (unique per context), and logs unimplemented NGAP procedures
+  at INFO. Tests: UERANSIM-shaped release roundtrip (IE 133 + Cause 15
+  radio-connection-with-ue-lost), cross-peer (re-associated) release
+  still releases the SMF session and drops the context. VM re-check:
+  after `docker rm -f ueransim-ue`, grep the UNFILTERED logs --
+  `docker logs core-custom-amf 2>&1 | grep -E "UEContextRelease|UE
+  context released|SMF released"` and the SMF for "PFCP Session
+  Deletion successful"; then start a fresh UE and confirm ping 3/3.
+
 ================================================================================
 SECTION 5 — WHAT IS STILL NOT IMPLEMENTED (FUTURE WORK)
 ================================================================================

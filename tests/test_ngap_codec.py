@@ -238,6 +238,35 @@ class UeContextRelease(unittest.TestCase):
         parsed = ngap.parse_ue_context_release_request(encoded)
         self.assertEqual(parsed.amf_ue_ngap_id, 41)
         self.assertEqual(parsed.ran_ue_ngap_id, 1)
+        self.assertEqual(parsed.cause, ("radioNetwork", "user-inactivity"))
+        self.assertEqual(parsed.pdu_session_ids, ())
+
+        cause_ies = [ie for ie in message.ies if ie[2] == "Cause"]
+        self.assertEqual(len(cause_ies), 1)
+        self.assertEqual(cause_ies[0][0], 15)
+
+    def test_release_request_matches_ueransim_shape(self):
+        # UERANSIM gNB (NgapTask::sendContextRelease) adds the optional
+        # PDUSessionResourceListCxtRelReq IE (133) when the UE has sessions
+        # and Cause IE (15) radioNetwork/radio-connection-with-ue-lost.
+        encoded = ngap.ue_context_release_request(
+            41, 1,
+            cause=("radioNetwork", "radio-connection-with-ue-lost"),
+            pdu_session_ids=(1,),
+        )
+
+        message = ngap.parse(encoded)
+        session_ies = [ie for ie in message.ies
+                       if ie[2] == "PDUSessionResourceListCxtRelReq"]
+        self.assertEqual(len(session_ies), 1)
+        self.assertEqual(session_ies[0][0], 133)
+
+        parsed = ngap.parse_ue_context_release_request(encoded)
+        self.assertEqual(parsed.amf_ue_ngap_id, 41)
+        self.assertEqual(parsed.ran_ue_ngap_id, 1)
+        self.assertEqual(
+            parsed.cause, ("radioNetwork", "radio-connection-with-ue-lost"))
+        self.assertEqual(parsed.pdu_session_ids, (1,))
 
     def test_release_request_without_ran_id(self):
         parsed = ngap.parse_ue_context_release_request(

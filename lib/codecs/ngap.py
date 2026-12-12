@@ -49,6 +49,7 @@ IE_USER_LOCATION_INFORMATION = 121
 IE_PDU_SESSION_RESOURCE_SETUP_LIST_SUREQ = 74
 IE_PDU_SESSION_RESOURCE_SETUP_LIST_SURES = 75
 IE_UE_AGGREGATE_MAXIMUM_BIT_RATE = 110
+IE_PDU_SESSION_RESOURCE_LIST_CXT_REL_REQ = 133
 
 MAX_PDU_LENGTH = 1024 * 1024
 MAX_NAS_PDU_LENGTH = 65535
@@ -92,6 +93,7 @@ class UeContextReleaseRequest:
     amf_ue_ngap_id: int
     ran_ue_ngap_id: Optional[int] = None
     cause: Any = None
+    pdu_session_ids: Tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -457,6 +459,7 @@ def ue_context_release_request(
     amf_ue_ngap_id: int,
     ran_ue_ngap_id: Optional[int] = None,
     cause: Tuple[str, str] = ("radioNetwork", "user-inactivity"),
+    pdu_session_ids: Tuple[int, ...] = (),
 ) -> bytes:
     """Encode NGAP UEContextReleaseRequest (gNB-initiated release, proc 42)."""
     _check_id(amf_ue_ngap_id, (1 << 40) - 1, "an AMF UE NGAP ID")
@@ -466,7 +469,14 @@ def ue_context_release_request(
     if ran_ue_ngap_id is not None:
         _check_id(ran_ue_ngap_id, 0xFFFFFFFF, "a RAN UE NGAP ID")
         ies.append(_ie(IE_RAN_UE_NGAP_ID, "reject", "RAN-UE-NGAP-ID", ran_ue_ngap_id))
-    ies.append(_ie(25, "ignore", "Cause", cause))
+    if pdu_session_ids:
+        items = []
+        for psi in pdu_session_ids:
+            _check_id(psi, 255, "a PDU session ID")
+            items.append({"pDUSessionID": psi})
+        ies.append(_ie(IE_PDU_SESSION_RESOURCE_LIST_CXT_REL_REQ, "reject",
+                       "PDUSessionResourceListCxtRelReq", items))
+    ies.append(_ie(IE_CAUSE, "ignore", "Cause", cause))
     return _encode(
         INITIATING,
         "UEContextReleaseRequest",
@@ -504,11 +514,24 @@ def parse_ue_context_release_request(data: bytes) -> UeContextReleaseRequest:
             or not 0 <= ran_ue_ngap_id <= 0xFFFFFFFF):
         raise NgapError("UEContextReleaseRequest RAN-UE-NGAP-ID is invalid")
 
+    session_ids: List[int] = []
+    raw_sessions = by_name.get("PDUSessionResourceListCxtRelReq") or by_id.get(
+        IE_PDU_SESSION_RESOURCE_LIST_CXT_REL_REQ
+    )
+    if isinstance(raw_sessions, list):
+        for item in raw_sessions:
+            if isinstance(item, dict):
+                psi = item.get("pDUSessionID")
+                if isinstance(psi, int) and not isinstance(psi, bool):
+                    session_ids.append(psi)
+
     return UeContextReleaseRequest(
         amf_ue_ngap_id=amf_ue_ngap_id,
         ran_ue_ngap_id=ran_ue_ngap_id,
-        # pycrate does not map the Cause type for this IE; fall back to raw.
-        cause=by_name.get("Cause") or by_id.get(25),
+        # pycrate maps the Cause IE (id 15) by name for this procedure;
+        # fall back to the raw id-15 value if the type name is unmapped.
+        cause=by_name.get("Cause") or by_id.get(IE_CAUSE),
+        pdu_session_ids=tuple(session_ids),
     )
 
 

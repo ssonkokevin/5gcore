@@ -1128,6 +1128,12 @@ def _handle_ue_context_release_request(
         logger.warning("UE context release request could not be parsed: %s", exc)
         return None
     peer = repr(getattr(connection, "peer", None))
+    logger.info(
+        "UEContextReleaseRequest from %s: AMF UE NGAP ID %s, RAN UE NGAP ID %s, "
+        "cause %s, PDU session(s) %s",
+        peer, request.amf_ue_ngap_id, request.ran_ue_ngap_id,
+        request.cause, list(request.pdu_session_ids),
+    )
     with _ue_context_lock:
         key: Optional[tuple[str, int]] = None
         context: Optional[UeContext] = None
@@ -1135,15 +1141,18 @@ def _handle_ue_context_release_request(
             key = (peer, request.ran_ue_ngap_id)
             context = _ue_contexts.get(key)
         if context is None:
+            # Fall back to the AMF UE NGAP ID alone: it is allocated by this
+            # AMF and unique per context, so it stays matchable even if the
+            # SCTP association was re-established (new peer port) between
+            # registration and release.
             for candidate_key, candidate in _ue_contexts.items():
-                if (candidate.peer == peer
-                        and candidate.amf_ue_ngap_id == request.amf_ue_ngap_id):
+                if candidate.amf_ue_ngap_id == request.amf_ue_ngap_id:
                     key, context = candidate_key, candidate
                     break
         if context is None:
             logger.info(
-                "UE context release for unknown RAN UE NGAP ID %s ignored",
-                request.ran_ue_ngap_id,
+                "UE context release for unknown AMF/RAN UE NGAP ID %s/%s ignored",
+                request.amf_ue_ngap_id, request.ran_ue_ngap_id,
             )
             return None
         if context.amf_ue_ngap_id != request.amf_ue_ngap_id:
@@ -1216,7 +1225,7 @@ def handle_n2_pdu(pdu: bytes, connection: wire.Connection) -> Optional[bytes]:
         ):
             return _handle_ue_context_release_request(pdu, connection)
         else:
-            logger.debug(
+            logger.info(
                 "NGAP procedure %s from %s is not implemented",
                 message.name,
                 getattr(connection, "peer", None),

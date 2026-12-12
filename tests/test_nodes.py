@@ -695,6 +695,48 @@ class AMF(unittest.TestCase):
         finally:
             self.mod._ue_contexts.pop((repr(peer), 1), None)
 
+    def test_ue_context_release_matches_by_amf_id_after_reassociation(self):
+        # If the SCTP association was re-established between registration
+        # and release, the peer port changes and the (peer, RAN ID) key
+        # misses; the AMF ID (unique per context) must still match.
+        registered_peer = ("192.0.2.26", 50001)
+        release_peer = ("192.0.2.26", 50002)
+        release_connection = type("TestConnection", (), {"peer": release_peer})()
+        context = replace(
+            self._registered_context(registered_peer),
+            pdu_sessions={
+                1: {"state": "active", "sm_context_ref": "ref-2", "ue_ipv4": "10.60.0.2"}
+            },
+        )
+        self.mod._ue_contexts[(repr(registered_peer), 1)] = context
+        calls = []
+
+        def fake_request_json(method, url, body=None, timeout=None):
+            calls.append((method, url, body))
+            return 200, {"cause": "SUCCESS"}
+
+        try:
+            with mock.patch.object(
+                self.mod, "request_json", side_effect=fake_request_json
+            ):
+                reply = self.mod.handle_n2_pdu(
+                    ngap_codec.ue_context_release_request(
+                        41, 1,
+                        cause=("radioNetwork", "radio-connection-with-ue-lost"),
+                        pdu_session_ids=(1,),
+                    ),
+                    release_connection,
+                )
+                self.assertIsNone(reply)
+                self.assertEqual(len(calls), 1)
+                self.assertTrue(
+                    calls[0][1].endswith(
+                        "/nsmf-pdusession/v1/sm-contexts/ref-2/release")
+                )
+                self.assertNotIn((repr(registered_peer), 1), self.mod._ue_contexts)
+        finally:
+            self.mod._ue_contexts.pop((repr(registered_peer), 1), None)
+
     def test_registration_complete_sends_initial_context_setup(self):
         peer = ("192.0.2.24", 38412)
         connection = type("TestConnection", (), {"peer": peer})()
