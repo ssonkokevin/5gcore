@@ -316,8 +316,8 @@ class SubscriberUpdate(BaseModel):
 
 
 class SubscriberResponse(SubscriberBase):
-    created_at: str
-    updated_at: str
+    created_at: Optional[datetime]
+    updated_at: Optional[datetime]
     
     class Config:
         from_attributes = True
@@ -367,8 +367,8 @@ class EPSSubscriptionBase(BaseModel):
 
 class EPSSubscriptionResponse(EPSSubscriptionBase):
     imsi: str
-    created_at: str
-    updated_at: str
+    created_at: Optional[datetime]
+    updated_at: Optional[datetime]
 
 
 # 5G Subscription Models
@@ -404,8 +404,8 @@ class FiveGSubscriptionBase(BaseModel):
 
 class FiveGSubscriptionResponse(FiveGSubscriptionBase):
     imsi: str
-    created_at: str
-    updated_at: str
+    created_at: Optional[datetime]
+    updated_at: Optional[datetime]
 
 
 # IMS Subscription Models
@@ -429,8 +429,8 @@ class IMSSubscriptionResponse(IMSSubscriptionBase):
     reg_status: str
     reg_expires: int
     contact_list: Optional[Dict] = None
-    created_at: str
-    updated_at: str
+    created_at: Optional[datetime]
+    updated_at: Optional[datetime]
 
 
 # APN Profile Models
@@ -474,8 +474,8 @@ class APNProfileBase(BaseModel):
 class APNProfileResponse(APNProfileBase):
     id: int
     imsi: str
-    created_at: str
-    updated_at: str
+    created_at: Optional[datetime]
+    updated_at: Optional[datetime]
 
 
 # Supplementary Service Models
@@ -507,8 +507,8 @@ class SupplementaryServiceBase(BaseModel):
 class SupplementaryServiceResponse(SupplementaryServiceBase):
     id: int
     imsi: str
-    created_at: str
-    updated_at: str
+    created_at: Optional[datetime]
+    updated_at: Optional[datetime]
 
 
 # Roaming Profile Models
@@ -539,8 +539,8 @@ class RoamingProfileBase(BaseModel):
 class RoamingProfileResponse(RoamingProfileBase):
     id: int
     imsi: str
-    created_at: str
-    updated_at: str
+    created_at: Optional[datetime]
+    updated_at: Optional[datetime]
 
 
 # USSD Routing Models
@@ -561,8 +561,8 @@ class USSDRouteBase(BaseModel):
 
 class USSDRouteResponse(USSDRouteBase):
     id: int
-    created_at: str
-    updated_at: str
+    created_at: Optional[datetime]
+    updated_at: Optional[datetime]
 
 
 # CAMEL Profile Models
@@ -583,8 +583,8 @@ class CamelServiceProfileBase(BaseModel):
 class CamelServiceProfileResponse(CamelServiceProfileBase):
     id: int
     imsi: str
-    created_at: str
-    updated_at: str
+    created_at: Optional[datetime]
+    updated_at: Optional[datetime]
 
 
 # Network Node Models
@@ -611,8 +611,8 @@ class NetworkNodeBase(BaseModel):
 
 class NetworkNodeResponse(NetworkNodeBase):
     id: int
-    created_at: str
-    updated_at: str
+    created_at: Optional[datetime]
+    updated_at: Optional[datetime]
 
 
 # Batch Models
@@ -632,7 +632,7 @@ class BatchStatusResponse(BaseModel):
     successful_records: int
     failed_records: int
     error_log: Optional[Dict] = None
-    created_at: str
+    created_at: Optional[datetime]
     completed_at: Optional[str] = None
 
 
@@ -2567,7 +2567,7 @@ def list_apn_profiles(imsi: str):
 def create_apn_profile(imsi: str, profile: APNProfileBase):
     conn = get_db()
     try:
-        cur = conn.cursor()
+        cur = conn.cursor(dictionary=True)
         cur.execute("SELECT 1 FROM tbl_subscriber WHERE imsi=%s", (imsi,))
         if not cur.fetchone():
             raise HTTPException(status_code=404, detail="Subscriber not found")
@@ -2594,7 +2594,7 @@ def create_apn_profile(imsi: str, profile: APNProfileBase):
 def update_apn_profile(imsi: str, apn: str, profile: APNProfileBase):
     conn = get_db()
     try:
-        cur = conn.cursor()
+        cur = conn.cursor(dictionary=True)
         cur.execute("SELECT 1 FROM tbl_apn_profile WHERE imsi=%s AND apn=%s", (imsi, apn))
         if not cur.fetchone():
             raise HTTPException(status_code=404, detail="APN profile not found")
@@ -2651,7 +2651,7 @@ def list_supplementary_services(imsi: str):
 def create_supplementary_service(imsi: str, service: SupplementaryServiceBase):
     conn = get_db()
     try:
-        cur = conn.cursor()
+        cur = conn.cursor(dictionary=True)
         cur.execute("SELECT 1 FROM tbl_subscriber WHERE imsi=%s", (imsi,))
         if not cur.fetchone():
             raise HTTPException(status_code=404, detail="Subscriber not found")
@@ -2674,7 +2674,7 @@ def create_supplementary_service(imsi: str, service: SupplementaryServiceBase):
 def update_supplementary_service(imsi: str, service_code: str, service: SupplementaryServiceBase):
     conn = get_db()
     try:
-        cur = conn.cursor()
+        cur = conn.cursor(dictionary=True)
         cur.execute("SELECT 1 FROM tbl_supplementary_service WHERE imsi=%s AND service_code=%s", (imsi, service_code))
         if not cur.fetchone():
             raise HTTPException(status_code=404, detail="Supplementary service not found")
@@ -2730,7 +2730,7 @@ def list_roaming_profiles(imsi: str):
 def create_roaming_profile(imsi: str, profile: RoamingProfileBase):
     conn = get_db()
     try:
-        cur = conn.cursor()
+        cur = conn.cursor(dictionary=True)
         cur.execute("SELECT 1 FROM tbl_subscriber WHERE imsi=%s", (imsi,))
         if not cur.fetchone():
             raise HTTPException(status_code=404, detail="Subscriber not found")
@@ -2753,7 +2753,7 @@ def create_roaming_profile(imsi: str, profile: RoamingProfileBase):
 def update_roaming_profile(imsi: str, visited_plmn: str, profile: RoamingProfileBase):
     conn = get_db()
     try:
-        cur = conn.cursor()
+        cur = conn.cursor(dictionary=True)
         cur.execute("SELECT 1 FROM tbl_roaming_profile WHERE imsi=%s AND visited_plmn=%s", (imsi, visited_plmn))
         if not cur.fetchone():
             raise HTTPException(status_code=404, detail="Roaming profile not found")
@@ -2809,7 +2809,7 @@ def list_ussd_routes():
 def create_ussd_route(route: USSDRouteBase):
     conn = get_db()
     try:
-        cur = conn.cursor()
+        cur = conn.cursor(dictionary=True)
         fields = list(route.model_dump().keys())
         values = list(route.model_dump().values())
         placeholders = ", ".join(["%s"] * len(values))
@@ -2842,7 +2842,7 @@ def list_camel_profiles(imsi: str):
 def create_camel_profile(imsi: str, profile: CamelServiceProfileBase):
     conn = get_db()
     try:
-        cur = conn.cursor()
+        cur = conn.cursor(dictionary=True)
         cur.execute("SELECT 1 FROM tbl_subscriber WHERE imsi=%s", (imsi,))
         if not cur.fetchone():
             raise HTTPException(status_code=404, detail="Subscriber not found")
@@ -2888,7 +2888,7 @@ def list_network_nodes(node_type: Optional[str] = Query(None), plmn_id: Optional
 def create_network_node(node: NetworkNodeBase):
     conn = get_db()
     try:
-        cur = conn.cursor()
+        cur = conn.cursor(dictionary=True)
         fields = list(node.model_dump().keys())
         values = list(node.model_dump().values())
         placeholders = ", ".join(["%s"] * len(values))
@@ -3087,7 +3087,7 @@ def list_imsi_ranges():
 def create_imsi_range(range_data: IMSIRangeCreate):
     conn = get_db()
     try:
-        cur = conn.cursor()
+        cur = conn.cursor(dictionary=True)
         
         # Calculate total count
         start_num = int(range_data.imsi_start)
