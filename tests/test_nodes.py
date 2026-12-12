@@ -538,7 +538,7 @@ class AMF(unittest.TestCase):
             return 200, {}
 
         request = nas5g_codec.parse_pdu_session_establishment_request(
-            bytes.fromhex("ee0501c1" "0133" "91" "21" "28020000")
+            bytes.fromhex("ee0501c1" "003f" "91" "21" "28020000")
         )
         try:
             with mock.patch.object(
@@ -632,7 +632,7 @@ class AMF(unittest.TestCase):
         context = self._registered_context(peer)
         self.mod._ue_contexts[(repr(peer), 1)] = context
         request = nas5g_codec.parse_pdu_session_establishment_request(
-            bytes.fromhex("ee0501c1" "0133" "91" "21")
+            bytes.fromhex("ee0501c1" "003f" "91" "21")
         )
         try:
             with mock.patch.object(
@@ -666,7 +666,7 @@ class AMF(unittest.TestCase):
         context = self._registered_context(peer)
         self.mod._ue_contexts[(repr(peer), 1)] = context
         # UERANSIM encodes the inner SM EPD as 0x2E, not spec 0xEE.
-        sm = bytes.fromhex("2e0501c1" "0133" "91" "21" "28020000")
+        sm = bytes.fromhex("2e0501c1" "003f" "91" "21" "28020000")
         plain_transport = (
             bytes([0x7E, 0x00, 0x67, 0x01])
             + len(sm).to_bytes(2, "big")

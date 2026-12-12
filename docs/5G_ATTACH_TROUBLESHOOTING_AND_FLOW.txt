@@ -388,6 +388,11 @@ after commit 0fa75fd):
   0x2E (0b00101110), not the TS 24.501 value 0xEE, so the unwrap
   must accept both EPDs. Symptom: AMF logged "ignoring NAS message
   UL NAS TRANSPORT for registered UE".
+  Second follow-up: the mandatory integrity-protection maximum
+  data rate IE in the Establishment Request is a type-3 IE with two
+  fixed octets and NO length octet. Symptom: AMF logged "invalid
+  NAS PDU: invalid integrity protection maximum data rate length"
+  and failed the context.
 
 Problem 8 — SCTP association drops ~10 s after the last NGAP message:
   corelib/wire.py set a 10-second timeout on accepted sockets, so an

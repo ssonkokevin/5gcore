@@ -315,12 +315,13 @@ class NasSecurityProtection(unittest.TestCase):
 
 class PduSessionSm(unittest.TestCase):
     def test_parses_ueransim_style_establishment_request(self):
-        # 5GSM header (EPD, PSI, PTI, type), mandatory rate LV,
-        # TV PDU session type 0x91, TV SSC mode 0xA1, LV SM capability,
+        # 5GSM header (EPD, PSI, PTI, type), mandatory integrity rate
+        # as a fixed 2-octet type-3 IE (no length octet), TV PDU
+        # session type 0x91, TV SSC mode 0xA1, LV SM capability,
         # LV-E extended protocol configuration options.
         data = bytes.fromhex(
             "ee 05 01 c1"
-            " 01 33"
+            " 00 3f"
             " 91 21"
             " 28 02 0000"
             " 7b 0002 0000"
@@ -330,7 +331,7 @@ class PduSessionSm(unittest.TestCase):
         self.assertEqual(request.pti, 1)
         self.assertEqual(request.pdu_session_type, 1)
         self.assertEqual(request.ssc_mode, 1)
-        self.assertEqual(request.integrity_protection_max_data_rate, b"\x33")
+        self.assertEqual(request.integrity_protection_max_data_rate, b"\x00\x3f")
 
         msg_type, body = nas5g.parse_nas_pdu(data)
         self.assertEqual(msg_type, nas5g.PDU_SESSION_ESTABLISHMENT_REQUEST)
@@ -371,7 +372,7 @@ class PduSessionSm(unittest.TestCase):
         # actually emits (0x2E) must unwrap to the inner request.
         for epd in (nas5g.FIVE_GSM_EPD, nas5g.FIVE_GSM_EPD_UERANSIM):
             with self.subTest(epd=epd):
-                sm = bytes([epd]) + bytes.fromhex("0501c1" "0133" "91" "21" "28020000")
+                sm = bytes([epd]) + bytes.fromhex("0501c1" "003f" "91" "21" "28020000")
                 transport = (
                     bytes([0x7E, 0x00, 0x67, 0x01])
                     + len(sm).to_bytes(2, "big")

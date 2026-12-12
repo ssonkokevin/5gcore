@@ -566,7 +566,7 @@ def parse_pdu_session_establishment_request(data: bytes) -> PduSessionEstablishm
     Header: EPD, PDU session identity octet, PTI octet, message type
     (TS 24.501 §9.1, §8.2.1). Callers unwrap the protected uplink
     message with :func:`unprotect_uplink` first. Body starts with the
-    mandatory integrity-protection maximum data rate LV IE, followed
+    mandatory integrity-protection maximum data rate type-3 IE (2 octets), followed
     by optional TV/TLV IEs (PDU session type 0x9, SSC mode 0xA, ...).
     """
     if len(data) < 6:
@@ -576,11 +576,10 @@ def parse_pdu_session_establishment_request(data: bytes) -> PduSessionEstablishm
     if data[3] != PDU_SESSION_ESTABLISHMENT_REQUEST:
         raise Nas5gError(f"expected PDU Session Establishment Request, got {message_type_name(data[3])}")
     psi, pti = data[1], data[2]
-    rate_len = data[4]
-    if not 1 <= rate_len <= 2 or 5 + rate_len > len(data):
-        raise Nas5gError("invalid integrity protection maximum data rate length")
-    rate = bytes(data[5:5 + rate_len])
-    offset = 5 + rate_len
+    # Mandatory integrity protection maximum data rate is a type-3 IE:
+    # two fixed octets (uplink rate, downlink rate), no length octet.
+    rate = bytes(data[4:6])
+    offset = 6
     pdu_session_type = PDU_SESSION_TYPE_IPV4
     ssc_mode = SSC_MODE_1
     while offset < len(data):
