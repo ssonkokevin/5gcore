@@ -17,6 +17,7 @@ from pfcp_server import PFCPServer
 from gtpu_forward import (
     GTPUForwarder,
     enable_ip_forward,
+    forwarding_rules,
     iptables_best_effort,
     run_best_effort,
 )
@@ -63,14 +64,9 @@ def ensure_network(name, ue_subnet):
     gateway = str(network.network_address + 1)
     run_best_effort(["ip", "addr", "add", f"{gateway}/{network.prefixlen}", "dev", name])
     run_best_effort(["ip", "link", "set", name, "up"])
-    run_best_effort(["ip", "route", "add", str(network), "dev", name])
     enable_ip_forward()
-    iptables_best_effort([
-        "-t", "nat", "-POSTROUTING", "-s", str(network),
-        "!", "-o", name, "-j", "MASQUERADE",
-    ])
-    iptables_best_effort(["-A", "FORWARD", "-i", name, "-j", "ACCEPT"])
-    iptables_best_effort(["-A", "FORWARD", "-o", name, "-j", "ACCEPT"])
+    for rule in forwarding_rules(str(network), name):
+        iptables_best_effort(rule)
 
 
 def gtpu_listener(port, stop, pfcp_server, tun_fd):

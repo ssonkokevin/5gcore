@@ -56,13 +56,27 @@ def run_best_effort(cmd) -> bool:
 
 def enable_ip_forward() -> bool:
     """Set net.ipv4.ip_forward via /proc (no sysctl binary needed)."""
+    path = "/proc/sys/net/ipv4/ip_forward"
     try:
-        with open("/proc/sys/net/ipv4/ip_forward", "w", encoding="utf-8") as f:
+        with open(path, "r", encoding="utf-8") as f:
+            if f.read().strip() == "1":
+                return True
+        with open(path, "w", encoding="utf-8") as f:
             f.write("1\n")
         return True
     except OSError as exc:
         log.warning("could not enable IPv4 forwarding: %s", exc)
         return False
+
+
+def forwarding_rules(ue_subnet: str, tun_name: str):
+    """iptables argument lists to forward/NAT UE-subnet traffic out of N6."""
+    return [
+        ["-t", "nat", "-A", "POSTROUTING", "-s", ue_subnet,
+         "!", "-o", tun_name, "-j", "MASQUERADE"],
+        ["-A", "FORWARD", "-i", tun_name, "-j", "ACCEPT"],
+        ["-A", "FORWARD", "-o", tun_name, "-j", "ACCEPT"],
+    ]
 
 
 def iptables_best_effort(args) -> bool:

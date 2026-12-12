@@ -27,6 +27,7 @@ from upf.src.gtpu_forward import (  # noqa: E402
     decode_gtpu,
     enable_ip_forward,
     encode_gtpu,
+    forwarding_rules,
     iptables_best_effort,
     ipv4_addrs,
     run_best_effort,
@@ -244,6 +245,18 @@ class NetworkSetupRobustnessTests(unittest.TestCase):
         self.assertEqual(calls[0][0], "iptables")
         self.assertEqual(calls[1][0], "iptables-legacy")
         self.assertEqual(calls[1][1:], ["-t", "nat", "-L"])
+
+    def test_forwarding_rules_tokenisation(self):
+        # Regression: "-POSTROUTING" as one token is parsed by iptables
+        # as "-P OSTROUTING" and rejected; it must be "-A","POSTROUTING".
+        rules = forwarding_rules("10.60.0.0/16", "gtpu0")
+        self.assertEqual(
+            rules[0],
+            ["-t", "nat", "-A", "POSTROUTING", "-s", "10.60.0.0/16",
+             "!", "-o", "gtpu0", "-j", "MASQUERADE"],
+        )
+        self.assertEqual(rules[1], ["-A", "FORWARD", "-i", "gtpu0", "-j", "ACCEPT"])
+        self.assertEqual(rules[2], ["-A", "FORWARD", "-o", "gtpu0", "-j", "ACCEPT"])
 
 
 if __name__ == "__main__":
