@@ -31,6 +31,7 @@ PROC_INITIAL_UE_MESSAGE = 15
 PROC_UPLINK_NAS_TRANSPORT = 46
 PROC_PDU_SESSION_RESOURCE_SETUP = 29
 PROC_INITIAL_CONTEXT_SETUP = 14
+PROC_UE_CONTEXT_RELEASE_REQUEST = 42
 
 IE_AMF_UE_NGAP_ID = 10
 IE_AMF_NAME = 1
@@ -84,6 +85,13 @@ class UplinkNASTransport:
     amf_ue_ngap_id: int
     ran_ue_ngap_id: int
     nas_pdu: bytes
+
+
+@dataclass(frozen=True)
+class UeContextReleaseRequest:
+    amf_ue_ngap_id: int
+    ran_ue_ngap_id: Optional[int] = None
+    cause: Any = None
 
 
 @dataclass(frozen=True)
@@ -442,6 +450,65 @@ def parse_uplink_nas_transport(data: bytes) -> UplinkNASTransport:
         amf_ue_ngap_id=amf_ue_ngap_id,
         ran_ue_ngap_id=ran_ue_ngap_id,
         nas_pdu=bytes(nas_pdu),
+    )
+
+
+def ue_context_release_request(
+    amf_ue_ngap_id: int,
+    ran_ue_ngap_id: Optional[int] = None,
+    cause: Tuple[str, str] = ("radioNetwork", "user-inactivity"),
+) -> bytes:
+    """Encode NGAP UEContextReleaseRequest (gNB-initiated release, proc 42)."""
+    _check_id(amf_ue_ngap_id, (1 << 40) - 1, "an AMF UE NGAP ID")
+    if not isinstance(cause, tuple) or len(cause) != 2:
+        raise NgapError("a UE context release cause is a (category, value) pair")
+    ies = [_ie(IE_AMF_UE_NGAP_ID, "reject", "AMF-UE-NGAP-ID", amf_ue_ngap_id)]
+    if ran_ue_ngap_id is not None:
+        _check_id(ran_ue_ngap_id, 0xFFFFFFFF, "a RAN UE NGAP ID")
+        ies.append(_ie(IE_RAN_UE_NGAP_ID, "reject", "RAN-UE-NGAP-ID", ran_ue_ngap_id))
+    ies.append(_ie(25, "ignore", "Cause", cause))
+    return _encode(
+        INITIATING,
+        "UEContextReleaseRequest",
+        ies,
+        procedure=PROC_UE_CONTEXT_RELEASE_REQUEST,
+        criticality="ignore",
+    )
+
+
+def parse_ue_context_release_request(data: bytes) -> UeContextReleaseRequest:
+    """Parse a gNB-initiated UEContextReleaseRequest (TS 38.413, proc 42)."""
+    message = parse(data)
+    if (message.kind, message.procedure, message.name) != (
+        INITIATING,
+        PROC_UE_CONTEXT_RELEASE_REQUEST,
+        "UEContextReleaseRequest",
+    ):
+        raise NgapError("expected an initiating UEContextReleaseRequest")
+
+    by_name: Dict[str, Any] = {}
+    by_id: Dict[int, Any] = {}
+    for ie_id, _, type_name, value in message.ies:
+        if type_name in by_name:
+            raise NgapError(f"UEContextReleaseRequest contains duplicate IE {type_name}")
+        by_name[type_name] = value
+        by_id[ie_id] = value
+
+    amf_ue_ngap_id = by_name.get("AMF-UE-NGAP-ID")
+    if (not isinstance(amf_ue_ngap_id, int) or isinstance(amf_ue_ngap_id, bool)
+            or not 0 <= amf_ue_ngap_id <= (1 << 40) - 1):
+        raise NgapError("UEContextReleaseRequest AMF-UE-NGAP-ID is missing or invalid")
+    ran_ue_ngap_id = by_name.get("RAN-UE-NGAP-ID")
+    if ran_ue_ngap_id is not None and (
+            not isinstance(ran_ue_ngap_id, int) or isinstance(ran_ue_ngap_id, bool)
+            or not 0 <= ran_ue_ngap_id <= 0xFFFFFFFF):
+        raise NgapError("UEContextReleaseRequest RAN-UE-NGAP-ID is invalid")
+
+    return UeContextReleaseRequest(
+        amf_ue_ngap_id=amf_ue_ngap_id,
+        ran_ue_ngap_id=ran_ue_ngap_id,
+        # pycrate does not map the Cause type for this IE; fall back to raw.
+        cause=by_name.get("Cause") or by_id.get(25),
     )
 
 

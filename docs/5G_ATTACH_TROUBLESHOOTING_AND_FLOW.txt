@@ -515,6 +515,26 @@ Problem 13 — second PFCP Session Establishment times out (SMF:
   association for the process lifetime, so a lone UPF restart
   makes establishments fail with REQUEST_REJECTED instead.
 
+Problem 14 — detached UEs leak sessions and IP addresses (no release
+  path): the SMF already had a complete release (PFCP Session Deletion
+  at the UPF, PCF policy delete, IP back to the pool), but the AMF had
+  no NGAP UEContextReleaseRequest (procedure 42) handling at all, so
+  nobody ever called it. A UE that vanished (signal lost, container
+  killed) left its PFCP session in the UPF, its context in the SMF, and
+  its IP address out of the pool forever; only container restarts
+  cleaned up. Fix: ngap.py gains PROC_UE_CONTEXT_RELEASE_REQUEST=42
+  with ue_context_release_request()/parse_ue_context_release_request()
+  (note: pycrate maps proc 42 to this name; 17 is
+  LocationReportingFailureIndication). AMF dispatch now handles it:
+  find the UE context by (peer, RAN ID) or AMF ID, drop it, and POST
+  /nsmf-pdusession/v1/sm-contexts/{ref}/release to the SMF for every
+  PDU session. Tests: NGAP roundtrip, AMF release drops context and
+  calls SMF once (repeat is a no-op), SMF release sends PFCP deletion
+  and frees the IP (second release 404s). VM check: attach, ping, then
+  `docker rm -f ueransim-ue` + watch gNB "signal lost" -> AMF "UE
+  context released" -> SMF "PFCP Session Deletion successful"; a fresh
+  UE re-attaches and should receive the freed address again.
+
 ================================================================================
 SECTION 5 — WHAT IS STILL NOT IMPLEMENTED (FUTURE WORK)
 ================================================================================

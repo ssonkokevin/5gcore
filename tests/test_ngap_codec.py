@@ -225,5 +225,31 @@ class InitialContextSetup(unittest.TestCase):
             ngap.initial_context_setup_request(1, 1 << 32)
 
 
+class UeContextRelease(unittest.TestCase):
+    def test_release_request_roundtrip(self):
+        encoded = ngap.ue_context_release_request(41, 1)
+
+        message = ngap.parse(encoded)
+        self.assertEqual(message.kind, ngap.INITIATING)
+        self.assertEqual(message.procedure, ngap.PROC_UE_CONTEXT_RELEASE_REQUEST)
+        self.assertEqual(message.procedure, 42)
+        self.assertEqual(message.name, "UEContextReleaseRequest")
+
+        parsed = ngap.parse_ue_context_release_request(encoded)
+        self.assertEqual(parsed.amf_ue_ngap_id, 41)
+        self.assertEqual(parsed.ran_ue_ngap_id, 1)
+
+    def test_release_request_without_ran_id(self):
+        parsed = ngap.parse_ue_context_release_request(
+            ngap.ue_context_release_request(41)
+        )
+        self.assertEqual(parsed.amf_ue_ngap_id, 41)
+        self.assertIsNone(parsed.ran_ue_ngap_id)
+
+    def test_release_parser_rejects_other_procedures(self):
+        with self.assertRaises(ngap.NgapError):
+            ngap.parse_ue_context_release_request(NG_SETUP_REQUEST)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

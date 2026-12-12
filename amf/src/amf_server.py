@@ -393,6 +393,30 @@ def _create_sm_context(
     return response
 
 
+def _release_sm_context(sm_context_ref: str) -> bool:
+    """N11: tell the SMF to release an SM context (frees IP + PFCP session)."""
+    try:
+        status, response = request_json(
+            "POST",
+            f"{SMF_URL}/nsmf-pdusession/v1/sm-contexts/{sm_context_ref}/release",
+            {},
+            timeout=SMF_TIMEOUT,
+        )
+    except TransportError as exc:
+        logger.warning(
+            "SMF release for SM context %s unavailable: %s", sm_context_ref, exc
+        )
+        return False
+    if status not in (200, 201, 204):
+        logger.warning(
+            "SMF release for SM context %s returned HTTP %s: %s",
+            sm_context_ref, status, response,
+        )
+        return False
+    logger.info("SMF released SM context %s", sm_context_ref)
+    return True
+
+
 def _handle_pdu_session_establishment(
     context: UeContext,
     request: nas5g_codec.PduSessionEstablishmentRequest,
@@ -1089,6 +1113,61 @@ def _handle_uplink_nas_transport(pdu: bytes, connection: wire.Connection) -> Opt
     return downlink
 
 
+def _handle_ue_context_release_request(
+    pdu: bytes, connection: wire.Connection
+) -> Optional[bytes]:
+    """gNB-initiated release: drop the UE context and release its SM sessions.
+
+    The UEContextReleaseRequest procedure has no response outcome; the
+    AMF cleans up locally and releases each PDU session via N11 so the
+    SMF deletes the PFCP session and returns the UE IP to the pool.
+    """
+    try:
+        request = ngap_codec.parse_ue_context_release_request(pdu)
+    except ngap_codec.NgapError as exc:
+        logger.warning("UE context release request could not be parsed: %s", exc)
+        return None
+    peer = repr(getattr(connection, "peer", None))
+    with _ue_context_lock:
+        key: Optional[tuple[str, int]] = None
+        context: Optional[UeContext] = None
+        if request.ran_ue_ngap_id is not None:
+            key = (peer, request.ran_ue_ngap_id)
+            context = _ue_contexts.get(key)
+        if context is None:
+            for candidate_key, candidate in _ue_contexts.items():
+                if (candidate.peer == peer
+                        and candidate.amf_ue_ngap_id == request.amf_ue_ngap_id):
+                    key, context = candidate_key, candidate
+                    break
+        if context is None:
+            logger.info(
+                "UE context release for unknown RAN UE NGAP ID %s ignored",
+                request.ran_ue_ngap_id,
+            )
+            return None
+        if context.amf_ue_ngap_id != request.amf_ue_ngap_id:
+            logger.warning(
+                "UE context release AMF UE NGAP ID mismatch for RAN UE NGAP ID %s; ignoring",
+                context.ran_ue_ngap_id,
+            )
+            return None
+        assert key is not None
+        del _ue_contexts[key]
+    refs = [
+        session["sm_context_ref"]
+        for session in context.pdu_sessions.values()
+        if isinstance(session.get("sm_context_ref"), str)
+    ]
+    logger.info(
+        "UE context released for RAN UE NGAP ID %s (cause %s); releasing %d SMF session(s)",
+        context.ran_ue_ngap_id, request.cause, len(refs),
+    )
+    for ref in refs:
+        _release_sm_context(ref)
+    return None
+
+
 def handle_n2_pdu(pdu: bytes, connection: wire.Connection) -> Optional[bytes]:
     try:
         message = ngap_codec.parse(pdu)
@@ -1130,6 +1209,12 @@ def handle_n2_pdu(pdu: bytes, connection: wire.Connection) -> Optional[bytes]:
                 getattr(connection, "peer", None),
             )
             return None
+        elif (message.kind, message.procedure, message.name) == (
+            ngap_codec.INITIATING,
+            ngap_codec.PROC_UE_CONTEXT_RELEASE_REQUEST,
+            "UEContextReleaseRequest",
+        ):
+            return _handle_ue_context_release_request(pdu, connection)
         else:
             logger.debug(
                 "NGAP procedure %s from %s is not implemented",

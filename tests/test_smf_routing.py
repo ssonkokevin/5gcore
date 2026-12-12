@@ -397,5 +397,54 @@ class SMFNRFRegistrationTests(unittest.TestCase):
         self.assertNotIn("http://nrf:8080", text)
 
 
+class SMFReleaseTests(unittest.TestCase):
+    """Release path: PFCP session deletion at the UPF + UE IP back to the pool."""
+
+    def _engine(self):
+        engine = object.__new__(SMFEngine)
+        engine.config = {"dnn_configs": {"internet": {"ip_pools": ["default-ipv4"]}}}
+        engine.context_lock = threading.Lock()
+        ctx = SimpleNamespace(
+            upf_ipv4="172.30.0.30",
+            upf_n4_port=8805,
+            pcf_smpolicy_id=None,
+            dnn="internet",
+            ue_ipv4="10.60.0.7",
+            upf_node_id="upf-1",
+            sm_context_status_uri="",
+        )
+        engine.sm_contexts = {"ref-1": ctx}
+        deletions = []
+        released_ips = []
+        released_upfs = []
+        engine.pfcp_client = SimpleNamespace(
+            session_deletion=lambda ip, port, c: deletions.append((ip, port, c)) or True
+        )
+        engine.ip_pools = SimpleNamespace(
+            release=lambda pool, ip: released_ips.append((pool, ip))
+        )
+        engine.upf_selector = SimpleNamespace(
+            release_upf=lambda node_id: released_upfs.append(node_id)
+        )
+        return engine, ctx, deletions, released_ips, released_upfs
+
+    def test_release_deletes_pfcp_session_and_frees_ip(self):
+        engine, ctx, deletions, released_ips, released_upfs = self._engine()
+
+        body, code = engine.release_sm_context("ref-1")
+
+        self.assertEqual(code, 200)
+        self.assertEqual(body["cause"], "SUCCESS")
+        self.assertEqual(deletions, [("172.30.0.30", 8805, ctx)])
+        self.assertEqual(released_ips, [("default-ipv4", "10.60.0.7")])
+        self.assertEqual(released_upfs, ["upf-1"])
+        self.assertNotIn("ref-1", engine.sm_contexts)
+
+        # Releasing again reports the unknown context.
+        _body, code = engine.release_sm_context("ref-1")
+        self.assertEqual(code, 404)
+        self.assertEqual(len(deletions), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

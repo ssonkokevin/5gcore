@@ -656,6 +656,45 @@ class AMF(unittest.TestCase):
         finally:
             self.mod._ue_contexts.pop((repr(peer), 1), None)
 
+    def test_ue_context_release_releases_smf_sessions_and_drops_context(self):
+        peer = ("192.0.2.26", 38412)
+        connection = type("TestConnection", (), {"peer": peer})()
+        context = replace(
+            self._registered_context(peer),
+            pdu_sessions={
+                5: {"state": "active", "sm_context_ref": "ref-1", "ue_ipv4": "10.60.0.7"}
+            },
+        )
+        self.mod._ue_contexts[(repr(peer), 1)] = context
+        calls = []
+
+        def fake_request_json(method, url, body=None, timeout=None):
+            calls.append((method, url, body))
+            return 200, {"cause": "SUCCESS"}
+
+        try:
+            with mock.patch.object(
+                self.mod, "request_json", side_effect=fake_request_json
+            ):
+                reply = self.mod.handle_n2_pdu(
+                    ngap_codec.ue_context_release_request(41, 1), connection
+                )
+                self.assertIsNone(reply)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0][0], "POST")
+                self.assertTrue(
+                    calls[0][1].endswith("/nsmf-pdusession/v1/sm-contexts/ref-1/release")
+                )
+                self.assertNotIn((repr(peer), 1), self.mod._ue_contexts)
+
+                # A repeat release for the now-unknown context is a no-op.
+                self.mod.handle_n2_pdu(
+                    ngap_codec.ue_context_release_request(41, 1), connection
+                )
+                self.assertEqual(len(calls), 1)
+        finally:
+            self.mod._ue_contexts.pop((repr(peer), 1), None)
+
     def test_registration_complete_sends_initial_context_setup(self):
         peer = ("192.0.2.24", 38412)
         connection = type("TestConnection", (), {"peer": peer})()
