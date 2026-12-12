@@ -464,6 +464,18 @@ to Access with Outer Header Creation (gNB IPv4/TEID from the SMF
 modify) -> GTP-U encapsulation. Echo Requests are answered. QER
 rate enforcement is not implemented (lab). Session deletion stops
 forwarding immediately because lookups hit the live table.
+VM follow-ups found during verification: the UPF image has no
+`sysctl` binary (enable forwarding via /proc instead, and never let
+a missing helper binary crash startup); net.ipv4.ip_forward is
+read-only in the container unless set as a netns sysctl at creation
+(compose `sysctls:` on custom-upf); the nft iptables backend can
+reject nat rules where the legacy backend works (try both). The
+TUN device gtpu0 lives only inside the UPF container netns — no VM
+host routes change. UE breakout path: gtpu0 -> container eth0 ->
+Docker host NAT -> VM ens18 -> upstream gateway. custom-upf gets
+the static core-net IP 172.30.0.30 (UPF_CORE_IP), matching
+upf_topology.json, instead of a dynamic address the SMF cannot
+dial reliably.
 
 ================================================================================
 SECTION 5 — WHAT IS STILL NOT IMPLEMENTED (FUTURE WORK)

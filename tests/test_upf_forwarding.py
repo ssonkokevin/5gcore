@@ -20,12 +20,14 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from smf.src.smf_server import PFCPClient  # noqa: E402
+from upf.src import gtpu_forward  # noqa: E402
 from upf.src.gtpu_forward import (  # noqa: E402
     GTPUForwarder,
     GtpuError,
     decode_gtpu,
     enable_ip_forward,
     encode_gtpu,
+    iptables_best_effort,
     ipv4_addrs,
     run_best_effort,
 )
@@ -225,6 +227,23 @@ class NetworkSetupRobustnessTests(unittest.TestCase):
 
     def test_enable_ip_forward_never_raises(self):
         self.assertIsInstance(enable_ip_forward(), bool)
+
+    def test_iptables_falls_back_to_legacy(self):
+        calls = []
+
+        def fake_run(cmd):
+            calls.append(cmd)
+            return cmd[0] == "iptables-legacy"
+
+        original = gtpu_forward.run_best_effort
+        gtpu_forward.run_best_effort = fake_run
+        try:
+            self.assertTrue(iptables_best_effort(["-t", "nat", "-L"]))
+        finally:
+            gtpu_forward.run_best_effort = original
+        self.assertEqual(calls[0][0], "iptables")
+        self.assertEqual(calls[1][0], "iptables-legacy")
+        self.assertEqual(calls[1][1:], ["-t", "nat", "-L"])
 
 
 if __name__ == "__main__":

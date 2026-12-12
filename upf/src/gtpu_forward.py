@@ -65,6 +65,17 @@ def enable_ip_forward() -> bool:
         return False
 
 
+def iptables_best_effort(args) -> bool:
+    """Apply an iptables rule, falling back from nft to legacy backend.
+
+    Some container/host kernel combos reject nat-table rules via the
+    nft backend; the legacy backend then works. Either success is fine.
+    """
+    if run_best_effort(["iptables"] + list(args)):
+        return True
+    return run_best_effort(["iptables-legacy"] + list(args))
+
+
 class GtpuError(ValueError):
     """Malformed or unsupported GTP-U / inner packet."""
 

@@ -14,7 +14,12 @@ except ImportError:  # non-Linux dev host: TUN unavailable, PFCP still runs
 
 from pfcp_server import PFCPServer
 
-from gtpu_forward import GTPUForwarder, enable_ip_forward, run_best_effort
+from gtpu_forward import (
+    GTPUForwarder,
+    enable_ip_forward,
+    iptables_best_effort,
+    run_best_effort,
+)
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO"),
@@ -60,12 +65,12 @@ def ensure_network(name, ue_subnet):
     run_best_effort(["ip", "link", "set", name, "up"])
     run_best_effort(["ip", "route", "add", str(network), "dev", name])
     enable_ip_forward()
-    run_best_effort([
-        "iptables", "-t", "nat", "-POSTROUTING", "-s", str(network),
+    iptables_best_effort([
+        "-t", "nat", "-POSTROUTING", "-s", str(network),
         "!", "-o", name, "-j", "MASQUERADE",
     ])
-    run_best_effort(["iptables", "-A", "FORWARD", "-i", name, "-j", "ACCEPT"])
-    run_best_effort(["iptables", "-A", "FORWARD", "-o", name, "-j", "ACCEPT"])
+    iptables_best_effort(["-A", "FORWARD", "-i", name, "-j", "ACCEPT"])
+    iptables_best_effort(["-A", "FORWARD", "-o", name, "-j", "ACCEPT"])
 
 
 def gtpu_listener(port, stop, pfcp_server, tun_fd):
