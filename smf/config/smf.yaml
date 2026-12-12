@@ -8,7 +8,7 @@ smf:
     cert_file: "/app/certs/smf.crt"
     key_file: "/app/certs/smf.key"
   nrf:
-    endpoint: "http://nrf:8080"
+    endpoint: "http://custom-nrf:8000"
     registration_interval: 30
   udm:
     endpoint: "http://custom-udm:8080"

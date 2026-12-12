@@ -1081,7 +1081,9 @@ class SMFEngine:
         self._register_with_nrf()
     
     def _register_with_nrf(self):
-        nrf_endpoint = self.config.get("nrf", {}).get("endpoint", "http://nrf:8080")
+        nrf_endpoint = _endpoint_url(
+            self.config, "nrf", "NRF_ADDR", "NRF_PORT", "custom-nrf", 8000
+        )
         try:
             resp = requests.put(
                 f"{nrf_endpoint}/nnrf-nfm/v1/nf-instances/smf-instance",

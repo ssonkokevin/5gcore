@@ -357,5 +357,45 @@ class SMFSubscriptionDataTests(unittest.TestCase):
         self.assertEqual(data["subsDefQos"]["5qi"], 9)
 
 
+class SMFNRFRegistrationTests(unittest.TestCase):
+    """NRF registration endpoint: NRF_ADDR/NRF_PORT env wins (custom-nrf)."""
+
+    def _engine(self, config):
+        engine = object.__new__(SMFEngine)
+        engine.config = config
+        return engine
+
+    def _register_url(self, engine, env):
+        captured = {}
+
+        def fake_put(url, json=None, timeout=None):
+            captured["url"] = url
+            return SimpleNamespace(status_code=201)
+
+        fake_requests = SimpleNamespace(put=fake_put)
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(smf_module, "requests", fake_requests):
+            engine._register_with_nrf()
+        return captured["url"]
+
+    def test_env_endpoint_wins_over_stale_config_endpoint(self):
+        engine = self._engine({"nrf": {"endpoint": "http://nrf:8080"}})
+        url = self._register_url(engine, {"NRF_ADDR": "custom-nrf", "NRF_PORT": "8000"})
+        self.assertEqual(
+            url, "http://custom-nrf:8000/nnrf-nfm/v1/nf-instances/smf-instance"
+        )
+
+    def test_default_endpoint_is_custom_nrf(self):
+        url = self._register_url(self._engine({}), {})
+        self.assertEqual(
+            url, "http://custom-nrf:8000/nnrf-nfm/v1/nf-instances/smf-instance"
+        )
+
+    def test_smf_yaml_points_at_custom_nrf(self):
+        text = (ROOT / "smf" / "config" / "smf.yaml").read_text(encoding="utf-8")
+        self.assertIn('endpoint: "http://custom-nrf:8000"', text)
+        self.assertNotIn("http://nrf:8080", text)
+
+
 if __name__ == "__main__":
     unittest.main()
