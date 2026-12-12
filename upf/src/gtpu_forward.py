@@ -21,6 +21,7 @@ must exist); rate enforcement is out of scope for the lab.
 import ipaddress
 import logging
 import struct
+import subprocess
 from dataclasses import dataclass
 from typing import Callable, Optional, Tuple
 
@@ -38,6 +39,30 @@ INTERFACE_CORE = 1
 
 ACTION_DROP = 0x01
 ACTION_FORW = 0x02
+
+
+def run_best_effort(cmd) -> bool:
+    """Run a network-setup command; missing binaries/failures only warn."""
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True)
+    except OSError as exc:
+        log.warning("%s unavailable: %s", cmd[0], exc)
+        return False
+    if result.returncode != 0:
+        log.warning("%s failed: %s", " ".join(cmd), result.stderr.strip())
+        return False
+    return True
+
+
+def enable_ip_forward() -> bool:
+    """Set net.ipv4.ip_forward via /proc (no sysctl binary needed)."""
+    try:
+        with open("/proc/sys/net/ipv4/ip_forward", "w", encoding="utf-8") as f:
+            f.write("1\n")
+        return True
+    except OSError as exc:
+        log.warning("could not enable IPv4 forwarding: %s", exc)
+        return False
 
 
 class GtpuError(ValueError):

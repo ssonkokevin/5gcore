@@ -24,8 +24,10 @@ from upf.src.gtpu_forward import (  # noqa: E402
     GTPUForwarder,
     GtpuError,
     decode_gtpu,
+    enable_ip_forward,
     encode_gtpu,
     ipv4_addrs,
+    run_best_effort,
 )
 from upf.src.pfcp_server import PFCPServer  # noqa: E402
 
@@ -210,6 +212,19 @@ class GtpuCodecTests(unittest.TestCase):
             decode_gtpu(b"\x30\xff")
         with self.assertRaises(GtpuError):
             decode_gtpu(b"\xff\xff\x00\x00\x00\x00\x00\x00")
+
+
+class NetworkSetupRobustnessTests(unittest.TestCase):
+    def test_run_best_effort_missing_binary_does_not_raise(self):
+        # Regression: the UPF image has no sysctl binary; a missing
+        # helper must warn, never crash UPF startup.
+        self.assertFalse(run_best_effort(["definitely-missing-binary-upf-test"]))
+
+    def test_run_best_effort_success(self):
+        self.assertTrue(run_best_effort([sys.executable, "-c", "pass"]))
+
+    def test_enable_ip_forward_never_raises(self):
+        self.assertIsInstance(enable_ip_forward(), bool)
 
 
 if __name__ == "__main__":

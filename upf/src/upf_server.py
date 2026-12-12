@@ -5,7 +5,6 @@ import select
 import signal
 import socket
 import struct
-import subprocess
 import threading
 
 try:
@@ -15,7 +14,7 @@ except ImportError:  # non-Linux dev host: TUN unavailable, PFCP still runs
 
 from pfcp_server import PFCPServer
 
-from gtpu_forward import GTPUForwarder
+from gtpu_forward import GTPUForwarder, enable_ip_forward, run_best_effort
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO"),
@@ -51,29 +50,22 @@ def open_tun(name):
         return None
 
 
-def _run(cmd):
-    result = subprocess.run(cmd, capture_output=True, text=True)
-    if result.returncode != 0:
-        log.warning("%s failed: %s", " ".join(cmd), result.stderr.strip())
-    return result.returncode == 0
-
-
 def ensure_network(name, ue_subnet):
     """Address/route the TUN and NAT UE-subnet traffic out of N6 (best effort)."""
     import ipaddress
 
     network = ipaddress.IPv4Network(ue_subnet)
     gateway = str(network.network_address + 1)
-    _run(["ip", "addr", "add", f"{gateway}/{network.prefixlen}", "dev", name])
-    _run(["ip", "link", "set", name, "up"])
-    _run(["ip", "route", "add", str(network), "dev", name])
-    _run(["sysctl", "-w", "net.ipv4.ip_forward=1"])
-    _run([
+    run_best_effort(["ip", "addr", "add", f"{gateway}/{network.prefixlen}", "dev", name])
+    run_best_effort(["ip", "link", "set", name, "up"])
+    run_best_effort(["ip", "route", "add", str(network), "dev", name])
+    enable_ip_forward()
+    run_best_effort([
         "iptables", "-t", "nat", "-POSTROUTING", "-s", str(network),
         "!", "-o", name, "-j", "MASQUERADE",
     ])
-    _run(["iptables", "-A", "FORWARD", "-i", name, "-j", "ACCEPT"])
-    _run(["iptables", "-A", "FORWARD", "-o", name, "-j", "ACCEPT"])
+    run_best_effort(["iptables", "-A", "FORWARD", "-i", name, "-j", "ACCEPT"])
+    run_best_effort(["iptables", "-A", "FORWARD", "-o", name, "-j", "ACCEPT"])
 
 
 def gtpu_listener(port, stop, pfcp_server, tun_fd):
