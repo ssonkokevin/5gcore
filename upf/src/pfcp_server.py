@@ -297,7 +297,7 @@ class PFCPServer:
             if self._next_teid == 0:
                 self._next_teid = 1
             if all(
-                pdr.get("local_fteid", {}).get("teid") != candidate
+                (pdr.get("local_fteid") or {}).get("teid") != candidate
                 for session in self.sessions.values()
                 for pdr in session.pdrs.values()
             ):

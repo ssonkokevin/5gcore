@@ -495,6 +495,26 @@ Problem 12 — PFCP Session Establishment timeout after fresh SMF
   succeeds). If it recurs, `docker logs core-custom-upf` around
   the failure now shows the traceback instead of a dead listener.
 
+Problem 13 — second PFCP Session Establishment times out (SMF:
+  "PFCP Session Establishment failed: timed out", AMF sends 5GSM
+  Reject cause 111, UE aborts parsing the Reject): the first PFCP
+  session after UPF start always worked; every later one timed
+  out after 5 s with no response at all. Root cause:
+  _allocate_teid scanned existing sessions with
+  `pdr.get("local_fteid", {}).get("teid")`, but the first
+  session's DL PDR stores local_fteid=None (no F-TEID IE) and
+  dict.get(key, default) returns the stored None, so .get()
+  raised AttributeError on the second establishment. The
+  Problem 12 guard logged the traceback and kept the listener
+  alive, but no response was sent. Fix: use
+  `(pdr.get("local_fteid") or {})` (as lookup_by_teid already
+  did). Regression test:
+  test_second_establishment_after_first_succeeds. Deploy note:
+  recreate BOTH custom-upf and custom-smf -- a restarted UPF has
+  an empty association table while the SMF caches its PFCP
+  association for the process lifetime, so a lone UPF restart
+  makes establishments fail with REQUEST_REJECTED instead.
+
 ================================================================================
 SECTION 5 — WHAT IS STILL NOT IMPLEMENTED (FUTURE WORK)
 ================================================================================

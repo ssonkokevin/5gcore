@@ -124,6 +124,43 @@ class UPFPFCPIntegrationTests(unittest.TestCase):
         self.assertEqual(retry_response, first_response)
         self.assertEqual(len(self.server.sessions), 1)
 
+    def test_second_establishment_after_first_succeeds(self):
+        # Regression: the first session's DL PDR has local_fteid=None; TEID
+        # allocation for a second session must not trip over it.
+        def fresh_context(cp_f_seid, ue_ipv4):
+            return SimpleNamespace(
+                cp_f_seid=cp_f_seid,
+                up_f_seid=0,
+                qos_flows=[],
+                ue_ipv4=ue_ipv4,
+                dnn="internet",
+                pdr_counter=1,
+                far_counter=1,
+                qer_counter=1,
+                urr_counter=1,
+                session_ambr={"uplink": "1000000", "downlink": "2000000"},
+                charging_id=None,
+            )
+
+        first, _ = self.client.session_establishment(
+            "192.0.2.20", 8805, fresh_context(0x1111, "10.60.0.2")
+        )
+        self.assertTrue(first)
+
+        second, _ = self.client.session_establishment(
+            "192.0.2.20", 8805, fresh_context(0x2222, "10.60.0.3")
+        )
+        self.assertTrue(second)
+        self.assertEqual(len(self.server.sessions), 2)
+
+        teids = {
+            pdr["local_fteid"]["teid"]
+            for session in self.server.sessions.values()
+            for pdr in session.pdrs.values()
+            if pdr.get("local_fteid")
+        }
+        self.assertEqual(len(teids), 2)
+
     def test_malformed_rule_is_rejected_without_creating_session(self):
         cp_seid = 0x0102030405060708
         payload = (
