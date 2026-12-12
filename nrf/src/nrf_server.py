@@ -33,6 +33,12 @@ logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
     format="%(asctime)s %(levelname)s %(name)s %(message)s",
 )
+try:
+    from corelib.logging_utils import apply_dual_time
+
+    apply_dual_time()
+except ImportError:
+    pass
 log = logging.getLogger("nrf")
 
 REDIS_HOST = os.getenv("REDIS_HOST", "redis")

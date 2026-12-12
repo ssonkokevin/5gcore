@@ -37,6 +37,12 @@ for _path in (_APP_DIR, _SRC_DIR):
 from corelib.milenage import CryptoUnavailable, Milenage  # noqa: E402
 
 logging.basicConfig(level=getattr(logging, os.getenv("LOG_LEVEL", "INFO")))
+try:
+    from corelib.logging_utils import apply_dual_time
+
+    apply_dual_time()
+except ImportError:
+    pass
 logger = logging.getLogger("map-sccp")
 
 # ============================================================================

@@ -21,6 +21,12 @@ import time
 from typing import Optional, Dict, List, Tuple
 
 logging.basicConfig(level=getattr(logging, os.getenv("LOG_LEVEL", "INFO")))
+try:
+    from corelib.logging_utils import apply_dual_time
+
+    apply_dual_time()
+except ImportError:
+    pass
 logger = logging.getLogger("ocs-gy")
 
 # ============================================================================

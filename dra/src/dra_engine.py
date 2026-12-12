@@ -22,6 +22,12 @@ from pydantic import BaseModel, Field
 
 logger = logging.getLogger("dra")
 logging.basicConfig(level=getattr(logging, os.getenv("LOG_LEVEL", "INFO")))
+try:
+    from corelib.logging_utils import apply_dual_time
+
+    apply_dual_time()
+except ImportError:
+    pass
 
 
 # ---------------------------------------------------------------------------

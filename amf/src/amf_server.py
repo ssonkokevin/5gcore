@@ -63,6 +63,12 @@ logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
     format="%(asctime)s %(name)s %(levelname)s %(message)s",
 )
+try:
+    from corelib.logging_utils import apply_dual_time
+
+    apply_dual_time()
+except ImportError:
+    pass
 logger = logging.getLogger("amf")
 
 HOST = os.getenv("AMF_HOST", "0.0.0.0")

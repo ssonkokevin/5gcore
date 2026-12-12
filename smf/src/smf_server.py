@@ -42,6 +42,12 @@ logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO"),
     format="%(asctime)s %(levelname)s %(name)s %(message)s",
 )
+try:
+    from corelib.logging_utils import apply_dual_time
+
+    apply_dual_time()
+except ImportError:
+    pass
 log = logging.getLogger("smf")
 
 CONFIG_PATH = os.getenv("SMF_CONFIG", "/app/config/smf.yaml")

@@ -302,6 +302,12 @@ def main() -> None:
         level=os.getenv("LOG_LEVEL", "INFO").upper(),
         format="%(asctime)s %(name)s %(levelname)s %(message)s",
     )
+    try:
+        from corelib.logging_utils import apply_dual_time
+
+        apply_dual_time()
+    except ImportError:
+        pass
     mcc = os.getenv("LAB_ENB_MCC", "001")
     mnc = os.getenv("LAB_ENB_MNC", "01")
     cell = int(os.getenv("LAB_ENB_CELL", hex(DEFAULT_CELL)), 0)
