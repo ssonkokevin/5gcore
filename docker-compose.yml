@@ -620,6 +620,10 @@ services:
       - PFCP_PORT=8805
       - NRF_ADDR=custom-nrf
       - NRF_PORT=8000
+      - UDM_ADDR=custom-udm
+      - UDM_PORT=8080
+      - PCF_ADDR=custom-pcf
+      - PCF_PORT=7777
       - LOG_LEVEL=${LOG_LEVEL:-info}
     volumes:
       - ./smf/config:/app/config:ro

@@ -22,7 +22,7 @@ from datetime import datetime, timedelta
 from enum import Enum
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 import requests
 import yaml
@@ -47,6 +47,29 @@ log = logging.getLogger("smf")
 CONFIG_PATH = os.getenv("SMF_CONFIG", "/app/config/smf.yaml")
 UPF_TOPOLOGY_PATH = os.getenv("SMF_UPF_TOPOLOGY", "/app/config/upf_topology.json")
 PFCP_NODE_ID = os.getenv("SMF_PFCP_NODE_ID", "smf.core.local")
+
+
+def _segment_route(path: str, collection: str) -> Tuple[Optional[str], Optional[str]]:
+    """Return (ref, action) for .../{collection}/{ref}/{action} paths."""
+    segments = [unquote(s) for s in urlparse(path).path.split("/") if s]
+    if collection not in segments:
+        return None, None
+    idx = segments.index(collection)
+    ref = segments[idx + 1] if len(segments) > idx + 1 else None
+    action = segments[idx + 2] if len(segments) > idx + 2 else None
+    return ref, action
+
+
+def _endpoint_url(config: Dict, section: str, addr_env: str, port_env: str,
+                  default_host: str, default_port: int) -> str:
+    """Resolve a peer NF endpoint: env override wins, then config, then lab default."""
+    if os.getenv(addr_env):
+        return f"http://{os.getenv(addr_env)}:{os.getenv(port_env, str(default_port))}"
+    endpoint = (config.get(section, {}) or {}).get("endpoint")
+    if endpoint:
+        return endpoint.rstrip("/")
+    return f"http://{default_host}:{default_port}"
+
 
 class RequestType(Enum):
     INITIAL_REQUEST = "INITIAL_REQUEST"
@@ -1096,6 +1119,11 @@ class SMFEngine:
             ctx.charging_characteristics = subs_data.get("chargingCharacteristics", "1")
             ctx.pdu_session_type = PduSessionType(subs_data.get("allowedPduSessionTypes", ["IPv4"])[0])
             ctx.ssc_mode = SscMode(subs_data.get("allowedSscModes", [1])[0])
+        else:
+            log.warning(
+                "SM context %s: no UDM subscription data for %s, using default QoS/AMBR",
+                sm_context_ref, supi,
+            )
         
         # Select UPF
         upf = self.upf_selector.select_upf(dnn, s_nssai, ctx.ue_location)
@@ -1136,6 +1164,11 @@ class SMFEngine:
             ctx.pcc_rules = pcf_resp.get("pccRules", {})
             # Apply QoS from policy
             self._apply_policy_qos(ctx, pcf_resp)
+        else:
+            log.warning(
+                "SM context %s: no PCF policy created, using default QoS flows",
+                sm_context_ref,
+            )
         
         # Create QoS flows
         self._create_qos_flows(ctx)
@@ -1162,21 +1195,27 @@ class SMFEngine:
         return response, 201, headers
     
     def _get_subscription_data(self, supi: str, dnn: str, s_nssai: Dict) -> Optional[Dict]:
-        udm_endpoint = self.config.get("udm", {}).get("endpoint", "http://udm:8080")
+        udm_endpoint = _endpoint_url(self.config, "udm", "UDM_ADDR", "UDM_PORT", "custom-udm", 8080)
         try:
             resp = requests.get(
-                f"{udm_endpoint}/nudm-sdm/v1/{supi}/sm-data",
+                f"{udm_endpoint}/nudm-sdm/v2/{supi}/sm-data",
                 params={"dnn": dnn, "snssai": json.dumps(s_nssai)},
                 timeout=5,
             )
             if resp.status_code == 200:
                 return resp.json()
+            log.warning(
+                "UDM sm-data lookup for %s at %s returned HTTP %s, using defaults",
+                supi, udm_endpoint, resp.status_code,
+            )
         except Exception as e:
-            log.warning("Failed to get subscription data from UDM: %s", e)
+            log.warning("Failed to get subscription data from UDM at %s: %s, using defaults", udm_endpoint, e)
         return None
     
     def _create_pcf_policy(self, ctx: SmContext) -> Optional[Dict]:
-        pcf_endpoint = self.config.get("pcf", {}).get("endpoint", "http://pcf:7777")
+        pcf_endpoint = _endpoint_url(self.config, "pcf", "PCF_ADDR", "PCF_PORT", "custom-pcf", 7777)
+        smf_addr = os.getenv("SMF_ADDR", "custom-smf")
+        smf_port = os.getenv("SMF_PORT", "7777")
         try:
             resp = requests.post(
                 f"{pcf_endpoint}/npcf-smpolicycontrol/v1/sm-policies",
@@ -1207,15 +1246,19 @@ class SMFEngine:
                     "chargingCharacteristics": ctx.charging_characteristics,
                     "online": False,
                     "offline": True,
-                    "notificationUri": f"http://smf:7777/npcf-smpolicycontrol/v1/sm-policies/{{smPolicyId}}/notify",
+                    "notificationUri": f"http://{smf_addr}:{smf_port}/npcf-smpolicycontrol/v1/sm-policies/{{smPolicyId}}/notify",
                     "suppFeat": self.config.get("supported_features", "ffff"),
                 },
                 timeout=10,
             )
             if resp.status_code in (200, 201):
                 return resp.json()
+            log.warning(
+                "PCF sm-policy creation at %s returned HTTP %s, using defaults",
+                pcf_endpoint, resp.status_code,
+            )
         except Exception as e:
-            log.warning("Failed to create PCF policy: %s", e)
+            log.warning("Failed to create PCF policy at %s: %s, using defaults", pcf_endpoint, e)
         return None
     
     def _apply_policy_qos(self, ctx: SmContext, policy: Dict):
@@ -1334,7 +1377,7 @@ class SMFEngine:
         
         # Delete PCF policy
         if ctx.pcf_smpolicy_id:
-            pcf_endpoint = self.config.get("pcf", {}).get("endpoint", "http://pcf:7777")
+            pcf_endpoint = _endpoint_url(self.config, "pcf", "PCF_ADDR", "PCF_PORT", "custom-pcf", 7777)
             try:
                 requests.delete(
                     f"{pcf_endpoint}/npcf-smpolicycontrol/v1/sm-policies/{ctx.pcf_smpolicy_id}",
@@ -1413,88 +1456,98 @@ class SMFHandler(BaseHTTPRequestHandler):
             return json.loads(self.rfile.read(content_length).decode("utf-8"))
         return {}
 
+    @staticmethod
+    def _context_summary(ctx) -> Dict:
+        return {
+            "smContextRef": getattr(ctx, "sm_context_ref", None),
+            "supi": getattr(ctx, "supi", None),
+            "pduSessionId": getattr(ctx, "pdu_session_id", None),
+            "dnn": getattr(ctx, "dnn", None),
+            "ipv4Address": getattr(ctx, "ue_ipv4", None),
+            "upCnxState": getattr(getattr(ctx, "up_cnx_state", None), "value", None),
+        }
+
     def do_GET(self):
         if self.path in ("/health", "/healthz"):
             self._send(200, {"status": "ok", "nf": "smf", "contexts": len(self.engine.sm_contexts)})
             return
-        
-        if self.path.startswith("/nsmf-pdusession/v1/sm-contexts"):
-            parts = self.path.split("/")
-            if len(parts) > 5 and parts[5]:
-                sm_context_ref = parts[5]
-                if "/retrieve" in self.path:
-                    ctx = self.engine.get_sm_context(sm_context_ref)
-                    if ctx:
-                        self._send(200, {"context": "retrieved"})
-                    else:
-                        self._send(404, {"cause": "CONTEXT_NOT_FOUND"})
-                else:
-                    ctx = self.engine.get_sm_context(sm_context_ref)
-                    if ctx:
-                        self._send(200, {"context": "found"})
-                    else:
-                        self._send(404, {"cause": "CONTEXT_NOT_FOUND"})
+
+        ref, action = _segment_route(self.path, "sm-contexts")
+        if ref is not None:
+            ctx = self.engine.get_sm_context(ref)
+            if ctx is None:
+                self._send(404, {"cause": "CONTEXT_NOT_FOUND"})
+            elif action in (None, "retrieve"):
+                self._send(200, self._context_summary(ctx))
             else:
-                self._send(200, {"contexts": list(self.engine.sm_contexts.keys())})
+                self._send(404, {"cause": "NOT_FOUND"})
             return
-        
+        if "sm-contexts" in [unquote(s) for s in urlparse(self.path).path.split("/") if s]:
+            self._send(200, {"contexts": list(self.engine.sm_contexts.keys())})
+            return
+
         self._send(404, {"cause": "NOT_FOUND"})
 
     def do_POST(self):
-        if self.path == "/nsmf-pdusession/v1/sm-contexts":
+        ref, action = _segment_route(self.path, "sm-contexts")
+        if ref is None and action is None:
             body = self._parse_json_body()
             response, code, headers = self.engine.create_sm_context(body)
             self._send(code, response, headers)
             return
-        
-        parts = self.path.split("/")
-        if len(parts) >= 6 and parts[5]:
-            sm_context_ref = parts[5]
+
+        if ref is not None:
             body = self._parse_json_body()
-            
-            if "/modify" in self.path or "/update" in self.path:
-                response, code = self.engine.update_sm_context(sm_context_ref, body)
+            if action in ("modify", "update"):
+                response, code = self.engine.update_sm_context(ref, body)
                 self._send(code, response)
-            elif "/release" in self.path:
-                response, code = self.engine.release_sm_context(sm_context_ref)
+            elif action == "release":
+                response, code = self.engine.release_sm_context(ref)
                 self._send(code, response)
-            elif "/retrieve" in self.path:
-                response, code = self.engine.get_sm_context(sm_context_ref), 200
-                self._send(code, response or {"cause": "CONTEXT_NOT_FOUND"})
-            elif "/send-mo-data" in self.path:
-                response, code = self.engine.send_mo_data(sm_context_ref, body)
-                self._send(code, response)
-            elif "/status-notify" in self.path:
-                response, code = self.engine.notify_status(sm_context_ref, body)
-                self._send(code, response)
+            elif action == "retrieve":
+                ctx = self.engine.get_sm_context(ref)
+                if ctx is None:
+                    self._send(404, {"cause": "CONTEXT_NOT_FOUND"})
+                else:
+                    self._send(200, self._context_summary(ctx))
+            elif action == "send-mo-data":
+                if self.engine.get_sm_context(ref) is None:
+                    self._send(404, {"cause": "CONTEXT_NOT_FOUND"})
+                else:
+                    response, code = self.engine.send_mo_data(ref, body)
+                    self._send(code, response)
+            elif action == "status-notify":
+                if self.engine.get_sm_context(ref) is None:
+                    self._send(404, {"cause": "CONTEXT_NOT_FOUND"})
+                else:
+                    response, code = self.engine.notify_status(ref, body)
+                    self._send(code, response)
             else:
                 self._send(404, {"cause": "NOT_FOUND"})
             return
-        
-        if self.path == "/nsmf-pdusession/v1/pdu-sessions":
+
+        pdu_ref, pdu_action = _segment_route(self.path, "pdu-sessions")
+        if pdu_ref is None and pdu_action is None:
             body = self._parse_json_body()
             response, code = self.engine.create_pdu_session(body)
             self._send(code, response)
             return
-        
-        if self.path.startswith("/nsmf-pdusession/v1/pdu-sessions/"):
-            parts = self.path.split("/")
-            if len(parts) >= 7 and parts[6]:
-                pdu_session_ref = parts[6]
-                body = self._parse_json_body()
-                if "/modify" in self.path:
-                    response, code = self.engine.update_pdu_session(body)
-                elif "/release" in self.path:
-                    response, code = self.engine.release_pdu_session(body)
-                elif "/retrieve" in self.path:
-                    response, code = self.engine.retrieve_pdu_session(body)
-                elif "/transfer-mo-data" in self.path:
-                    response, code = self.engine.transfer_mo_data(body)
-                else:
-                    response, code = {"cause": "NOT_FOUND"}, 404
-                self._send(code, response)
+
+        if pdu_ref is not None:
+            body = self._parse_json_body()
+            if pdu_action == "modify":
+                response, code = self.engine.update_pdu_session(body)
+            elif pdu_action == "release":
+                response, code = self.engine.release_pdu_session(body)
+            elif pdu_action == "retrieve":
+                response, code = self.engine.retrieve_pdu_session(body)
+            elif pdu_action == "transfer-mo-data":
+                response, code = self.engine.transfer_mo_data(body)
+            else:
+                response, code = {"cause": "NOT_FOUND"}, 404
+            self._send(code, response)
             return
-        
+
         self._send(404, {"cause": "NOT_FOUND"})
 
     def log_message(self, fmt, *args):

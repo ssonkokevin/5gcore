@@ -11,11 +11,11 @@ smf:
     endpoint: "http://nrf:8080"
     registration_interval: 30
   udm:
-    endpoint: "http://udm:8080"
+    endpoint: "http://custom-udm:8080"
   chf:
     endpoint: "http://chf:8080"
   pcf:
-    endpoint: "http://pcf:7777"
+    endpoint: "http://custom-pcf:7777"
   upf:
     selection:
       strategy: "topology"  # topology, load, static

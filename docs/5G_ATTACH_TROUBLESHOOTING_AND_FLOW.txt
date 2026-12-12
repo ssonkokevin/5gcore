@@ -402,6 +402,26 @@ Problem 8 — SCTP association drops ~10 s after the last NGAP message:
   sockets now block indefinitely; _serve only ends on peer close or
   server stop.
 
+Problem 9 — SMF modify 404: handler used the action as the context ref
+(fixed after commit 0a124fc):
+  The Establishment Accept reached the UE, but the SMF modify call
+  failed on the VM: "POST .../sm-contexts/<uuid>/modify 404
+  CONTEXT_NOT_FOUND". SMFHandler split the path and used parts[5] as
+  the sm-context ref; for /nsmf-pdusession/v1/sm-contexts/{uuid}/modify
+  the uuid is parts[4] and parts[5] is the literal "modify", so the
+  engine looked up a context named "modify" and the AN tunnel was
+  never programmed into the UPF via PFCP. Routing is now segment
+  based (find "sm-contexts", next segment = ref, following segment =
+  action) for create/modify/update/release/retrieve/status-notify/
+  send-mo-data, and /retrieve no longer returns HTTP 200 on lookup
+  failure. Same commit: SMF discovery now uses the compose service
+  names custom-udm/custom-pcf (UDM_ADDR/PCF_ADDR env on custom-smf,
+  defaulting to those hosts), the UDM subscription path is
+  /nudm-sdm/v2/{imsi}/sm-data, and the PCF notification URI host is
+  custom-smf. Symptom before: SMF logs "host udm did not resolve" /
+  "host pcf did not resolve" and every PDU session fell back to
+  default QoS silently.
+
 ================================================================================
 SECTION 5 — WHAT IS STILL NOT IMPLEMENTED (FUTURE WORK)
 ================================================================================

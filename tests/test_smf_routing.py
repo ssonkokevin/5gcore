@@ -1,0 +1,279 @@
+"""SMF N11 (Nsmf_PDUSession) routing tests.
+
+    python -m unittest tests.test_smf_routing
+
+Exercises SMFHandler over a real HTTP socket with a fake engine, covering
+the segment-based sm-contexts routing (create / modify / update / release /
+retrieve / status-notify / send-mo-data), unknown-ref 404s, and the
+UDM/PCF endpoint resolution used for discovery.
+"""
+
+import http.client
+import json
+import os
+import sys
+import threading
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from http.server import HTTPServer  # noqa: E402
+
+from smf.src.smf_server import SMFEngine, SMFHandler, _endpoint_url, _segment_route  # noqa: E402
+
+
+REF = "5ea4d868-d3e4-47fb-84f2-f99d36cca067"
+
+
+def make_context(ref=REF):
+    return SimpleNamespace(
+        sm_context_ref=ref,
+        supi="imsi-001010000000191",
+        pdu_session_id=1,
+        dnn="internet",
+        ue_ipv4="10.60.0.2",
+        up_cnx_state=SimpleNamespace(value="ACTIVATED"),
+    )
+
+
+class FakeEngine:
+    def __init__(self):
+        self.sm_contexts = {REF: make_context()}
+        self.calls = []
+
+    def get_sm_context(self, ref):
+        self.calls.append(("get", ref))
+        return self.sm_contexts.get(ref)
+
+    def create_sm_context(self, body):
+        self.calls.append(("create", body))
+        return {"cause": "SUCCESS", "smContextRef": "new-ref"}, 201, {}
+
+    def update_sm_context(self, ref, body):
+        self.calls.append(("update", ref, body))
+        if ref not in self.sm_contexts:
+            return {"cause": "CONTEXT_NOT_FOUND"}, 404
+        return {"cause": "SUCCESS"}, 200
+
+    def release_sm_context(self, ref):
+        self.calls.append(("release", ref))
+        if ref not in self.sm_contexts:
+            return {"cause": "CONTEXT_NOT_FOUND"}, 404
+        return {"cause": "SUCCESS"}, 200
+
+    def notify_status(self, ref, body):
+        self.calls.append(("status-notify", ref, body))
+        return {"cause": "SUCCESS"}, 200
+
+    def send_mo_data(self, ref, body):
+        self.calls.append(("send-mo-data", ref, body))
+        return {"cause": "SUCCESS"}, 200
+
+
+class SegmentRouteTests(unittest.TestCase):
+    def test_collection(self):
+        self.assertEqual(
+            _segment_route("/nsmf-pdusession/v1/sm-contexts", "sm-contexts"),
+            (None, None),
+        )
+
+    def test_ref_only(self):
+        self.assertEqual(
+            _segment_route(f"/nsmf-pdusession/v1/sm-contexts/{REF}", "sm-contexts"),
+            (REF, None),
+        )
+
+    def test_ref_and_action_modify_regression(self):
+        # The ref is the segment after "sm-contexts", not the action segment.
+        self.assertEqual(
+            _segment_route(f"/nsmf-pdusession/v1/sm-contexts/{REF}/modify", "sm-contexts"),
+            (REF, "modify"),
+        )
+
+    def test_query_string_ignored(self):
+        self.assertEqual(
+            _segment_route(f"/nsmf-pdusession/v1/sm-contexts/{REF}/retrieve?x=1", "sm-contexts"),
+            (REF, "retrieve"),
+        )
+
+    def test_unrelated_path(self):
+        self.assertEqual(_segment_route("/health", "sm-contexts"), (None, None))
+
+
+class EndpointUrlTests(unittest.TestCase):
+    def test_env_wins_over_config(self):
+        config = {"udm": {"endpoint": "http://udm:8080"}}
+        with mock.patch.dict(os.environ, {"UDM_ADDR": "custom-udm", "UDM_PORT": "8080"}):
+            self.assertEqual(
+                _endpoint_url(config, "udm", "UDM_ADDR", "UDM_PORT", "custom-udm", 8080),
+                "http://custom-udm:8080",
+            )
+
+    def test_config_used_without_env(self):
+        config = {"pcf": {"endpoint": "http://pcf:7777/"}}
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("PCF_ADDR", "PCF_PORT"))}
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(
+                _endpoint_url(config, "pcf", "PCF_ADDR", "PCF_PORT", "custom-pcf", 7777),
+                "http://pcf:7777",
+            )
+
+    def test_lab_default_without_config_or_env(self):
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("UDM_ADDR", "UDM_PORT"))}
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(
+                _endpoint_url({}, "udm", "UDM_ADDR", "UDM_PORT", "custom-udm", 8080),
+                "http://custom-udm:8080",
+            )
+
+
+class SMFRoutingHTTPTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.engine = FakeEngine()
+        SMFHandler.engine = cls.engine
+        cls.server = HTTPServer(("127.0.0.1", 0), SMFHandler)
+        cls.port = cls.server.server_address[1]
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def setUp(self):
+        self.engine.calls.clear()
+        self.engine.sm_contexts = {REF: make_context()}
+
+    def request(self, method, path, body=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        payload = json.dumps(body) if body is not None else None
+        headers = {"Content-Type": "application/json"} if payload else {}
+        conn.request(method, path, body=payload, headers=headers)
+        resp = conn.getresponse()
+        raw = resp.read()
+        conn.close()
+        return resp.status, (json.loads(raw) if raw else {})
+
+    def test_create_collection(self):
+        status, body = self.request("POST", "/nsmf-pdusession/v1/sm-contexts", {"supi": "x"})
+        self.assertEqual(status, 201)
+        self.assertEqual(body["smContextRef"], "new-ref")
+        self.assertEqual(self.engine.calls[0][0], "create")
+
+    def test_modify_uses_uuid_ref_not_action(self):
+        status, body = self.request(
+            "POST", f"/nsmf-pdusession/v1/sm-contexts/{REF}/modify", {"n2SmInfo": {}}
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(body, {"cause": "SUCCESS"})
+        self.assertIn(("update", REF, {"n2SmInfo": {}}), self.engine.calls)
+
+    def test_update_action(self):
+        status, _ = self.request("POST", f"/nsmf-pdusession/v1/sm-contexts/{REF}/update", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.engine.calls[0], ("update", REF, {}))
+
+    def test_modify_unknown_ref_404(self):
+        status, body = self.request(
+            "POST", "/nsmf-pdusession/v1/sm-contexts/nope/modify", {}
+        )
+        self.assertEqual(status, 404)
+        self.assertEqual(body["cause"], "CONTEXT_NOT_FOUND")
+
+    def test_release(self):
+        status, _ = self.request("POST", f"/nsmf-pdusession/v1/sm-contexts/{REF}/release", {})
+        self.assertEqual(status, 200)
+        self.assertIn(("release", REF), self.engine.calls)
+
+    def test_release_unknown_ref_404(self):
+        status, body = self.request("POST", "/nsmf-pdusession/v1/sm-contexts/nope/release", {})
+        self.assertEqual(status, 404)
+        self.assertEqual(body["cause"], "CONTEXT_NOT_FOUND")
+
+    def test_retrieve_post_existing_returns_summary(self):
+        status, body = self.request("POST", f"/nsmf-pdusession/v1/sm-contexts/{REF}/retrieve", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(body["smContextRef"], REF)
+        self.assertEqual(body["ipv4Address"], "10.60.0.2")
+
+    def test_retrieve_post_unknown_ref_404_not_200(self):
+        status, body = self.request("POST", "/nsmf-pdusession/v1/sm-contexts/nope/retrieve", {})
+        self.assertEqual(status, 404)
+        self.assertEqual(body["cause"], "CONTEXT_NOT_FOUND")
+
+    def test_status_notify_existing_and_unknown(self):
+        status, _ = self.request(
+            "POST", f"/nsmf-pdusession/v1/sm-contexts/{REF}/status-notify", {}
+        )
+        self.assertEqual(status, 200)
+        status, body = self.request(
+            "POST", "/nsmf-pdusession/v1/sm-contexts/nope/status-notify", {}
+        )
+        self.assertEqual(status, 404)
+        self.assertEqual(body["cause"], "CONTEXT_NOT_FOUND")
+
+    def test_send_mo_data_existing_and_unknown(self):
+        status, _ = self.request(
+            "POST", f"/nsmf-pdusession/v1/sm-contexts/{REF}/send-mo-data", {}
+        )
+        self.assertEqual(status, 200)
+        status, _ = self.request("POST", "/nsmf-pdusession/v1/sm-contexts/nope/send-mo-data", {})
+        self.assertEqual(status, 404)
+
+    def test_unknown_action_404(self):
+        status, body = self.request(
+            "POST", f"/nsmf-pdusession/v1/sm-contexts/{REF}/bogus-action", {}
+        )
+        self.assertEqual(status, 404)
+        self.assertEqual(body["cause"], "NOT_FOUND")
+
+    def test_get_existing_ref_returns_summary(self):
+        status, body = self.request("GET", f"/nsmf-pdusession/v1/sm-contexts/{REF}")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["supi"], "imsi-001010000000191")
+        self.assertEqual(body["pduSessionId"], 1)
+
+    def test_get_unknown_ref_404(self):
+        status, body = self.request("GET", "/nsmf-pdusession/v1/sm-contexts/nope")
+        self.assertEqual(status, 404)
+        self.assertEqual(body["cause"], "CONTEXT_NOT_FOUND")
+
+    def test_get_retrieve_action(self):
+        status, body = self.request("GET", f"/nsmf-pdusession/v1/sm-contexts/{REF}/retrieve")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["smContextRef"], REF)
+
+    def test_get_collection_lists_refs(self):
+        status, body = self.request("GET", "/nsmf-pdusession/v1/sm-contexts")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["contexts"], [REF])
+
+
+class SMFEngineReferenceTests(unittest.TestCase):
+    """The real engine must 404 on unknown refs for modify/release."""
+
+    def test_update_unknown_ref(self):
+        engine = object.__new__(SMFEngine)
+        engine.context_lock = threading.Lock()
+        engine.sm_contexts = {}
+        response, code = engine.update_sm_context("missing", {})
+        self.assertEqual(code, 404)
+        self.assertEqual(response["cause"], "CONTEXT_NOT_FOUND")
+
+    def test_release_unknown_ref(self):
+        engine = object.__new__(SMFEngine)
+        engine.context_lock = threading.Lock()
+        engine.sm_contexts = {}
+        response, code = engine.release_sm_context("missing")
+        self.assertEqual(code, 404)
+        self.assertEqual(response["cause"], "CONTEXT_NOT_FOUND")
+
+
+if __name__ == "__main__":
+    unittest.main()
