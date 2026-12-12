@@ -247,6 +247,49 @@ class PFCPServer:
         qer_id = PFCPServer._uint(qer_id_ie, 4)
         return qer_id, {"ies": fields}
 
+    @staticmethod
+    def pdr_ue_ipv4(pdr: Dict) -> Optional[str]:
+        ue_ip = pdr.get("ue_ip") or b""
+        if len(ue_ip) == 5 and ue_ip[0] & 0x02:
+            return str(ipaddress.IPv4Address(ue_ip[1:5]))
+        return None
+
+    def lookup_by_teid(self, teid: int):
+        """Return (session, pdr) whose local F-TEID matches, else (None, None)."""
+        with self._lock:
+            for session in self.sessions.values():
+                for pdr in session.pdrs.values():
+                    fteid = pdr.get("local_fteid") or {}
+                    if fteid.get("teid") == teid:
+                        return session, pdr
+        return None, None
+
+    def lookup_by_ue_ipv4(self, ipv4: str):
+        """Return the DL (source-interface 1) (session, pdr) for a UE IPv4."""
+        with self._lock:
+            for session in self.sessions.values():
+                for pdr in session.pdrs.values():
+                    if pdr.get("source_interface") != 1:
+                        continue
+                    if self.pdr_ue_ipv4(pdr) == ipv4:
+                        return session, pdr
+        return None, None
+
+    @staticmethod
+    def far_destination(far: Optional[Dict]) -> Tuple[Optional[int], Optional[int], Optional[str]]:
+        """Extract (destination_interface, outer_teid, outer_ipv4) from a parsed FAR."""
+        if not far or not far.get("forwarding_parameters"):
+            return None, None, None
+        fields = far["forwarding_parameters"]
+        destination = PFCPServer._find(fields, 42)
+        dest_value = destination["data"][0] if destination and destination["data"] else None
+        outer = PFCPServer._find(fields, 84)
+        teid = outer_ipv4 = None
+        if outer and len(outer["data"]) == 10:
+            teid = int.from_bytes(outer["data"][2:6], "big")
+            outer_ipv4 = str(ipaddress.IPv4Address(outer["data"][6:10]))
+        return dest_value, teid, outer_ipv4
+
     def _allocate_teid(self) -> int:
         for _ in range(0xFFFFFFFF):
             candidate = self._next_teid

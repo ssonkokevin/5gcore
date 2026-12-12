@@ -662,8 +662,9 @@ services:
     volumes:
       - ./upf/config:/app/config:ro
       - ./upf/src:/app/src
+    cap_add:
+      - NET_ADMIN
     ports:
-      - "${LAB_BIND_IP:-127.0.0.1}:${UPF_GTPU_HOST_PORT:-2152}:2152/udp"
       - "${LAB_BIND_IP:-127.0.0.1}:${UPF_PFCP_HOST_PORT:-8805}:8805/udp"
       - "${LAB_BIND_IP:-127.0.0.1}:${UPF_MGMT_HOST_PORT:-42050}:42050/tcp"
     command: ["python3", "/app/src/upf_server.py"]

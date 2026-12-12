@@ -1,11 +1,21 @@
 import json
 import logging
 import os
+import select
 import signal
 import socket
+import struct
+import subprocess
 import threading
 
+try:
+    import fcntl
+except ImportError:  # non-Linux dev host: TUN unavailable, PFCP still runs
+    fcntl = None
+
 from pfcp_server import PFCPServer
+
+from gtpu_forward import GTPUForwarder
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO"),
@@ -13,9 +23,9 @@ logging.basicConfig(
 )
 log = logging.getLogger("upf")
 
-log.warning(
-    "Custom UPF user-plane forwarding is not implemented; GTP-U packets are discarded."
-)
+TUNSETIFF = 0x400454CA
+IFF_TUN = 0x0001
+IFF_NO_PI = 0x1000
 
 
 def load_json(path):
@@ -26,25 +36,88 @@ def load_json(path):
         return {}
 
 
-def gtpu_listener(port, stop):
+def open_tun(name):
+    """Create a TUN device and return its fd, or None if unavailable."""
+    if fcntl is None:
+        log.warning("fcntl unavailable; TUN forwarding disabled")
+        return None
+    try:
+        fd = os.open("/dev/net/tun", os.O_RDWR)
+        flags = IFF_TUN | IFF_NO_PI
+        fcntl.ioctl(fd, TUNSETIFF, struct.pack("16sH", name.encode(), flags), True)
+        return fd
+    except OSError as exc:
+        log.warning("could not open TUN device %s: %s (forwarding disabled)", name, exc)
+        return None
+
+
+def _run(cmd):
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode != 0:
+        log.warning("%s failed: %s", " ".join(cmd), result.stderr.strip())
+    return result.returncode == 0
+
+
+def ensure_network(name, ue_subnet):
+    """Address/route the TUN and NAT UE-subnet traffic out of N6 (best effort)."""
+    import ipaddress
+
+    network = ipaddress.IPv4Network(ue_subnet)
+    gateway = str(network.network_address + 1)
+    _run(["ip", "addr", "add", f"{gateway}/{network.prefixlen}", "dev", name])
+    _run(["ip", "link", "set", name, "up"])
+    _run(["ip", "route", "add", str(network), "dev", name])
+    _run(["sysctl", "-w", "net.ipv4.ip_forward=1"])
+    _run([
+        "iptables", "-t", "nat", "-POSTROUTING", "-s", str(network),
+        "!", "-o", name, "-j", "MASQUERADE",
+    ])
+    _run(["iptables", "-A", "FORWARD", "-i", name, "-j", "ACCEPT"])
+    _run(["iptables", "-A", "FORWARD", "-o", name, "-j", "ACCEPT"])
+
+
+def gtpu_listener(port, stop, pfcp_server, tun_fd):
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     s.bind(("0.0.0.0", port))
     s.settimeout(1)
-    log.info("GTP-U/N3 listener on UDP %s (control-plane only; no forwarding)", port)
+
+    def send_n3(data, addr):
+        s.sendto(data, addr)
+
+    def inject_n6(packet):
+        if tun_fd is None:
+            log.warning("dropping UL packet: no TUN device")
+            return
+        os.write(tun_fd, packet)
+
+    forwarder = GTPUForwarder(pfcp_server, send_n3, inject_n6, n3_port=port)
+    log.info("GTP-U/N3 listener on UDP %s", port)
     try:
         while not stop.is_set():
             try:
                 data, addr = s.recvfrom(65535)
-                log.info(
-                    "GTP-U/N3 received %s bytes from %s (not forwarded)",
-                    len(data),
-                    addr,
-                )
+                forwarder.handle_n3_packet(data, addr)
             except socket.timeout:
                 continue
     finally:
         s.close()
+    return forwarder
+
+
+def dl_reader(tun_fd, stop, forwarder_holder):
+    while not stop.is_set():
+        ready, _, _ = select.select([tun_fd], [], [], 1)
+        if not ready:
+            continue
+        try:
+            packet = os.read(tun_fd, 65535)
+        except OSError as exc:
+            log.warning("TUN read failed: %s", exc)
+            return
+        forwarder = forwarder_holder()
+        if forwarder is not None:
+            forwarder.handle_n6_packet(packet)
 
 
 def main():
@@ -55,6 +128,8 @@ def main():
 
     n4_port = int(os.getenv("PFCP_PORT", "8805"))
     n3_port = int(os.getenv("GTPU_PORT", "2152"))
+    tun_name = os.getenv("UPF_TUN_NAME", "gtpu0")
+    ue_subnet = os.getenv("UPF_UE_SUBNET", "10.60.0.0/16")
     mode = os.getenv("DATA_PATH_MODE", "single_pass")
 
     log.info("Starting custom UPF PFCP control plane (mode=%s, dpdk=%s, dpi=%s, cgnat=%s)",
@@ -78,6 +153,19 @@ def main():
         n4_address=os.getenv("UPF_N4_ADDRESS") or None,
         n3_address=os.getenv("UPF_N3_ADDRESS") or None,
     )
+
+    tun_fd = open_tun(tun_name)
+    if tun_fd is not None:
+        ensure_network(tun_name, ue_subnet)
+        log.info("GTP-U forwarding via TUN %s (UE subnet %s, NAT on N6)", tun_name, ue_subnet)
+    else:
+        log.warning("GTP-U forwarding limited: UL packets cannot be injected without TUN")
+
+    forwarder_holder = {"forwarder": None}
+
+    def _listener(*args):
+        forwarder_holder["forwarder"] = gtpu_listener(*args)
+
     threads = [
         threading.Thread(
             target=pfcp_server.serve_forever,
@@ -86,12 +174,19 @@ def main():
             daemon=True,
         ),
         threading.Thread(
-            target=gtpu_listener,
-            args=(n3_port, stop),
+            target=_listener,
+            args=(n3_port, stop, pfcp_server, tun_fd),
             name="gtpu-n3",
             daemon=True,
         ),
     ]
+    if tun_fd is not None:
+        threads.append(threading.Thread(
+            target=dl_reader,
+            args=(tun_fd, stop, lambda: forwarder_holder["forwarder"]),
+            name="gtpu-dl",
+            daemon=True,
+        ))
     for thread in threads:
         thread.start()
 

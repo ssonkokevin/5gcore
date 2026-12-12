@@ -438,6 +438,33 @@ not found" (fixed after commit 435ead9):
   the AN tunnel into the UPF over PFCP) succeeds; a failed modify
   now leaves the session "failed" instead of silently active.
 
+Problem 11 — UDP 2152 bind conflict and unusable DL outer IP:
+  The host-networked gNB binds UDP 2152 on the VM host; the old
+  custom-upf compose block also published 127.0.0.1:2152 on the host,
+  so the gNB failed with "GTP/UDP task could not be created. Socket
+  bind failed: Address already in use" (and the UPF listener never
+  saw traffic). The 2152 host publish is removed (the gNB reaches the
+  UPF over the core-net bridge directly). Also, UERANSIM advertises
+  the address in gnbcfg.yaml `gtpIp` as its N3 endpoint in the setup
+  response; the default 127.0.0.1 is unreachable from inside the UPF
+  container. Set `gtpIp` to the VM's core-net bridge gateway IP
+  (docker network inspect): the gNB binds there, and the UPF's DL
+  Outer Header Creation then points at a routable address.
+  UE-side prerequisites on the VM: the UE container needs
+  --device=/dev/net/tun --cap-add=NET_ADMIN or TUN allocation fails.
+
+UPF forwarding (implemented after commit 3e55230, VM traffic test
+pending): upf/src/gtpu_forward.py consults the live PFCP session
+table per packet. UL: TEID -> Access PDR -> FAR FORW to Core ->
+inner source-IP validation against the PDI UE IP -> raw injection
+on a TUN device in the UPF container (route + MASQUERADE + ip_forward
+are set up best-effort at startup; custom-upf now has NET_ADMIN).
+DL: TUN packet -> destination UE IP -> Core-source PDR -> FAR FORW
+to Access with Outer Header Creation (gNB IPv4/TEID from the SMF
+modify) -> GTP-U encapsulation. Echo Requests are answered. QER
+rate enforcement is not implemented (lab). Session deletion stops
+forwarding immediately because lookups hit the live table.
+
 ================================================================================
 SECTION 5 — WHAT IS STILL NOT IMPLEMENTED (FUTURE WORK)
 ================================================================================
