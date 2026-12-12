@@ -23,7 +23,14 @@ sys.path.insert(0, str(ROOT))
 
 from http.server import HTTPServer  # noqa: E402
 
-from smf.src.smf_server import SMFEngine, SMFHandler, _endpoint_url, _segment_route  # noqa: E402
+from smf.src import smf_server as smf_module  # noqa: E402
+from smf.src.smf_server import (  # noqa: E402
+    SMFEngine,
+    SMFHandler,
+    _endpoint_url,
+    _normalize_sm_data,
+    _segment_route,
+)
 
 
 REF = "5ea4d868-d3e4-47fb-84f2-f99d36cca067"
@@ -273,6 +280,81 @@ class SMFEngineReferenceTests(unittest.TestCase):
         response, code = engine.release_sm_context("missing")
         self.assertEqual(code, 404)
         self.assertEqual(response["cause"], "CONTEXT_NOT_FOUND")
+
+
+class SMFSubscriptionDataTests(unittest.TestCase):
+    """UDM sm-data lookup: bare-IMSI path segment + response normalization."""
+
+    UDM_PAYLOAD = {
+        "dnn_configurations": {
+            "internet": {
+                "dnn": "internet",
+                "pdu_session_types": {
+                    "default_session_type": "ipv4",
+                    "allowed_session_types": ["ipv4"],
+                },
+                "ssc_modes": {"default_ssc_mode": 1, "allowed_ssc_modes": [1, 2, 3]},
+                "5g_qos_profile": {
+                    "5qi": 9,
+                    "arp": {
+                        "priority_level": 8,
+                        "preempt_cap": "NOT_PREEMPT",
+                        "preempt_vuln": "NOT_PREEMPTABLE",
+                    },
+                },
+                "session_ambr": {"uplink": "100000000", "downlink": "100000000"},
+                "3gpp_charging_characteristics": "0000",
+            }
+        }
+    }
+
+    def _engine(self):
+        engine = object.__new__(SMFEngine)
+        engine.config = {}
+        return engine
+
+    def test_normalize_udm_dnn_configurations(self):
+        result = _normalize_sm_data(self.UDM_PAYLOAD, "internet")
+        self.assertEqual(
+            result["subsSessAmbr"],
+            {"uplink": "100000000", "downlink": "100000000"},
+        )
+        self.assertEqual(result["subsDefQos"]["5qi"], 9)
+        self.assertEqual(result["subsDefQos"]["arp"]["priorityLevel"], 8)
+        self.assertEqual(result["subsDefQos"]["arp"]["preemptCap"], "NOT_PREEMPT")
+        self.assertEqual(result["subsDefQos"]["arp"]["preemptVuln"], "NOT_PREEMPTABLE")
+        self.assertEqual(result["allowedPduSessionTypes"], ["IPv4"])
+        self.assertEqual(result["allowedSscModes"], [1, 2, 3])
+        self.assertEqual(result["chargingCharacteristics"], "0000")
+
+    def test_normalize_flat_payload_passes_through(self):
+        flat = {
+            "subsSessAmbr": {"uplink": "1", "downlink": "2"},
+            "subsDefQos": {"5qi": 8},
+            "allowedPduSessionTypes": ["IPv4"],
+        }
+        self.assertEqual(_normalize_sm_data(flat, "internet"), flat)
+
+    def test_lookup_strips_imsi_prefix_and_normalizes(self):
+        captured = {}
+
+        def fake_get(url, params=None, timeout=None):
+            captured["url"] = url
+            captured["params"] = params
+            return SimpleNamespace(status_code=200, json=lambda: self.UDM_PAYLOAD)
+
+        fake_requests = SimpleNamespace(get=fake_get)
+        env = {"UDM_ADDR": "custom-udm", "UDM_PORT": "8080"}
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(smf_module, "requests", fake_requests):
+            data = self._engine()._get_subscription_data(
+                "imsi-001010000000191", "internet", {"sst": 1, "sd": "010203"}
+            )
+        self.assertIn("/nudm-sdm/v2/001010000000191/sm-data", captured["url"])
+        self.assertNotIn("/v2/imsi-", captured["url"])
+        self.assertEqual(captured["params"], {"dnn": "internet"})
+        self.assertEqual(data["allowedPduSessionTypes"], ["IPv4"])
+        self.assertEqual(data["subsDefQos"]["5qi"], 9)
 
 
 if __name__ == "__main__":

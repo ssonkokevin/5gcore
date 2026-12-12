@@ -71,6 +71,61 @@ def _endpoint_url(config: Dict, section: str, addr_env: str, port_env: str,
     return f"http://{default_host}:{default_port}"
 
 
+_PDU_SESSION_TYPES = {"ipv4": "IPv4", "ipv6": "IPv6", "ipv4v6": "IPv4v6", "non-ip": "Non-IP"}
+
+
+def _normalize_sm_data(payload: Dict, dnn: str) -> Dict:
+    """Map a UDM Nudm_SDM sm-data response onto the flat keys the SMF reads.
+
+    Our UDM returns snake_case ``dnn_configurations`` keyed by DNN (TS
+    29.503 shape); a standards-shaped UDM may instead return flat
+    camelCase keys, which pass through unchanged.
+    """
+    if not isinstance(payload, dict):
+        return {}
+    configs = payload.get("dnnConfigurations") or payload.get("dnn_configurations") or {}
+    if not isinstance(configs, dict) or not configs:
+        return payload
+    entry = configs.get(dnn)
+    if not isinstance(entry, dict):
+        entry = next((v for v in configs.values() if isinstance(v, dict)), None)
+    if entry is None:
+        return payload
+
+    result = dict(payload)
+    ambr = entry.get("sessionAmbr") or entry.get("session_ambr") or {}
+    if isinstance(ambr, dict) and ambr:
+        result["subsSessAmbr"] = {"uplink": ambr.get("uplink"), "downlink": ambr.get("downlink")}
+    qos = entry.get("5gQosProfile") or entry.get("5g_qos_profile") or {}
+    if isinstance(qos, dict) and qos:
+        arp = qos.get("arp") or {}
+        result["subsDefQos"] = {
+            "5qi": qos.get("5qi"),
+            "arp": {
+                "priorityLevel": arp.get("priorityLevel", arp.get("priority_level")),
+                "preemptCap": arp.get("preemptCap", arp.get("preempt_cap")),
+                "preemptVuln": arp.get("preemptVuln", arp.get("preempt_vuln")),
+            },
+        }
+    pst = entry.get("pduSessionTypes") or entry.get("pdu_session_types") or {}
+    allowed = []
+    if isinstance(pst, dict):
+        allowed = pst.get("allowedSessionTypes") or pst.get("allowed_session_types") or []
+    mapped = [_PDU_SESSION_TYPES.get(str(v).lower(), v) for v in allowed]
+    if mapped:
+        result["allowedPduSessionTypes"] = mapped
+    ssc = entry.get("sscModes") or entry.get("ssc_modes") or {}
+    modes = []
+    if isinstance(ssc, dict):
+        modes = ssc.get("allowedSscModes") or ssc.get("allowed_ssc_modes") or []
+    if modes:
+        result["allowedSscModes"] = modes
+    charging = entry.get("3gppChargingCharacteristics", entry.get("3gpp_charging_characteristics"))
+    if charging is not None:
+        result["chargingCharacteristics"] = charging
+    return result
+
+
 class RequestType(Enum):
     INITIAL_REQUEST = "INITIAL_REQUEST"
     EXISTING_PDU_SESSION = "EXISTING_PDU_SESSION"
@@ -1196,14 +1251,17 @@ class SMFEngine:
     
     def _get_subscription_data(self, supi: str, dnn: str, s_nssai: Dict) -> Optional[Dict]:
         udm_endpoint = _endpoint_url(self.config, "udm", "UDM_ADDR", "UDM_PORT", "custom-udm", 8080)
+        # The UDM SDM API is keyed by bare IMSI digits; the SUPI carries
+        # an "imsi-" scheme prefix that would miss the database row.
+        imsi = supi[len("imsi-"):] if supi.startswith("imsi-") else supi
         try:
             resp = requests.get(
-                f"{udm_endpoint}/nudm-sdm/v2/{supi}/sm-data",
-                params={"dnn": dnn, "snssai": json.dumps(s_nssai)},
+                f"{udm_endpoint}/nudm-sdm/v2/{imsi}/sm-data",
+                params={"dnn": dnn},
                 timeout=5,
             )
             if resp.status_code == 200:
-                return resp.json()
+                return _normalize_sm_data(resp.json(), dnn)
             log.warning(
                 "UDM sm-data lookup for %s at %s returned HTTP %s, using defaults",
                 supi, udm_endpoint, resp.status_code,
