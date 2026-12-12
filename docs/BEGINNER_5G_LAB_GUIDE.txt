@@ -1,0 +1,321 @@
+================================================================================
+BEGINNER-FRIENDLY 5G LAB GUIDE
+What we built, what went wrong (in plain words), and where we go next
+================================================================================
+
+Written: 12 December 2026
+Lab location: virtual machine 192.168.0.104 / 10.44.44.121, folder /opt/net/5gcore
+Code repository: https://github.com/ssonkokevin/5gcore  (branch: main)
+
+This document explains the project the way you would explain it to a friend
+who has never seen a mobile network. The deep technical record is in:
+  - docs/5G_ATTACH_TROUBLESHOOTING_AND_FLOW.txt   (Problems 1 to 13)
+  - PROJECT_NOTES.txt                             (full history)
+This guide is the friendly summary of those two files.
+
+--------------------------------------------------------------------------------
+PART 1 - WHAT ARE WE BUILDING?
+--------------------------------------------------------------------------------
+
+We are building our own small mobile-phone network (a "5G core network")
+on one virtual computer, using a software phone and a software tower.
+
+    [ Software phone ] --radio waves--> [ Software tower ] --cable--> [ Our core ]
+         (UE)              (simulated)       (gNB)                    (many programs)
+                                                                          |
+                                                                          v
+                                                                   [ The internet ]
+
+The phone is a program called UERANSIM UE. The tower is a program called
+UERANSIM gNB. The "core" is a set of small programs (Docker containers)
+that we wrote ourselves. When everything works, the software phone:
+  1. finds the tower,
+  2. proves who it is (like a password check),
+  3. asks for a data connection and an IP address,
+  4. can then "ping" a real internet server (8.8.8.8 is Google's public
+     DNS server - pinging it proves data can leave and come back).
+
+That last step is how we proved success on 12 Dec 2026:
+3 packets sent, 3 received, 0% loss, about 17 milliseconds each way.
+
+--------------------------------------------------------------------------------
+PART 2 - WHO IS WHO INSIDE THE CORE? (THE TEAM)
+--------------------------------------------------------------------------------
+
+Think of the core as an office team handling one visitor (the phone):
+
+  Tower (gNB)        The mast. Only carries signals; makes no decisions.
+  AMF                  Reception + security guard. Welcomes the visitor,
+                     checks the password, remembers who is connected.
+  AUSF + UDM           The password office. UDM holds subscriber records
+                     (phone number, secret key) in a database. AUSF runs
+                     the password challenge.
+  SMF                  The organiser. When the visitor asks for internet,
+                     the SMF creates a "data session", picks an IP address
+                     for the visitor from a pool, and tells the UPF the rules.
+  UPF                  The gate motorway. Actually moves the visitor's data
+                     packets to the internet and brings replies back.
+  NRF                  The office phone book. Every program registers itself
+                     here so others can find it (e.g. "where is the SMF?").
+  PCF                  The policy officer (rules like speed limits). Today
+                     it mostly says yes; enforcement is future work.
+
+Signals between them have names you will see in logs:
+  NAS    Messages between the phone and the AMF (the phone's own language).
+  NGAP   Messages between the tower and the AMF (the tower's language).
+  N11    AMF <-> SMF conversation about data sessions.
+  PFCP   SMF <-> UPF conversation that builds the data pipe.
+  GTP-U  The actual data packets travelling tower <-> UPF inside tunnels.
+
+--------------------------------------------------------------------------------
+PART 3 - A SUCCESSFUL ATTACH, STEP BY STEP
+--------------------------------------------------------------------------------
+
+  1. The tower says "NG Setup": "I am a tower, ready to work." The AMF
+     answers and keeps the tower's address book entry.
+  2. The phone wakes up, finds the tower, and sends "Initial Registration":
+     "Hello, I am subscriber 001010000000191, let me in."
+  3. The AMF asks the password office (AUSF/UDM) for a challenge. The phone
+     computes the correct answers from its secret key. Password accepted.
+  4. The AMF and phone agree on encryption ("Security Mode"). From now on
+     their NAS messages are sealed and stamped.
+  5. The AMF sends "Registration Accept". The phone says "Registration
+     Complete". The phone is now a registered visitor (state:
+     MM-REGISTERED / NORMAL-SERVICE).
+  6. The phone asks: "Please give me a data session (PDU session 1) for
+     internet access, DNN = internet."
+  7. The AMF forwards the request to the SMF (N11). The SMF reads the
+     subscriber's plan from UDM, picks the UPF, allocates an IP address
+     from the pool 10.60.0.0/16, and builds the data pipe in the UPF
+     using PFCP (session established, tunnel IDs assigned).
+  8. The AMF tells the tower: "Set up radio resources; the visitor's
+     tunnel endpoint is IP X with tunnel ID Y." (Initial Context Setup.)
+     The tower confirms. Only now does the AMF mark the session ACTIVE.
+  9. The AMF sends the phone "PDU Session Establishment Accept" containing
+     its IP address. The phone creates a virtual network card (TUN) with
+     that IP. The phone now has internet.
+ 10. Data flows: phone -> tower (GTP-U tunnel) -> UPF -> NAT -> real
+     internet (e.g. 8.8.8.8), and replies return by the same tunnels.
+
+--------------------------------------------------------------------------------
+PART 4 - WHAT WENT WRONG, IN PLAIN WORDS (ROOT CAUSES)
+--------------------------------------------------------------------------------
+
+Each problem below broke one step of Part 3. The numbers match the deep
+troubleshooting document so you can look up details.
+
+Problem A - The tower introduced itself with the wrong name (Problem 1).
+  Our network name (PLMN) is MCC 001 / MNC 010. The code that packs this
+  name into bytes placed the digits in the wrong order depending on the
+  third digit, so the tower announced a wrong name and the AMF nearly
+  rejected it. Fix: correct byte order, verified for all digit pairs.
+
+Problem B - The phone and the core computed different secret keys (Prob. 2-4).
+  For encrypted signalling, both sides must derive identical keys from
+  the subscriber's secret. Our key derivation read the bytes backwards
+  (least-significant-first instead of the standard's order) and used a
+  wrong function-code byte, a wrong integrity offset, and wrong subkey
+  shifts. The phone sealed its messages with one key; the core checked
+  with another - every check failed. This was the hardest group of bugs:
+  four small byte-level mistakes hiding inside correct-looking maths.
+  Fix: align each step with 3GPP TS 33.501 (Annex A.8 says take the
+  FIRST 16 bytes of the 32-byte key output used for the cipher key, the
+  LAST 16 for integrity, etc.), and test against published vectors.
+
+Problem C - The phone's "hello" letter was inside an envelope we did not
+  open (Problem 6).
+  Data-session requests from the phone arrive inside a protective wrapper
+  called UL NAS Transport. We were reading the wrapper as if it were the
+  letter. Fix: unwrap first, then read the inner 5GSM message.
+
+Problem D - The tower connection died after 10 idle seconds (Problem 8).
+  The SCTP socket to the tower had a 10-second timeout. Registration
+  pauses (authentication, user thinking) can exceed that, so the
+  connection silently broke mid-handshake. Fix: no timeout on accepted
+  tower connections.
+
+Problem E - The AMF never asked anybody to build the data pipe (Problem 6/9).
+  Registration worked, but the AMF had no code to ask the SMF for a data
+  session. The phone asked for internet and nobody answered. Fix: built
+  the whole N11 conversation (create/modify session with the SMF) and the
+  5GSM accept/reject answers.
+
+Problem F - The SMF office filed every letter under the wrong tray (Prob. 9).
+  SMF routing used a fixed position number to find the session reference.
+  For URLs with a reference, that position actually held the action word
+  ("modify"), so every request was treated as a modification of a session
+  called "modify" and answered 404. Fix: find the reference by segments
+  of the URL, not by counting positions. Also fixed: UDM lookup used the
+  wrong address format (an "imsi-" prefix) and returned data in a shape
+  the SMF did not understand, so every session got default settings.
+
+Problem G - The session was declared active before the tower agreed (Prob. 10).
+  Real networks wait: session becomes active only after the tower confirms
+  radio setup. We marked it active immediately; the tower then rejected
+  setup because its context was not ready. Fix: send Initial Context
+  Setup, wait for the tower's response, then mark active.
+
+Problem H - Two programs booked the same parking spot (Problem 11).
+  Both the tower program and the UPF program tried to listen on UDP port
+  2152 on the same machine. One failed with "address already in use".
+  Also, the tower told the UPF "send my data to 127.0.0.1" - but inside the
+  UPF container, 127.0.0.1 is the UPF itself, not the tower. Fix: removed
+  the UPF's host port publishing (tower and UPF now talk over the Docker
+  bridge directly) and pointed the tower's advertised address at the
+  bridge gateway (172.30.0.1). The tower-side phone (UE) program also
+  needs permission to create its virtual network card:
+  --device=/dev/net/tun --cap-add=NET_ADMIN. Forgetting these flags gives
+  "TUN allocation failure".
+
+Problem I - One bad PFCP packet used to kill the whole UPF (Problem 12).
+  PFCP is the SMF<->UPF control language. If any unexpected error escaped
+  the packet handler, the listening thread died, the whole UPF process
+  exited, and every later session timed out. Fix: the listen loop now
+  catches errors per packet, logs the full traceback, and keeps serving.
+  One bad letter no longer burns the post office.
+
+Problem J - The second visitor always crashed the locker clerk (Problem 13).
+  The UPF assigns locker numbers (TEIDs) to sessions. When assigning a
+  locker number for a NEW session, it scanned existing sessions and read
+  the locker number from a record that legitimately has none yet (the
+  download side of the first session stores "nothing" = None). Reading a
+  field from "nothing" crashed the handler - so the FIRST data session on
+  a fresh UPF always worked, and every later one timed out with no reply.
+  The AMF then sent the phone a rejection the simulator phone could not
+  even parse ("Bad constructed NAS message"). Fix: treat "nothing" as
+  "no locker number yet" when scanning. Added a regression test that
+  establishes two sessions back to back.
+
+Problem K - The organiser remembered an old phone number for the gate (Prob. 13).
+  After we restarted the UPF container, the SMF still believed its old
+  PFCP association (the handshake that says "we are connected") was valid,
+  so it never re-introduced itself. The fresh UPF, not knowing this
+  visitor, rejected the session setup instantly. Fix for now: restart
+  both containers together. Proper fix planned: when the SMF detects a
+  rejection or timeout, forget the cached association, re-introduce
+  itself, and retry. (See Part 6.)
+
+Smaller fixes worth knowing:
+  - UDM subscriber endpoints returned HTTP 500 because database rows came
+    back as tuples but the API models expected named fields. Fix: use
+    dictionary rows everywhere, and accept real database timestamps.
+  - The SMF registered itself in the phone book (NRF) under a wrong
+    hostname ("nrf" instead of our "custom-nrf"), so registration always
+    failed silently. Fix: honour the NRF_ADDR/NRF_PORT environment.
+  - Log timestamps: container logs were in UTC, three hours behind local
+    (EAT) time. Fix (latest commit): every service's log timestamp now
+    shows both, e.g. "2026-12-12 19:31:39 UTC / 2026-12-12 22:31:39 EAT".
+
+--------------------------------------------------------------------------------
+PART 5 - WHERE WE ARE NOW (VERIFIED ON THE VM)
+--------------------------------------------------------------------------------
+
+Working and proven end to end:
+  * A clean attach: registration, security, data session, IP address.
+  * Internet data both ways: ping 8.8.8.8 = 3/3 replies, ~17 ms.
+  * Re-attaches after container restarts (with the two fixes above).
+  * Dual UTC/EAT timestamps in logs (code pushed; pull on the VM to see).
+
+Still lab-grade / not yet carrier-grade:
+  * One phone at a time has been tested. Multi-phone behaviour is next.
+  * When a phone disconnects abruptly, its session and IP are cleaned up
+    only by restarting things. There is no automatic tidy-up yet.
+  * Speed limits (QER) are recorded but not enforced by the UPF yet.
+  * The UPF has no DPI (deep packet inspection) yet.
+
+--------------------------------------------------------------------------------
+PART 6 - WHERE WE ARE HEADING NEXT: MANY PHONES, FAIR IP SHARING
+--------------------------------------------------------------------------------
+
+Goal (your words): when several users connect, the SMF/UPF should give
+each phone its own IP address dynamically, take the address back when the
+phone leaves, and be able to enforce policy (later: speed/charging rules,
+using the "D:\core dpi\" folder and Huawei reference material).
+
+Think of it like a hotel key-card system:
+  check-in   -> phone attaches, SMF issues IP + tunnel (key card made)
+  check-out  -> phone detaches or session ends, SMF/UPF delete the session
+                and the IP returns to the pool for the next guest
+  lost card  -> tower reports signal lost; the core cleans up instead of
+                leaving a ghost session occupying the room forever
+
+Planned steps, in order:
+  1. Proper session release: when the AMF learns the phone left (NGAP
+     release / deregistration), tell the SMF to release the session:
+     PFCP deletion at the UPF, IP back to the pool, context removed.
+  2. SMF association self-healing: if PFCP establishment is rejected or
+     times out, forget the cached association, re-handshake, retry once.
+     (Fixes Problem K properly instead of manual joint restarts.)
+  3. Two-phone test: a second simulated phone (own IMSI, own config)
+     attaches while the first stays connected. Check: different IPs,
+     independent tunnels, ping from both, no cross-talk, first phone
+     unaffected when the second leaves.
+  4. Pool behaviour checks: disconnect phone A, attach phone B, confirm
+     B can reuse freed addresses and A is fully gone from SMF/UPF tables.
+  5. Only then, policy/DPI: enforce per-session rates (QER) in the UPF
+     and study the DPI/Huawei material for charging rules.
+
+Why this order? A hotel must get check-in/check-out right before it can
+charge guests by the minute. Dynamic IP sharing is exactly check-out +
+pool reuse, so it comes before DPI enforcement.
+
+--------------------------------------------------------------------------------
+PART 7 - HOW TO RUN THE LAB AGAIN (copy-paste on the VM)
+--------------------------------------------------------------------------------
+
+  ssh sysadmin@10.44.44.121        # then: sudo -i
+
+  # 1. Update the code and restart the core pieces (UPF+SMF together!)
+  cd /opt/net/5gcore
+  git pull --ff-only
+  docker compose up -d --build custom-udm custom-upf custom-smf
+
+  # 2. Start a clean tower + phone pair (tower FIRST, phone after ~8 s)
+  docker rm -f ueransim-gnb ueransim-ue
+  cd /opt/net/free5gc-compose/config
+  docker run -d --name ueransim-gnb --network host \
+    -v "$(pwd):/config:ro" free5gc/ueransim:v4.3.0 \
+    /ueransim/nr-gnb -c /config/gnbcfg.yaml
+  sleep 8
+  docker run -d --name ueransim-ue --network host \
+    --device=/dev/net/tun --cap-add=NET_ADMIN \
+    -v "$(pwd):/config:ro" free5gc/ueransim:v4.3.0 \
+    /ueransim/nr-ue -c /config/uecfg.yaml
+
+  # 3. Watch and test
+  docker logs ueransim-ue --tail=20
+  docker exec ueransim-ue ping -c 3 8.8.8.8
+
+Healthy signs: "MM-REGISTERED/NORMAL-SERVICE", "PDU Session
+establishment is successful", ping replies about 17 ms.
+
+If attaching fails, check in this order:
+  1. docker logs core-custom-amf | grep -v health   (did registration finish?)
+  2. docker logs core-custom-smf | grep -v health   (did PFCP succeed?)
+  3. docker logs core-custom-upf                   (any traceback?)
+  4. docker logs ueransim-ue --tail=20             (what does the phone say?)
+Log timestamps now show "UTC / EAT" so you can match them to your watch.
+
+--------------------------------------------------------------------------------
+PART 8 - MINI GLOSSARY (PLAIN WORDS)
+--------------------------------------------------------------------------------
+
+  IP address        The phone's postal address on the data network.
+  IMSI / SUPI       The phone's subscriber identity (its account number).
+  PLMN              The network's name code (here MCC 001 / MNC 010).
+  PDU session       One phone's data connection (like one open call line).
+  TEID              Tunnel ID - a locker number for the phone's data pipe.
+  F-SEID            Control-session ID used between SMF and UPF.
+  NAS               The phone's private language with the core (signalling).
+  NGAP              The tower's language with the core (signalling).
+  PFCP              SMF's language for building pipes in the UPF.
+  GTP-U             The tunnels that actually carry user data.
+  SCTP              The reliable transport under NGAP (tower<->core).
+  DNN / APN         The name of the data service ("internet" here).
+  DPI               Deep packet inspection: looking inside packets to
+                    apply policy/charging. Planned later, not built yet.
+  EAT               East Africa Time = UTC+3. Logs now show UTC and EAT.
+
+================================================================================
+END OF GUIDE - next milestone: multi-phone dynamic IP lifecycle (Part 6)
+================================================================================
