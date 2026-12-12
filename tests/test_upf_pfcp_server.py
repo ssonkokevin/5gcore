@@ -1,5 +1,8 @@
 import os
+import socket
 import sys
+import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -141,6 +144,56 @@ class UPFPFCPIntegrationTests(unittest.TestCase):
         self.assertEqual(response_header["seid"], cp_seid)
         self.assertEqual(next(ie["data"] for ie in response_ies if ie["type"] == 19), b"\x40")
         self.assertFalse(self.server.sessions)
+
+
+class PFCPServeLoopResilienceTests(unittest.TestCase):
+    def test_handler_exception_does_not_kill_listener(self):
+        server = PFCPServer(
+            node_id="upf.test.local",
+            n4_address="127.0.0.1",
+            n3_address="127.0.0.1",
+        )
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+        probe.close()
+
+        original_handle = server.handle_packet
+        calls = []
+
+        def flaky(packet, peer):
+            calls.append(packet)
+            if len(calls) == 1:
+                raise RuntimeError("simulated handler failure")
+            return original_handle(packet, peer)
+
+        server.handle_packet = flaky
+        stop = threading.Event()
+        thread = threading.Thread(
+            target=server.serve_forever,
+            args=("127.0.0.1", port, stop),
+            daemon=True,
+        )
+        thread.start()
+        try:
+            junk = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            junk.sendto(b"junk-packet", ("127.0.0.1", port))
+            junk.close()
+
+            deadline = time.time() + 5
+            while not calls and time.time() < deadline:
+                time.sleep(0.05)
+            self.assertEqual(len(calls), 1)
+            self.assertTrue(thread.is_alive())
+
+            client = PFCPClient({})
+            self.assertTrue(client.association_setup("127.0.0.1", port))
+            for sock in client.sockets.values():
+                sock.close()
+        finally:
+            stop.set()
+            thread.join(timeout=5)
+        self.assertFalse(thread.is_alive())
 
 
 if __name__ == "__main__":

@@ -477,6 +477,24 @@ the static core-net IP 172.30.0.30 (UPF_CORE_IP), matching
 upf_topology.json, instead of a dynamic address the SMF cannot
 dial reliably.
 
+Problem 12 — PFCP Session Establishment timeout after fresh SMF
+  provisioning: the SMF logged "PFCP Association established" then,
+  5 s later, "PFCP Session Establishment failed: timed out" and a
+  500 on sm-contexts create, although the same flow had worked
+  earlier the same day. Cause: pfcp_server.serve_forever called
+  handle_packet with no exception guard, so any unexpected error
+  escaping the handler (anything that is not PFCPError /
+  ValueError / KeyError) killed the PFCP listener thread;
+  upf_server then raised "UPF listener exited unexpectedly" and
+  the whole UPF process died, so no establishment response ever
+  came back. Fix: the serve loop now wraps handle_packet/sendto
+  in a broad try/except that logs the traceback and keeps
+  serving -- one bad packet must never take down the control
+  plane. Regression test: PFCPServeLoopResilienceTests (loopback
+  UDP; handler forced to raise once; the next association still
+  succeeds). If it recurs, `docker logs core-custom-upf` around
+  the failure now shows the traceback instead of a dead listener.
+
 ================================================================================
 SECTION 5 — WHAT IS STILL NOT IMPLEMENTED (FUTURE WORK)
 ================================================================================

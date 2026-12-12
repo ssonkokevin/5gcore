@@ -518,8 +518,13 @@ class PFCPServer:
                     if not stop.is_set():
                         raise
                     break
-                response = self.handle_packet(packet, peer)
-                if response:
-                    sock.sendto(response, peer)
+                try:
+                    response = self.handle_packet(packet, peer)
+                    if response:
+                        sock.sendto(response, peer)
+                except Exception:
+                    # A single malformed PFCP packet must never kill the
+                    # control-plane listener (and with it the whole UPF).
+                    log.exception("PFCP packet handling failed from %s:%s", peer[0], peer[1])
         finally:
             sock.close()
