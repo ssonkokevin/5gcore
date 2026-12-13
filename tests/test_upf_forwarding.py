@@ -216,6 +216,25 @@ class GtpuCodecTests(unittest.TestCase):
         with self.assertRaises(GtpuError):
             decode_gtpu(b"\xff\xff\x00\x00\x00\x00\x00\x00")
 
+    def test_decode_skips_pdu_session_container_extension_header(self):
+        # Mirror of the VM capture: flags 0x34 (E bit set), TEID 3,
+        # optional field with Next Extension Header Type 0x85, one
+        # 4-octet extension header (01 10 09 00), then the inner IP.
+        payload = ipv4_packet(UE_IP, "8.8.8.8")
+        header = struct.pack("!BBHIHBB", 0x34, 0xFF, len(payload) + 8, 3, 0, 0, 0x85)
+        ext = bytes((0x01, 0x10, 0x09, 0x00))
+        msg = decode_gtpu(header + ext + payload)
+        self.assertEqual(msg.msg_type, 0xFF)
+        self.assertEqual(msg.teid, 3)
+        self.assertEqual(msg.payload, payload)
+        self.assertEqual(ipv4_addrs(msg.payload), (UE_IP, "8.8.8.8"))
+
+    def test_decode_rejects_truncated_extension_header(self):
+        payload = ipv4_packet(UE_IP, "8.8.8.8")
+        header = struct.pack("!BBHIHBB", 0x34, 0xFF, len(payload) + 8, 3, 0, 0, 0x85)
+        with self.assertRaises(GtpuError):
+            decode_gtpu(header + payload)
+
 
 class NetworkSetupRobustnessTests(unittest.TestCase):
     def test_run_best_effort_missing_binary_does_not_raise(self):

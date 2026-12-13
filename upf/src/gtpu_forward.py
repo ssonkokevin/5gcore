@@ -119,7 +119,16 @@ def decode_gtpu(data: bytes) -> GtpuMessage:
         if len(data) < offset + 4:
             raise GtpuError("GTP-U optional fields truncated")
         seq = struct.unpack("!H", data[offset:offset + 2])[0]
+        next_ext_type = data[offset + 3]
         offset += 4
+        while next_ext_type != 0:  # extension header chain (e.g. PDU Session Container)
+            if offset >= 8 + length:
+                raise GtpuError("GTP-U extension header truncated")
+            ext_len = data[offset] * 4
+            if ext_len < 4 or offset + ext_len > 8 + length:
+                raise GtpuError("GTP-U extension header length invalid")
+            next_ext_type = data[offset + ext_len - 1]
+            offset += ext_len
     return GtpuMessage(msg_type, teid, seq, bytes(data[offset:8 + length]))
 
 
