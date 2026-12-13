@@ -82,7 +82,7 @@ class SimCardRecord(BaseModel):
     k: Optional[str] = None               # 5G root key (256-bit hex / K4)
     op: Optional[str] = None              # OP (operator variant)
     opc: Optional[str] = None             # OPc (derived)
-    sqn: int = 0
+    sqn: Optional[int] = None           # None = not in file; preserve stored SQN on re-import
     amf: str = "8000"
     networkAccessMode: int = 2            # 0=GPRS,1=CS,2=Both,3=5G
     subscriberStatus: int = 0             # 0=Active
@@ -166,6 +166,15 @@ def provision_sim_card(record: SimCardRecord, batch_id: Optional[str] = None) ->
         # Per-authentication keys are never stored against the subscriber.
         keys_5g = {"k_asme": None, "k_seaf": None, "k_ausf": None}
 
+        # A file without an sqn must not reset the live SQN to 0 on
+        # re-provisioning; preserve the stored value (0 for new rows).
+        if record.sqn is None:
+            cur_h.execute("SELECT sqn FROM tbl_subscriber WHERE imsi=%s", (record.imsi,))
+            existing_row = cur_h.fetchone()
+            effective_sqn = int(existing_row[0]) if existing_row else 0
+        else:
+            effective_sqn = record.sqn
+
         cur_h.execute(
             """INSERT INTO tbl_subscriber
                (imsi, msisdn, imei, imei_sv, k, ki, op, opc, sqn, amf,
@@ -177,7 +186,7 @@ def provision_sim_card(record: SimCardRecord, batch_id: Optional[str] = None) ->
                 batch_id, mvno_mcc, mvno_mnc)
                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                ON DUPLICATE KEY UPDATE
-                msisdn=VALUES(msisdn), k=VALUES(k), ki=VALUES(ki), op=VALUES(op), opc=VALUES(opc),
+                msisdn=VALUES(msisdn), k=COALESCE(VALUES(k), k), ki=COALESCE(VALUES(ki), ki), op=COALESCE(VALUES(op), op), opc=COALESCE(VALUES(opc), opc),
                 sqn=VALUES(sqn), amf=VALUES(amf),
                 k_asme=VALUES(k_asme), k_seaf=VALUES(k_seaf), k_ausf=VALUES(k_ausf),
                 network_access_mode=VALUES(network_access_mode),
@@ -188,7 +197,7 @@ def provision_sim_card(record: SimCardRecord, batch_id: Optional[str] = None) ->
             (
                 record.imsi, record.msisdn, None, None,
                 record.k, record.ki, record.op, opc,
-                record.sqn, record.amf,
+                effective_sqn, record.amf,
                 keys_5g["k_asme"], keys_5g["k_seaf"], keys_5g["k_ausf"],
                 None, None,
                 mode, record.subscriberStatus, record.roamingRestricted,
@@ -280,8 +289,8 @@ def provision_sim_card(record: SimCardRecord, batch_id: Optional[str] = None) ->
                 odb_data, source_system, last_synced_at)
                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'udm',%s)
                ON DUPLICATE KEY UPDATE
-                msisdn=VALUES(msisdn), k=VALUES(k), ki=VALUES(ki),
-                op=VALUES(op), opc=VALUES(opc), sqn=VALUES(sqn), amf=VALUES(amf),
+                msisdn=VALUES(msisdn), k=COALESCE(VALUES(k), k), ki=COALESCE(VALUES(ki), ki),
+                op=COALESCE(VALUES(op), op), opc=COALESCE(VALUES(opc), opc), sqn=VALUES(sqn), amf=VALUES(amf),
                 k_asme=VALUES(k_asme),
                 network_access_mode=VALUES(network_access_mode),
                 subscriber_status=VALUES(subscriber_status),
@@ -291,7 +300,7 @@ def provision_sim_card(record: SimCardRecord, batch_id: Optional[str] = None) ->
             (
                 record.imsi, record.msisdn,
                 record.k, record.ki, record.op, opc,
-                record.sqn, record.amf, keys_5g["k_asme"],
+                effective_sqn, record.amf, keys_5g["k_asme"],
                 mode, record.subscriberStatus, record.roamingRestricted,
                 json.dumps({}),
                 datetime.now(timezone.utc).isoformat(),
@@ -572,7 +581,7 @@ def parse_batch_file(content: bytes, filename: str) -> List[SimCardRecord]:
                 k=row.get("k") or None,
                 op=row.get("op") or None,
                 opc=row.get("opc") or None,
-                sqn=int(row.get("sqn", "0")),
+                sqn=int(row["sqn"]) if row.get("sqn") not in (None, "") else None,
                 amf=row.get("amf", "8000"),
                 networkAccessMode=int(row.get("networkAccessMode", "2")),
                 subscriberStatus=int(row.get("subscriberStatus", "0")),

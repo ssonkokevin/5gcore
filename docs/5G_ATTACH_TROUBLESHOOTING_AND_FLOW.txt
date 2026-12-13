@@ -650,7 +650,8 @@ Problem 19 — after the Problem 18 fix, AKA reached the UE but every
   when the CSV has no sqn column, so the Problem 18 re-import reset
   both live SQNs to 0 (same class as the k-nullification); fix:
   preserve the stored SQN when the column is absent/empty, 0 for new
-  rows, explicit sqn still honoured. (2) UDM's AUTS resync generated
+  rows, explicit sqn still honoured (same preservation later applied
+  to the provisioning_importer.py upserts for consistency); (2) UDM's AUTS resync generated
   the new vector at exactly the recovered SQN_MS. UERANSIM's
   SqnManager (IND = low 5 bits, SEQ = SQN>>5) requires the SEQ for a
   given IND slot to strictly increase, so SQN_MS and SQN_MS+1 (same
