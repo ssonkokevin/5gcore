@@ -206,6 +206,17 @@ def _five_g_root_key(creds: Dict[str, Any]) -> str:
     return key
 
 
+def _resync_vector_sqn(sqn_ms: int) -> int:
+    """Vector SQN after AUTS resync: SQN_MS advanced by one SEQ step.
+
+    SQN is SEQ (high bits) || IND (low 5 bits). The UE rejects a vector
+    whose SEQ does not strictly exceed the SEQ last accepted for that
+    IND, so the resynchronised vector must bump SEQ (+32) while keeping
+    IND, rather than SQN_MS or SQN_MS+1 (same SEQ, rejected forever).
+    """
+    return sqn_ms + (1 << 5)
+
+
 def _generate_with_sqn_cas(imsi: str, build):
     """Build a vector from the current SQN, then advance SQN conditionally.
 
@@ -1225,8 +1236,14 @@ def generate_auth_data(supi_or_suci: str, req: GenerateAuthDataRequest):
                     status_code=403,
                     detail="AUTS_VERIFICATION_FAILED: MAC-S mismatch",
                 )
+            # TS 33.102 §6.3.3 resync: adopt the UE's SQN_MS, then advance
+            # by one full SEQ step (low 5 bits are IND; +32 increments SEQ
+            # and preserves IND). A plain +1 lands in the same SEQ, which
+            # UERANSIM's per-IND check rejects (seq must strictly increase
+            # per IND slot), looping synch failures forever.
+            sqn = _resync_vector_sqn(sqn)
             logger.debug(
-                "5G-AKA: recovered SQNms=%d from AUTS for %s", sqn, imsi
+                "5G-AKA: recovered SQNms from AUTS for %s; vector SQN=%d", imsi, sqn
             )
 
         av = crypto.generate_5g_he_av(
@@ -3094,6 +3111,16 @@ async def batch_upload(
                     "k_seaf": rec.get("k_seaf"),
                     "k_ausf": rec.get("k_ausf"),
                 }
+
+                # A CSV without an sqn column must not reset the live SQN
+                # to 0 on re-import (that desyncs every attached UE);
+                # preserve the stored value, defaulting to 0 for new rows.
+                if rec.get("sqn") in (None, ""):
+                    cur.execute("SELECT sqn FROM tbl_subscriber WHERE imsi=%s", (imsi,))
+                    existing_row = cur.fetchone()
+                    sqn_value = int(existing_row[0]) if existing_row else 0
+                else:
+                    sqn_value = int(rec["sqn"])
                 
                 cur.execute(
                     """INSERT INTO tbl_subscriber
@@ -3120,7 +3147,7 @@ async def batch_upload(
                         batch_id=VALUES(batch_id)""",
                     (imsi,
                      rec.get("msisdn"), rec.get("imei"), rec.get("imei_sv"), k, ki, op, opc,
-                     int(rec.get("sqn", 0)), rec.get("amf", "8000").upper(),
+                     sqn_value, rec.get("amf", "8000").upper(),
                      keys_5g["k_asme"], keys_5g["k_seaf"], keys_5g["k_ausf"],
                      rec.get("kc"), rec.get("sres"),
                      int(rec.get("network_access_mode", default_network_access_mode)),

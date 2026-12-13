@@ -11,7 +11,10 @@ Covers:
   * ``_five_g_root_key`` K->Ki fallback: AuC CSVs carrying only Ki must
     still authenticate over 5G-AKA (regression: AUSF HTTP 400 from
     "5G credentials not provisioned" after a ki-only batch import
-    nullified tbl_subscriber.k).
+    nullified tbl_subscriber.k);
+  * ``_resync_vector_sqn``: AUTS resync must advance SQN by one SEQ
+    step (+32), or UERANSIM rejects every resynchronised vector
+    (cause 21 synch-failure loop against a fresh UE).
 """
 
 import importlib.util
@@ -30,6 +33,7 @@ from udm.src.udm_server import (  # noqa: E402
     _five_g_root_key,
     _ipv4_to_int,
     _int_to_ipv4,
+    _resync_vector_sqn,
     resolve_batch_apn,
 )
 
@@ -56,6 +60,35 @@ class FiveGRootKeyTests(unittest.TestCase):
         with self.assertRaises(HTTPException) as ctx:
             _five_g_root_key({"k": None, "ki": None})
         self.assertEqual(ctx.exception.status_code, 400)
+
+
+def _ueransim_check_sqn(sqn_arr, sqn):
+    """Mirror UERANSIM SqnManager::checkSqn (indBitLen=5)."""
+    seq, ind = sqn >> 5, sqn & 31
+    if seq <= sqn_arr[ind] >> 5:
+        return False
+    sqn_arr[ind] = sqn
+    return True
+
+
+class ResyncVectorSqnTests(unittest.TestCase):
+    def test_advances_seq_by_one_preserving_ind(self):
+        for sqn_ms in (0, 1, 31, 32, 37, 1057):
+            vector_sqn = _resync_vector_sqn(sqn_ms)
+            self.assertEqual(vector_sqn >> 5, (sqn_ms >> 5) + 1)
+            self.assertEqual(vector_sqn & 31, sqn_ms & 31)
+            self.assertGreater(vector_sqn, sqn_ms)
+
+    def test_fresh_ueransim_accepts_resync_vector(self):
+        # Regression (VM 2026-12-13): fresh UE, SQN-MS=0. Vectors at
+        # SQN_MS and SQN_MS+1 sit in SEQ 0 and are rejected per-IND;
+        # the resync vector at 32 (SEQ 1) must be accepted.
+        arr = [0] * 32
+        self.assertFalse(_ueransim_check_sqn(list(arr), 0))
+        self.assertFalse(_ueransim_check_sqn(list(arr), 1))
+        self.assertTrue(_ueransim_check_sqn(arr, _resync_vector_sqn(0)))
+        # and the following normal vectors (stored+1, +2, ...) keep passing
+        self.assertTrue(_ueransim_check_sqn(arr, _resync_vector_sqn(0) + 1))
 
 
 class ResolveBatchApnTests(unittest.TestCase):

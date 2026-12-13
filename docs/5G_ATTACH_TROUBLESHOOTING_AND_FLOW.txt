@@ -642,6 +642,26 @@ Problem 18 — after Slice 2 import, ALL registrations failed with AUSF
   (_five_g_root_key fallback, both templates, both importer modes).
   VM flow: import AuC file first, then static-IP file, then attach.
 
+Problem 19 — after the Problem 18 fix, AKA reached the UE but every
+  attempt failed with cause 21 (SQN out of range) and the AMF resync
+  looped forever: UE showed "Received SQN [000000000003] SQN-MS
+  [000000000000]" (191) and SQN 0/0 (192). Two compounding defects:
+  (1) the AuC batch upsert wrote sqn=VALUES(sqn) with a default of 0
+  when the CSV has no sqn column, so the Problem 18 re-import reset
+  both live SQNs to 0 (same class as the k-nullification); fix:
+  preserve the stored SQN when the column is absent/empty, 0 for new
+  rows, explicit sqn still honoured. (2) UDM's AUTS resync generated
+  the new vector at exactly the recovered SQN_MS. UERANSIM's
+  SqnManager (IND = low 5 bits, SEQ = SQN>>5) requires the SEQ for a
+  given IND slot to strictly increase, so SQN_MS and SQN_MS+1 (same
+  SEQ, e.g. SEQ 0 for SQN<32 against a fresh UE) are rejected
+  forever; fix: _resync_vector_sqn() advances by one SEQ step (+32,
+  IND preserved, stored value recovered+33). Tests:
+  tests/test_udm_batch.py ResyncVectorSqnTests (mirrors checkSqn)
+  and the updated test_udm_auth AUTS expectation. VM signal on
+  success: one cause-21 failure, resync request, UE "Received SQN
+  [000000000020]", authentication succeeds, MM-REGISTERED, tun up.
+
 ================================================================================
 SECTION 5 — WHAT IS STILL NOT IMPLEMENTED (FUTURE WORK)
 ================================================================================

@@ -154,8 +154,11 @@ class TestGenerateAuthData(unittest.TestCase):
                                         self.m.f5(K, used_rand))),
             "big",
         )
-        self.assertEqual(recovered, sqn_ms)
-        self.assertEqual(self.udr.patches[-1][1], f"{sqn_ms + 1:012X}")
+        # Resync advances one SEQ step (+32, IND preserved): a vector at
+        # SQN_MS itself (or +1, same SEQ) is rejected by UERANSIM's
+        # per-IND SEQ check, looping synch failures (VM 2026-12-13).
+        self.assertEqual(recovered, sqn_ms + (1 << 5))
+        self.assertEqual(self.udr.patches[-1][1], f"{sqn_ms + (1 << 5) + 1:012X}")
 
     def test_bad_auts_is_rejected_without_advancing_sqn(self):
         rand = bytes.fromhex("23553cbe9637a89d218ae64dae47bf35")
