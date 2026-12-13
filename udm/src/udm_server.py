@@ -37,6 +37,7 @@ Endpoints:
 
 import csv
 import io
+import ipaddress
 import json
 import logging
 import os
@@ -2911,6 +2912,44 @@ def create_network_node(node: NetworkNodeBase):
 # ============================================================================
 # Batch Upload (CSV/JSON)
 # ============================================================================
+def _ipv4_to_int(value: str) -> int:
+    return int(ipaddress.IPv4Address(value))
+
+
+def _int_to_ipv4(value: int) -> str:
+    return str(ipaddress.IPv4Address(value))
+
+
+def resolve_batch_apn(
+    rec: Dict[str, Any],
+    default_dnn: str,
+    sequential_next: Optional[int],
+    taken_ipv4: set,
+):
+    """Resolve (dnn, ipv4_addr_alloc, static_ipv4, sequential_next) for a batch row.
+
+    Precedence: explicit ``static_ipv4`` column > sequential assignment
+    from ``assign_static_from`` > ``ipv4_addr_alloc`` column > dynamic.
+    ``taken_ipv4`` holds canonical IPv4 strings claimed explicitly
+    anywhere in the file so sequential assignment skips them.
+    """
+    dnn = rec.get("dnn") or rec.get("apn") or default_dnn
+    static_ipv4 = rec.get("static_ipv4") or None
+    alloc_mode = (rec.get("ipv4_addr_alloc") or "").strip().lower()
+    if static_ipv4:
+        return dnn, "static", str(ipaddress.IPv4Address(static_ipv4)), sequential_next
+    if sequential_next is not None:
+        candidate = sequential_next
+        while _int_to_ipv4(candidate) in taken_ipv4:
+            candidate += 1
+        return dnn, "static", _int_to_ipv4(candidate), candidate + 1
+    if alloc_mode == "static":
+        raise ValueError("ipv4_addr_alloc=static requires static_ipv4")
+    if alloc_mode not in ("dynamic", "dhcp"):
+        alloc_mode = "dynamic"
+    return dnn, alloc_mode, None, sequential_next
+
+
 @app.post("/subscribers/batch", response_model=BatchUploadResponse)
 async def batch_upload(
     file: UploadFile = File(...),
@@ -2921,14 +2960,22 @@ async def batch_upload(
     default_k: Optional[str] = Form(None),
     default_network_access_mode: int = Form(2),
     default_subscriber_status: int = Form(0),
+    default_dnn: str = Form("internet"),
+    assign_static_from: Optional[str] = Form(None),
 ):
     """Upload CSV/JSON with 10k+ SIMs.
-    
+
     CSV columns: imsi,msisdn,imei,k,ki,op,opc,sqn,amf,k_asme,k_seaf,k_ausf,kc,sres,
                  network_access_mode,subscriber_status,roaming_restricted,ambr_ul,ambr_dl,
-                 prose_enabled,redcap_allowed,ntn_allowed,eredcap_allowed,xr_allowed,aiml_allowed
-    
+                 prose_enabled,redcap_allowed,ntn_allowed,eredcap_allowed,xr_allowed,aiml_allowed,
+                 dnn (or apn),static_ipv4,ipv4_addr_alloc
+
     Minimum required: imsi (15 digits). Others auto-derived if keys provided.
+
+    Each row also gets a 5G subscription and an APN/DNN profile. The
+    profile's IP allocation is: explicit static_ipv4 column (mode
+    static) > sequential assignment starting at assign_static_from >
+    ipv4_addr_alloc column > dynamic.
     """
     batch_id = batch_id or f"batch-{uuid.uuid4().hex[:12]}"
     content = await file.read()
@@ -2948,7 +2995,25 @@ async def batch_upload(
     successful = 0
     failed = 0
     errors = []
-    
+
+    sequential_next: Optional[int] = None
+    taken_ipv4 = set()
+    for rec in records:
+        claimed = rec.get("static_ipv4")
+        if claimed:
+            try:
+                taken_ipv4.add(str(ipaddress.IPv4Address(claimed)))
+            except ValueError:
+                pass  # the per-row resolve reports it as a row error
+    if assign_static_from:
+        try:
+            sequential_next = _ipv4_to_int(assign_static_from)
+        except ValueError:
+            raise HTTPException(
+                status_code=400,
+                detail=f"assign_static_from {assign_static_from!r} is not a valid IPv4 address",
+            )
+
     conn = get_db()
     try:
         cur = conn.cursor()
@@ -3028,6 +3093,31 @@ async def batch_upload(
                      rec.get("xr_allowed", "false").lower() == "true",
                      rec.get("aiml_allowed", "false").lower() == "true",
                      batch_id),
+                )
+
+                dnn_name, alloc_mode, static_ipv4, sequential_next = resolve_batch_apn(
+                    rec, default_dnn, sequential_next, taken_ipv4
+                )
+                cur.execute(
+                    """INSERT INTO tbl_5g_subscription (imsi, supi)
+                       VALUES (%s, %s)
+                       ON DUPLICATE KEY UPDATE supi=VALUES(supi)""",
+                    (imsi, f"imsi-{imsi}"),
+                )
+                cur.execute(
+                    """INSERT INTO tbl_apn_profile
+                           (imsi, apn, pdn_type, ipv4_addr_alloc, static_ipv4,
+                            qci, apn_ambr_ul, apn_ambr_dl, is_default, is_active)
+                       VALUES (%s, %s, 'ipv4', %s, %s, 9, %s, %s, 1, 1)
+                       ON DUPLICATE KEY UPDATE
+                           ipv4_addr_alloc=VALUES(ipv4_addr_alloc),
+                           static_ipv4=VALUES(static_ipv4),
+                           apn_ambr_ul=VALUES(apn_ambr_ul),
+                           apn_ambr_dl=VALUES(apn_ambr_dl),
+                           is_default=1, is_active=1""",
+                    (imsi, dnn_name, alloc_mode, static_ipv4,
+                     int(rec.get("ambr_ul") or 100000000),
+                     int(rec.get("ambr_dl") or 100000000)),
                 )
                 successful += 1
             except Exception as e:

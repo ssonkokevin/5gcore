@@ -1,0 +1,144 @@
+"""Batch subscriber provisioning: IP-assignment resolution + importer script.
+
+    python -m unittest tests.test_udm_batch
+
+Covers the UDM ``resolve_batch_apn`` precedence (explicit static_ipv4 >
+sequential ``assign_static_from`` > ipv4_addr_alloc > dynamic) and the
+stdlib importer in scripts/import_subscribers.py (CSV load/validate,
+dry-run resolution, multipart body shape).
+"""
+
+import importlib.util
+import ipaddress
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from udm.src.udm_server import _ipv4_to_int, _int_to_ipv4, resolve_batch_apn  # noqa: E402
+
+_spec = importlib.util.spec_from_file_location(
+    "import_subscribers", ROOT / "scripts" / "import_subscribers.py")
+importer = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(importer)
+
+
+class ResolveBatchApnTests(unittest.TestCase):
+    def test_dynamic_by_default(self):
+        dnn, mode, static, seq = resolve_batch_apn({}, "internet", None, set())
+        self.assertEqual((dnn, mode, static, seq), ("internet", "dynamic", None, None))
+
+    def test_explicit_static_wins_and_keeps_sequential_counter(self):
+        seq0 = _ipv4_to_int("10.60.0.10")
+        dnn, mode, static, seq = resolve_batch_apn(
+            {"static_ipv4": "10.60.0.99", "dnn": "internet"}, "ims", seq0, set())
+        self.assertEqual((dnn, mode, static), ("internet", "static", "10.60.0.99"))
+        self.assertEqual(seq, seq0)
+
+    def test_apn_column_alias(self):
+        dnn, _mode, _static, _seq = resolve_batch_apn(
+            {"apn": "enterprise"}, "internet", None, set())
+        self.assertEqual(dnn, "enterprise")
+
+    def test_sequential_skips_explicitly_taken(self):
+        taken = {"10.60.0.10", "10.60.0.11"}
+        seq = _ipv4_to_int("10.60.0.10")
+        _dnn, mode, static, seq = resolve_batch_apn({}, "internet", seq, taken)
+        self.assertEqual((mode, static), ("static", "10.60.0.12"))
+        self.assertEqual(_int_to_ipv4(seq), "10.60.0.13")
+        _dnn, mode, static, seq = resolve_batch_apn({}, "internet", seq, taken)
+        self.assertEqual(static, "10.60.0.13")
+        self.assertEqual(_int_to_ipv4(seq), "10.60.0.14")
+
+    def test_static_mode_without_ip_is_an_error(self):
+        with self.assertRaises(ValueError):
+            resolve_batch_apn(
+                {"ipv4_addr_alloc": "static"}, "internet", None, set())
+
+    def test_invalid_explicit_ip_is_an_error(self):
+        with self.assertRaises(ValueError):
+            resolve_batch_apn(
+                {"static_ipv4": "999.1.1.1"}, "internet", None, set())
+
+    def test_dhcp_mode_passes_through(self):
+        _dnn, mode, static, _seq = resolve_batch_apn(
+            {"ipv4_addr_alloc": "dhcp"}, "internet", None, set())
+        self.assertEqual((mode, static), ("dhcp", None))
+
+
+CSV_TEXT = (
+    "imsi,msisdn,ki,opc,dnn,static_ipv4\n"
+    "001010000000191,,465B5CE8B199B49FAA5F7A28DA232EF5,E8ED289DEBA952E4283B54E88E6183CA,internet,\n"
+    "001010000000192,,465B5CE8B199B49FAA5F7A28DA232EF5,E8ED289DEBA952E4283B54E88E6183CA,internet,10.60.0.99\n"
+)
+
+
+class ImporterScriptTests(unittest.TestCase):
+    def _csv_path(self, text):
+        tmp = tempfile.NamedTemporaryFile(
+            "w", suffix=".csv", delete=False, encoding="utf-8")
+        tmp.write(text)
+        tmp.close()
+        self.addCleanup(Path(tmp.name).unlink)
+        return tmp.name
+
+    def test_load_and_validate_template_shape(self):
+        rows = importer.load_rows(self._csv_path(CSV_TEXT))
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["imsi"], "001010000000191")
+        self.assertIsNone(rows[0]["static_ipv4"])
+        self.assertEqual(importer.validate_rows(rows), [])
+
+    def test_validate_flags_bad_imsi_bad_ip_and_duplicates(self):
+        rows = importer.load_rows(self._csv_path(
+            "imsi,static_ipv4\n"
+            "123,999.1.1.1\n"
+            "001010000000191,10.60.0.9\n"
+            "001010000000191,10.60.0.9\n"
+        ))
+        problems = importer.validate_rows(rows)
+        self.assertTrue(any("not 15 digits" in p for p in problems))
+        self.assertTrue(any("not an IPv4" in p for p in problems))
+        self.assertTrue(any("duplicate imsi" in p for p in problems))
+        self.assertTrue(any("already used" in p for p in problems))
+
+    def test_resolve_preview_sequential_skips_explicit(self):
+        rows = importer.load_rows(self._csv_path(CSV_TEXT))
+        plan = importer.resolve_preview(rows, "internet", "10.60.0.98")
+        self.assertEqual(plan[0]["ipv4_addr_alloc"], "static")
+        self.assertEqual(plan[0]["static_ipv4"], "10.60.0.98")
+        self.assertEqual(plan[1]["static_ipv4"], "10.60.0.99")
+
+        plan = importer.resolve_preview(rows, "internet", "10.60.0.99")
+        self.assertEqual(plan[0]["static_ipv4"], "10.60.0.100")
+
+    def test_template_file_is_valid(self):
+        rows = importer.load_rows(str(ROOT / "scripts" / "subscribers_template.csv"))
+        self.assertEqual(importer.validate_rows(rows), [])
+        self.assertEqual(len(rows), 2)
+
+    def test_multipart_body_shape(self):
+        body, content_type = importer.build_multipart(
+            b"imsi\n1\n", "subs.csv",
+            {"default_dnn": "internet", "assign_static_from": None})
+        text = body.decode("utf-8")
+        self.assertTrue(content_type.startswith("multipart/form-data; boundary="))
+        self.assertIn('name="file"; filename="subs.csv"', text)
+        self.assertIn('name="default_dnn"', text)
+        self.assertNotIn("assign_static_from", text)
+        self.assertIn("imsi\n1\n", text)
+
+    def test_dry_run_main_succeeds(self):
+        path = self._csv_path(CSV_TEXT)
+        self.assertEqual(importer.main(["--csv", path, "--dry-run"]), 0)
+
+    def test_main_rejects_invalid_csv(self):
+        path = self._csv_path("imsi\n123\n")
+        self.assertEqual(importer.main(["--csv", path, "--dry-run"]), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -599,6 +599,25 @@ Problem 16 — multi-user IP: static-IP-ok in UDM but dropped by SMF, and
   normalize snake/camel, create reject-before-PFCP and
   claim-then-release-on-PFCP-failure).
 
+Problem 17 — bulk SIM provisioning created identities but no session
+  profile, so batch-uploaded subscribers could not get sm-data (and
+  could never carry a static IP): POST /subscribers/batch upserted
+  tbl_subscriber only. Without tbl_5g_subscription the sm-data handler
+  404s, and without tbl_apn_profile there is no DNN, no AMBR and no
+  static_ipv4 to emit. Vendor bulk practice (D:\core dpi) is a
+  subscriber CSV fed to a provisioning tool per row. Fix: batch rows
+  now also upsert tbl_5g_subscription (imsi-<imsi> SUPI) and
+  tbl_apn_profile (uk_imsi_apn), resolving the IP mode by precedence
+  explicit static_ipv4 column > sequential --assign-static-from >
+  ipv4_addr_alloc column > dynamic (resolve_batch_apn). New stdlib
+  importer scripts/import_subscribers.py (load/validate/dry-run plan/
+  multipart upload to /subscribers/batch) + template
+  scripts/subscribers_template.csv (row 191 dynamic, row 192 static
+  10.60.0.99). Tests: tests/test_udm_batch.py (resolution precedence,
+  sequential skip-taken, importer validation/multipart/dry-run).
+  VM use: python3 scripts/import_subscribers.py --csv <file> \
+  --url http://127.0.0.1:8080 (UDM port as published), then attach.
+
 ================================================================================
 SECTION 5 — WHAT IS STILL NOT IMPLEMENTED (FUTURE WORK)
 ================================================================================
