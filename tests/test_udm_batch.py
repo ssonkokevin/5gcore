@@ -1,11 +1,17 @@
-"""Batch subscriber provisioning: IP-assignment resolution + importer script.
+"""Batch provisioning: IP-assignment resolution, importer script, 5G root key.
 
     python -m unittest tests.test_udm_batch
 
-Covers the UDM ``resolve_batch_apn`` precedence (explicit static_ipv4 >
-sequential ``assign_static_from`` > ipv4_addr_alloc > dynamic) and the
-stdlib importer in scripts/import_subscribers.py (CSV load/validate,
-dry-run resolution, multipart body shape).
+Covers:
+  * UDM ``resolve_batch_apn`` precedence (explicit static_ipv4 >
+    sequential ``assign_static_from`` > ipv4_addr_alloc > dynamic) —
+    used by the static-IP upload;
+  * the stdlib importer in scripts/import_subscribers.py (CSV
+    load/validate, dry-run resolution for both modes, multipart shape);
+  * ``_five_g_root_key`` K->Ki fallback: AuC CSVs carrying only Ki must
+    still authenticate over 5G-AKA (regression: AUSF HTTP 400 from
+    "5G credentials not provisioned" after a ki-only batch import
+    nullified tbl_subscriber.k).
 """
 
 import importlib.util
@@ -18,12 +24,38 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from udm.src.udm_server import _ipv4_to_int, _int_to_ipv4, resolve_batch_apn  # noqa: E402
+from fastapi import HTTPException  # noqa: E402
+
+from udm.src.udm_server import (  # noqa: E402
+    _five_g_root_key,
+    _ipv4_to_int,
+    _int_to_ipv4,
+    resolve_batch_apn,
+)
 
 _spec = importlib.util.spec_from_file_location(
     "import_subscribers", ROOT / "scripts" / "import_subscribers.py")
 importer = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(importer)
+
+
+class FiveGRootKeyTests(unittest.TestCase):
+    def test_k_wins_when_present(self):
+        self.assertEqual(
+            _five_g_root_key({"k": "AA" * 16, "ki": "BB" * 16}), "AA" * 16)
+
+    def test_ki_fallback_when_k_missing(self):
+        # Regression: ki-only AuC provisioning (no k column) must still
+        # pass 5G-AKA instead of HTTP 400 "5G credentials not provisioned".
+        self.assertEqual(
+            _five_g_root_key({"k": None, "ki": "465B5CE8B199B49FAA5F7A28DA232EF5"}),
+            "465B5CE8B199B49FAA5F7A28DA232EF5")
+        self.assertEqual(_five_g_root_key({"ki": "BB" * 16}), "BB" * 16)
+
+    def test_neither_key_raises_400(self):
+        with self.assertRaises(HTTPException) as ctx:
+            _five_g_root_key({"k": None, "ki": None})
+        self.assertEqual(ctx.exception.status_code, 400)
 
 
 class ResolveBatchApnTests(unittest.TestCase):
@@ -119,6 +151,18 @@ class ImporterScriptTests(unittest.TestCase):
         rows = importer.load_rows(str(ROOT / "scripts" / "subscribers_template.csv"))
         self.assertEqual(importer.validate_rows(rows), [])
         self.assertEqual(len(rows), 2)
+        # AuC template carries both K and Ki (5G root key must be present).
+        self.assertEqual(rows[0]["k"], "465B5CE8B199B49FAA5F7A28DA232EF5")
+        self.assertEqual(rows[0]["ki"], rows[0]["k"])
+
+    def test_static_ips_template_is_valid(self):
+        rows = importer.load_rows(str(ROOT / "scripts" / "static_ips_template.csv"))
+        self.assertEqual(importer.validate_rows(rows), [])
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["imsi"], "001010000000192")
+        self.assertEqual(rows[0]["static_ipv4"], "10.60.0.99")
+        plan = importer.resolve_preview(rows, "internet", None)
+        self.assertEqual(plan[0]["ipv4_addr_alloc"], "static")
 
     def test_multipart_body_shape(self):
         body, content_type = importer.build_multipart(
@@ -134,6 +178,11 @@ class ImporterScriptTests(unittest.TestCase):
     def test_dry_run_main_succeeds(self):
         path = self._csv_path(CSV_TEXT)
         self.assertEqual(importer.main(["--csv", path, "--dry-run"]), 0)
+
+    def test_static_ips_mode_dry_run_succeeds(self):
+        path = self._csv_path(CSV_TEXT)
+        self.assertEqual(
+            importer.main(["--mode", "static-ips", "--csv", path, "--dry-run"]), 0)
 
     def test_main_rejects_invalid_csv(self):
         path = self._csv_path("imsi\n123\n")

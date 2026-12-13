@@ -192,6 +192,20 @@ def _commit_sqn(imsi: str, etag: str, new_sqn: int) -> bool:
     )
 
 
+def _five_g_root_key(creds: Dict[str, Any]) -> str:
+    """Root key for 5G-AKA: K, falling back to Ki.
+
+    For Milenage, the 5G root key K and the 4G Ki are the same 128-bit
+    secret, and AuC CSVs commonly carry only Ki. The admin auth-vector
+    endpoint already applies this fallback; the Nudm_UEAU path used by
+    AUSF must too, or ki-only provisioning fails with HTTP 400.
+    """
+    key = creds.get("k") or creds.get("ki")
+    if not key:
+        raise HTTPException(status_code=400, detail="5G credentials not provisioned")
+    return key
+
+
 def _generate_with_sqn_cas(imsi: str, build):
     """Build a vector from the current SQN, then advance SQN conditionally.
 
@@ -1186,11 +1200,11 @@ def generate_auth_data(supi_or_suci: str, req: GenerateAuthDataRequest):
     imsi = resolve_identity(supi_or_suci)
 
     def build(creds):
-        if not creds["k"] or not creds["opc"]:
+        if not creds["opc"]:
             raise HTTPException(status_code=400, detail="5G credentials not provisioned")
 
         crypto = get_crypto(creds["opc"])
-        k_bytes = bytes.fromhex(creds["k"])
+        k_bytes = bytes.fromhex(_five_g_root_key(creds))
         sqn = creds["sqn"]
         logger.debug("5G-AKA: using SQN=%d for %s", sqn, imsi)
 
@@ -2950,6 +2964,52 @@ def resolve_batch_apn(
     return dnn, alloc_mode, None, sequential_next
 
 
+def _ensure_5g_subscription(cur, imsi: str) -> None:
+    cur.execute(
+        """INSERT INTO tbl_5g_subscription (imsi, supi)
+           VALUES (%s, %s)
+           ON DUPLICATE KEY UPDATE supi=VALUES(supi)""",
+        (imsi, f"imsi-{imsi}"),
+    )
+
+
+def _upsert_apn_profile(cur, imsi, dnn, alloc_mode, static_ipv4,
+                        ambr_ul, ambr_dl, preserve_ip_assignment=False):
+    """Insert/update the APN profile row for (imsi, dnn).
+
+    preserve_ip_assignment=True (AuC credential uploads): an existing
+    profile keeps its ipv4_addr_alloc/static_ipv4, so an AuC file can
+    never wipe a static-IP assignment made by the separate static-IP
+    upload. New profiles are created dynamic.
+    """
+    if preserve_ip_assignment:
+        cur.execute(
+            """INSERT INTO tbl_apn_profile
+                   (imsi, apn, pdn_type, ipv4_addr_alloc, static_ipv4,
+                    qci, apn_ambr_ul, apn_ambr_dl, is_default, is_active)
+               VALUES (%s, %s, 'ipv4', 'dynamic', NULL, 9, %s, %s, 1, 1)
+               ON DUPLICATE KEY UPDATE
+                   apn_ambr_ul=VALUES(apn_ambr_ul),
+                   apn_ambr_dl=VALUES(apn_ambr_dl),
+                   is_default=1, is_active=1""",
+            (imsi, dnn, ambr_ul, ambr_dl),
+        )
+    else:
+        cur.execute(
+            """INSERT INTO tbl_apn_profile
+                   (imsi, apn, pdn_type, ipv4_addr_alloc, static_ipv4,
+                    qci, apn_ambr_ul, apn_ambr_dl, is_default, is_active)
+               VALUES (%s, %s, 'ipv4', %s, %s, 9, %s, %s, 1, 1)
+               ON DUPLICATE KEY UPDATE
+                   ipv4_addr_alloc=VALUES(ipv4_addr_alloc),
+                   static_ipv4=VALUES(static_ipv4),
+                   apn_ambr_ul=VALUES(apn_ambr_ul),
+                   apn_ambr_dl=VALUES(apn_ambr_dl),
+                   is_default=1, is_active=1""",
+            (imsi, dnn, alloc_mode, static_ipv4, ambr_ul, ambr_dl),
+        )
+
+
 @app.post("/subscribers/batch", response_model=BatchUploadResponse)
 async def batch_upload(
     file: UploadFile = File(...),
@@ -2961,21 +3021,22 @@ async def batch_upload(
     default_network_access_mode: int = Form(2),
     default_subscriber_status: int = Form(0),
     default_dnn: str = Form("internet"),
-    assign_static_from: Optional[str] = Form(None),
 ):
-    """Upload CSV/JSON with 10k+ SIMs.
+    """Upload AuC credential CSV/JSON with 10k+ SIMs.
 
     CSV columns: imsi,msisdn,imei,k,ki,op,opc,sqn,amf,k_asme,k_seaf,k_ausf,kc,sres,
                  network_access_mode,subscriber_status,roaming_restricted,ambr_ul,ambr_dl,
                  prose_enabled,redcap_allowed,ntn_allowed,eredcap_allowed,xr_allowed,aiml_allowed,
-                 dnn (or apn),static_ipv4,ipv4_addr_alloc
+                 dnn (or apn)
 
     Minimum required: imsi (15 digits). Others auto-derived if keys provided.
 
-    Each row also gets a 5G subscription and an APN/DNN profile. The
-    profile's IP allocation is: explicit static_ipv4 column (mode
-    static) > sequential assignment starting at assign_static_from >
-    ipv4_addr_alloc column > dynamic.
+    This is the authentication-data upload: it writes tbl_subscriber
+    credentials (columns absent from the file never null existing
+    values) and ensures a 5G subscription plus a default dynamic APN
+    profile. Static IP assignment is a separate upload
+    (POST /subscribers/batch-static-ips); an existing static assignment
+    is preserved here.
     """
     batch_id = batch_id or f"batch-{uuid.uuid4().hex[:12]}"
     content = await file.read()
@@ -2995,24 +3056,6 @@ async def batch_upload(
     successful = 0
     failed = 0
     errors = []
-
-    sequential_next: Optional[int] = None
-    taken_ipv4 = set()
-    for rec in records:
-        claimed = rec.get("static_ipv4")
-        if claimed:
-            try:
-                taken_ipv4.add(str(ipaddress.IPv4Address(claimed)))
-            except ValueError:
-                pass  # the per-row resolve reports it as a row error
-    if assign_static_from:
-        try:
-            sequential_next = _ipv4_to_int(assign_static_from)
-        except ValueError:
-            raise HTTPException(
-                status_code=400,
-                detail=f"assign_static_from {assign_static_from!r} is not a valid IPv4 address",
-            )
 
     conn = get_db()
     try:
@@ -3062,8 +3105,8 @@ async def batch_upload(
                         batch_id)
                        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                        ON DUPLICATE KEY UPDATE
-                        msisdn=VALUES(msisdn), imei=VALUES(imei), k=VALUES(k), ki=VALUES(ki),
-                        op=VALUES(op), opc=VALUES(opc), sqn=VALUES(sqn), amf=VALUES(amf),
+                         msisdn=VALUES(msisdn), imei=VALUES(imei), k=COALESCE(VALUES(k), k), ki=COALESCE(VALUES(ki), ki),
+                         op=COALESCE(VALUES(op), op), opc=COALESCE(VALUES(opc), opc), sqn=VALUES(sqn), amf=VALUES(amf),
                         k_asme=VALUES(k_asme), k_seaf=VALUES(k_seaf), k_ausf=VALUES(k_ausf),
                         kc=VALUES(kc), sres=VALUES(sres),
                         network_access_mode=VALUES(network_access_mode),
@@ -3095,29 +3138,13 @@ async def batch_upload(
                      batch_id),
                 )
 
-                dnn_name, alloc_mode, static_ipv4, sequential_next = resolve_batch_apn(
-                    rec, default_dnn, sequential_next, taken_ipv4
-                )
-                cur.execute(
-                    """INSERT INTO tbl_5g_subscription (imsi, supi)
-                       VALUES (%s, %s)
-                       ON DUPLICATE KEY UPDATE supi=VALUES(supi)""",
-                    (imsi, f"imsi-{imsi}"),
-                )
-                cur.execute(
-                    """INSERT INTO tbl_apn_profile
-                           (imsi, apn, pdn_type, ipv4_addr_alloc, static_ipv4,
-                            qci, apn_ambr_ul, apn_ambr_dl, is_default, is_active)
-                       VALUES (%s, %s, 'ipv4', %s, %s, 9, %s, %s, 1, 1)
-                       ON DUPLICATE KEY UPDATE
-                           ipv4_addr_alloc=VALUES(ipv4_addr_alloc),
-                           static_ipv4=VALUES(static_ipv4),
-                           apn_ambr_ul=VALUES(apn_ambr_ul),
-                           apn_ambr_dl=VALUES(apn_ambr_dl),
-                           is_default=1, is_active=1""",
-                    (imsi, dnn_name, alloc_mode, static_ipv4,
-                     int(rec.get("ambr_ul") or 100000000),
-                     int(rec.get("ambr_dl") or 100000000)),
+                dnn_name = rec.get("dnn") or rec.get("apn") or default_dnn
+                _ensure_5g_subscription(cur, imsi)
+                _upsert_apn_profile(
+                    cur, imsi, dnn_name, "dynamic", None,
+                    int(rec.get("ambr_ul") or 100000000),
+                    int(rec.get("ambr_dl") or 100000000),
+                    preserve_ip_assignment=True,
                 )
                 successful += 1
             except Exception as e:
@@ -3135,6 +3162,123 @@ async def batch_upload(
     finally:
         conn.close()
     
+    return BatchUploadResponse(
+        batch_id=batch_id,
+        status="completed" if failed == 0 else "partial",
+        total_records=total,
+        successful_records=successful,
+        failed_records=failed,
+        message=f"Processed {total}: {successful} ok, {failed} failed"
+    )
+
+
+@app.post("/subscribers/batch-static-ips", response_model=BatchUploadResponse)
+async def batch_static_ips(
+    file: UploadFile = File(...),
+    batch_id: Optional[str] = Form(None),
+    default_dnn: str = Form("internet"),
+    assign_static_from: Optional[str] = Form(None),
+):
+    """Assign UE IP addresses per IMSI (separate from the AuC upload).
+
+    CSV columns: imsi,static_ipv4,dnn (or apn),ipv4_addr_alloc,ambr_ul,ambr_dl
+
+    The subscriber must already exist (upload AuC data with
+    POST /subscribers/batch first); unknown IMSIs are reported as row
+    errors. Only tbl_5g_subscription/tbl_apn_profile are written —
+    authentication credentials are never touched. Assignment per row:
+    explicit static_ipv4 > sequential from assign_static_from >
+    ipv4_addr_alloc column > dynamic (clears any static assignment).
+    """
+    batch_id = batch_id or f"batch-{uuid.uuid4().hex[:12]}"
+    content = await file.read()
+
+    records = []
+    if file.filename.endswith('.json'):
+        records = json.loads(content.decode())
+    else:
+        text = content.decode()
+        reader = csv.DictReader(io.StringIO(text))
+        for row in reader:
+            records.append({k: (v if v else None) for k, v in row.items()})
+
+    total = len(records)
+    successful = 0
+    failed = 0
+    errors = []
+
+    sequential_next: Optional[int] = None
+    taken_ipv4 = set()
+    for rec in records:
+        claimed = rec.get("static_ipv4")
+        if claimed:
+            try:
+                taken_ipv4.add(str(ipaddress.IPv4Address(claimed)))
+            except ValueError:
+                pass  # the per-row resolve reports it as a row error
+    if assign_static_from:
+        try:
+            sequential_next = _ipv4_to_int(assign_static_from)
+        except ValueError:
+            raise HTTPException(
+                status_code=400,
+                detail=f"assign_static_from {assign_static_from!r} is not a valid IPv4 address",
+            )
+
+    conn = get_db()
+    try:
+        cur = conn.cursor()
+
+        cur.execute(
+            "INSERT INTO tbl_batch_upload (batch_id, filename, total_records, status, created_by) VALUES (%s,%s,%s,'processing','static-ip-import')",
+            (batch_id, file.filename, total)
+        )
+        conn.commit()
+
+        claimed_statics: Dict[str, str] = {}
+        for i, rec in enumerate(records):
+            try:
+                imsi = rec.get("imsi")
+                if not imsi or len(imsi) != 15 or not imsi.isdigit():
+                    raise ValueError("Invalid IMSI (must be 15 digits)")
+
+                cur.execute("SELECT 1 FROM tbl_subscriber WHERE imsi=%s", (imsi,))
+                if not cur.fetchone():
+                    raise ValueError(f"unknown IMSI {imsi}; upload AuC data first")
+
+                dnn_name, alloc_mode, static_ipv4, sequential_next = resolve_batch_apn(
+                    rec, default_dnn, sequential_next, taken_ipv4
+                )
+                if static_ipv4 and rec.get("static_ipv4"):
+                    owner = claimed_statics.get(static_ipv4)
+                    if owner is not None and owner != imsi:
+                        raise ValueError(
+                            f"static_ipv4 {static_ipv4} already assigned to {owner} in this file")
+                    claimed_statics[static_ipv4] = imsi
+
+                _ensure_5g_subscription(cur, imsi)
+                _upsert_apn_profile(
+                    cur, imsi, dnn_name, alloc_mode, static_ipv4,
+                    int(rec.get("ambr_ul") or 100000000),
+                    int(rec.get("ambr_dl") or 100000000),
+                    preserve_ip_assignment=False,
+                )
+                successful += 1
+            except Exception as e:
+                failed += 1
+                errors.append({"row": i+1, "imsi": rec.get("imsi"), "error": str(e)})
+
+        cur.execute(
+            """UPDATE tbl_batch_upload
+               SET successful_records=%s, failed_records=%s, status=%s, error_log=%s, completed_at=NOW()
+               WHERE batch_id=%s""",
+            (successful, failed, 'completed', json.dumps(errors), batch_id)
+        )
+        conn.commit()
+
+    finally:
+        conn.close()
+
     return BatchUploadResponse(
         batch_id=batch_id,
         status="completed" if failed == 0 else "partial",

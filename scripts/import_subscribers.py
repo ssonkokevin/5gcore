@@ -1,34 +1,49 @@
 #!/usr/bin/env python3
-"""Bulk-import SA SIM subscribers (and optional static UE IPs) into UDM.
+"""Bulk-provision subscribers into UDM — two separate uploads.
 
-Uploads a CSV to the UDM batch endpoint (POST /subscribers/batch),
-which upserts tbl_subscriber + tbl_5g_subscription + tbl_apn_profile
-per row. Standard library only, so it runs on the VM host with plain
-python3 — no pip installs needed.
+Standard library only, so it runs on the VM host with plain python3.
 
-CSV columns (see scripts/subscribers_template.csv):
-    imsi,msisdn,ki,opc,dnn,static_ipv4,ambr_ul,ambr_dl
+Mode auc (default) — AuC authentication data:
+    Uploads a CSV to POST /subscribers/batch, which upserts
+    tbl_subscriber credentials (k/ki/op/opc) and ensures a 5G
+    subscription + default dynamic APN profile. It never touches an
+    existing static-IP assignment, and columns absent from the file
+    never null existing credential values.
+    Columns (see scripts/subscribers_template.csv):
+        imsi,msisdn,k,ki,op,opc,dnn,ambr_ul,ambr_dl
 
-IP assignment precedence (same rule the UDM applies):
-    1. explicit static_ipv4 column          -> static
-    2. --assign-static-from START_IP        -> static, sequential in row order
-    3. ipv4_addr_alloc column               -> static|dynamic|dhcp
-    4. otherwise                            -> dynamic (lowest free pool IP)
+Mode static-ips — UE IP assignment:
+    Uploads a CSV to POST /subscribers/batch-static-ips, which writes
+    only the APN profile IP allocation for IMSIs that already exist
+    (upload AuC data first). Credentials are never touched.
+    Columns (see scripts/static_ips_template.csv):
+        imsi,static_ipv4,dnn,ipv4_addr_alloc
+    Assignment precedence (same rule the UDM applies):
+        1. explicit static_ipv4 column          -> static
+        2. --assign-static-from START_IP        -> static, sequential in row order
+        3. ipv4_addr_alloc column               -> static|dynamic|dhcp
+        4. otherwise                            -> dynamic (clears static)
 
 Examples:
-    # validate only, show the resolved per-row plan
-    python3 scripts/import_subscribers.py --csv subs.csv --dry-run
+    # 1) AuC data first
+    python3 scripts/import_subscribers.py --mode auc \
+        --csv scripts/subscribers_template.csv
 
-    # dynamic subscribers only
-    python3 scripts/import_subscribers.py --csv subs.csv
+    # 2) then static-IP assignments
+    python3 scripts/import_subscribers.py --mode static-ips \
+        --csv scripts/static_ips_template.csv
+
+    # validate only, show the resolved static-IP plan
+    python3 scripts/import_subscribers.py --mode static-ips \
+        --csv my_static.csv --dry-run
 
     # sequential static IPs 10.60.1.10, .11, ... for rows without one
-    python3 scripts/import_subscribers.py --csv subs.csv \
-        --assign-static-from 10.60.1.10
+    python3 scripts/import_subscribers.py --mode static-ips \
+        --csv my_static.csv --assign-static-from 10.60.1.10
 
     # against the compose UDM from the VM host (published host port)
-    python3 scripts/import_subscribers.py --csv subs.csv \
-        --url http://127.0.0.1:8007
+    python3 scripts/import_subscribers.py --mode auc \
+        --csv subs.csv --url http://127.0.0.1:8007
 """
 
 import argparse
@@ -142,11 +157,11 @@ def build_multipart(file_bytes, filename, fields):
     return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
 
 
-def post_batch(base_url, csv_path, fields):
+def post_batch(base_url, csv_path, fields, endpoint="/subscribers/batch"):
     path = Path(csv_path)
     body, content_type = build_multipart(path.read_bytes(), path.name, fields)
     request = urllib.request.Request(
-        base_url.rstrip("/") + "/subscribers/batch",
+        base_url.rstrip("/") + endpoint,
         data=body,
         headers={"Content-Type": content_type},
         method="POST",
@@ -157,19 +172,23 @@ def post_batch(base_url, csv_path, fields):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        description="Bulk-import SA subscribers (+ optional static IPs) into UDM.")
-    parser.add_argument("--csv", required=True, help="subscriber CSV file")
+        description="Bulk-provision UDM subscribers: AuC credentials (--mode auc) "
+                    "or static-IP assignments (--mode static-ips).")
+    parser.add_argument("--mode", choices=("auc", "static-ips"), default="auc",
+                        help="auc: credentials upload (default); "
+                             "static-ips: IMSI->IP assignment upload")
+    parser.add_argument("--csv", required=True, help="CSV file for the chosen mode")
     parser.add_argument("--url", default="http://127.0.0.1:8007",
                         help="UDM base URL (default: http://127.0.0.1:8007, the "
                              "published CUSTOM_UDM_HOST_PORT; use :8080 in-container)")
     parser.add_argument("--dnn", default="internet",
                         help="DNN/APN for rows without one (default: internet)")
     parser.add_argument("--assign-static-from", default=None,
-                        help="first IPv4 for sequential static assignment")
-    parser.add_argument("--default-ki", default=None)
+                        help="static-ips mode: first IPv4 for sequential static assignment")
+    parser.add_argument("--default-ki", default=None, help="auc mode only")
     parser.add_argument("--default-op", default=None,
-                        help="OP; UDM derives OPc from OP+K when OPc is absent")
-    parser.add_argument("--default-k", default=None)
+                        help="auc mode only; OP; UDM derives OPc from OP+K when OPc is absent")
+    parser.add_argument("--default-k", default=None, help="auc mode only")
     parser.add_argument("--dry-run", action="store_true",
                         help="validate and print the resolved plan; do not upload")
     args = parser.parse_args(argv)
@@ -186,29 +205,38 @@ def main(argv=None):
             print(f"[import] {problem}", file=sys.stderr)
         return 2
 
-    try:
-        plan = resolve_preview(rows, args.dnn, args.assign_static_from)
-    except ValueError as exc:
-        print(f"[import] {exc}", file=sys.stderr)
-        return 2
-
-    for entry in plan:
-        print("[import] {imsi} dnn={dnn} alloc={ipv4_addr_alloc} "
-              "static_ipv4={static_ipv4}".format(**entry))
+    if args.mode == "static-ips":
+        try:
+            plan = resolve_preview(rows, args.dnn, args.assign_static_from)
+        except ValueError as exc:
+            print(f"[import] {exc}", file=sys.stderr)
+            return 2
+        for entry in plan:
+            print("[import] {imsi} dnn={dnn} alloc={ipv4_addr_alloc} "
+                  "static_ipv4={static_ipv4}".format(**entry))
+        endpoint = "/subscribers/batch-static-ips"
+        fields = {
+            "default_dnn": args.dnn,
+            "assign_static_from": args.assign_static_from,
+        }
+    else:
+        for row in rows:
+            dnn = row.get("dnn") or row.get("apn") or args.dnn
+            print(f"[import] {row.get('imsi')} dnn={dnn} (AuC credentials)")
+        endpoint = "/subscribers/batch"
+        fields = {
+            "default_dnn": args.dnn,
+            "default_ki": args.default_ki,
+            "default_op": args.default_op,
+            "default_k": args.default_k,
+        }
 
     if args.dry_run:
-        print(f"[import] dry-run OK: {len(plan)} row(s), nothing uploaded")
+        print(f"[import] dry-run OK ({args.mode}): {len(rows)} row(s), nothing uploaded")
         return 0
 
-    fields = {
-        "default_dnn": args.dnn,
-        "assign_static_from": args.assign_static_from,
-        "default_ki": args.default_ki,
-        "default_op": args.default_op,
-        "default_k": args.default_k,
-    }
     try:
-        result = post_batch(args.url, args.csv, fields)
+        result = post_batch(args.url, args.csv, fields, endpoint=endpoint)
     except (OSError, ValueError) as exc:
         print(f"[import] upload failed: {exc}", file=sys.stderr)
         return 1

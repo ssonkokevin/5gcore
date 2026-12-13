@@ -618,6 +618,30 @@ Problem 17 — bulk SIM provisioning created identities but no session
   VM use: python3 scripts/import_subscribers.py --csv <file> \
   --url http://127.0.0.1:8080 (UDM port as published), then attach.
 
+Problem 18 — after Slice 2 import, ALL registrations failed with AUSF
+  HTTP 400: the ki-only AuC template + batch upsert nullified
+  tbl_subscriber.k (ON DUPLICATE KEY UPDATE k=VALUES(k) with no k
+  column in the CSV), UDR then omitted permanentKey, and UDM's
+  Nudm_UEAU generate-auth-data raised 400 "5G credentials not
+  provisioned" because it required K specifically — while the admin
+  auth-vector endpoint already fell back K->Ki. Operator requirement:
+  two separate uploads. Fix, in layers: (1) UDM _five_g_root_key()
+  falls back K->Ki for 5G-AKA (same Milenage root key), so ki-only
+  AuC provisioning authenticates; (2) batch credential columns use
+  COALESCE(VALUES(x), x) so a partial CSV can never null k/ki/op/opc;
+  (3) uploads split by purpose — POST /subscribers/batch is now the
+  AuC upload only (creates a dynamic APN profile; an existing static
+  assignment is preserved, never reset), and a new
+  POST /subscribers/batch-static-ips assigns IPs per IMSI (requires
+  the subscriber to exist, writes only 5G subscription + APN profile,
+  supports explicit/sequential/dynamic-clear rows and rejects
+  duplicate static IPs within the file). Importer gains
+  --mode auc|static-ips; templates: subscribers_template.csv now
+  carries k+ki columns, static_ips_template.csv carries
+  imsi,static_ipv4,dnn. Tests: tests/test_udm_batch.py
+  (_five_g_root_key fallback, both templates, both importer modes).
+  VM flow: import AuC file first, then static-IP file, then attach.
+
 ================================================================================
 SECTION 5 — WHAT IS STILL NOT IMPLEMENTED (FUTURE WORK)
 ================================================================================
