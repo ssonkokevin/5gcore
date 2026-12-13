@@ -648,7 +648,7 @@ class AMF(unittest.TestCase):
             self.assertEqual(message.name, "DownlinkNASTransport")
             protected_reject = message.ie("NAS-PDU")
             plain_reject = self._decrypt_downlink(context, protected_reject, 2)
-            self.assertEqual(plain_reject.hex(), "ee0501c3016f")
+            self.assertEqual(plain_reject.hex(), "ee0501c36f")
 
             stored = self.mod._ue_contexts[(repr(peer), 1)]
             self.assertEqual(stored.pdu_sessions, {})

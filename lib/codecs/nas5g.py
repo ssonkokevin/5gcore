@@ -682,7 +682,7 @@ def pdu_session_establishment_reject(psi: int, pti: int, sm_cause: int) -> bytes
     if not 0 <= sm_cause <= 0xFF:
         raise Nas5gError("5GSM cause must fit in one octet")
     return bytes([
-        FIVE_GSM_EPD, psi, pti, PDU_SESSION_ESTABLISHMENT_REJECT, 1, sm_cause,
+        FIVE_GSM_EPD, psi, pti, PDU_SESSION_ESTABLISHMENT_REJECT, sm_cause,
     ])
 
 

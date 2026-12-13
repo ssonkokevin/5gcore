@@ -663,6 +663,28 @@ Problem 19 — after the Problem 18 fix, AKA reached the UE but every
   success: one cause-21 failure, resync request, UE "Received SQN
   [000000000020]", authentication succeeds, MM-REGISTERED, tun up.
 
+Problem 20 — concurrent-UE verification (191 dynamic + 192 static)
+  exposed three issues. (a) UERANSIM crashed with "Bad constructed
+  NAS message" whenever it received our PDU Session Establishment
+  Reject: the 5GSM cause was encoded as two octets (1, cause), but
+  UERANSIM's IE5gSmCause reads a single octet and parses the rest as
+  IEs; fix: single-octet cause in pdu_session_establishment_reject()
+  (tests/test_nas5g.py, tests/test_nodes.py layouts updated).
+  (b) Restart race: a UE restarted quickly re-registers before the
+  AMF releases its previous SM context (~2s lag), so the static-IP
+  claim failed with IP_ADDRESS_UNAVAILABLE; fix: SMF releases any
+  lingering context for the same SUPI+PSI at create time
+  (_release_stale_contexts) before allocation. (c) Host-network
+  op issue, no code fix: every UERANSIM container picks routing
+  table 1000 for its rt_uesimtunN in its own rt_tables file, but
+  both share the host netns, so the second UE's TUN setup fails
+  with "File exists". Workaround on the VM: in ueransim-ue-192,
+  sed its /etc/iproute2/rt_tables line to "1001 rt_uesimtun1" and
+  restart the container (lost on container recreate). Still open
+  at time of writing: 191 source-bound ping 0/3 despite TUN up,
+  PFCP session active, gtpu0 and MASQUERADE present in the UPF;
+  packet capture (uesimtun0/gtpu0) pending to locate the drop.
+
 ================================================================================
 SECTION 5 — WHAT IS STILL NOT IMPLEMENTED (FUTURE WORK)
 ================================================================================

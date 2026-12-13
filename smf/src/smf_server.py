@@ -1242,6 +1242,12 @@ class SMFEngine:
                 sm_context_ref, supi,
             )
         
+        # Re-registration race: a restarted UE creates a new session
+        # before the AMF has released the previous one. Release any
+        # lingering context for this SUPI+PSI first so its (static) IP
+        # is free instead of rejecting with IP_ADDRESS_UNAVAILABLE.
+        self._release_stale_contexts(supi, pdu_session_id)
+
         # Select UPF
         upf = self.upf_selector.select_upf(dnn, s_nssai, ctx.ue_location)
         if not upf:
@@ -1495,6 +1501,21 @@ class SMFEngine:
         
         return {"cause": "SUCCESS"}, 200
     
+    def _release_stale_contexts(self, supi: str, pdu_session_id) -> None:
+        """Release lingering contexts for (supi, PSI) before reallocation."""
+        with self.context_lock:
+            stale_refs = [
+                ref for ref, existing in self.sm_contexts.items()
+                if existing.supi == supi
+                and existing.pdu_session_id == pdu_session_id
+            ]
+        for stale_ref in stale_refs:
+            log.info(
+                "Releasing stale SM context %s for %s PSI %s before reallocation",
+                stale_ref, supi, pdu_session_id,
+            )
+            self.release_sm_context(stale_ref)
+
     def release_sm_context(self, sm_context_ref: str) -> Tuple[Dict, int]:
         with self.context_lock:
             ctx = self.sm_contexts.pop(sm_context_ref, None)

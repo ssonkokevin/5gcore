@@ -150,6 +150,7 @@ class CreateSmContextStaticTests(unittest.TestCase):
             associations={"172.30.0.30": object()},
             association_setup=lambda *a: pfcp_calls.append("assoc") or True,
             session_establishment=lambda *a: pfcp_calls.append("estab") or (False, {}),
+            session_deletion=lambda *a: pfcp_calls.append("del"),
         )
         engine._get_subscription_data = lambda supi, dnn, s_nssai: {
             "staticIpv4": static_ip,
@@ -191,6 +192,33 @@ class CreateSmContextStaticTests(unittest.TestCase):
         self.assertEqual(code, 500)
         self.assertEqual(
             manager.allocate(POOL, requested_ip="10.60.0.99"), "10.60.0.99")
+
+    def test_stale_same_supi_context_released_before_static_claim(self):
+        # Restart race (VM 2026-12-13): UE re-registers before the AMF
+        # releases its previous context, which still holds the static
+        # IP. The stale context must be released first, not rejected.
+        manager = make_manager()
+        manager.allocate(POOL, requested_ip="10.60.0.99")
+        engine, pfcp_calls = self._engine(manager, "10.60.0.99")
+        stale = SimpleNamespace(
+            supi="imsi-001010000000191", pdu_session_id=1, dnn="internet",
+            ue_ipv4="10.60.0.99", upf_ipv4="172.30.0.30", upf_n4_port=8805,
+            upf_node_id="upf-1", pcf_smpolicy_id=None, sm_context_status_uri="",
+        )
+        other_psi = SimpleNamespace(
+            supi="imsi-001010000000191", pdu_session_id=2, dnn="internet",
+            ue_ipv4=None, upf_ipv4="172.30.0.30", upf_n4_port=8805,
+            upf_node_id="upf-1", pcf_smpolicy_id=None, sm_context_status_uri="",
+        )
+        engine.sm_contexts = {"stale-ref": stale, "other-ref": other_psi}
+
+        body, code, _headers = self._create(engine)
+
+        # Stale context deleted via PFCP before the new claim is attempted
+        # (PFCP establishment stub then fails the create as designed).
+        self.assertEqual(pfcp_calls, ["del", "estab"])
+        self.assertNotIn("stale-ref", engine.sm_contexts)
+        self.assertIn("other-ref", engine.sm_contexts)
 
 
 if __name__ == "__main__":

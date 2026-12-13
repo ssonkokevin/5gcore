@@ -354,8 +354,11 @@ class PduSessionSm(unittest.TestCase):
         )
 
     def test_establishment_reject_layout(self):
+        # 5GSM cause is a single octet (UERANSIM IE5gSmCause reads one
+        # octet); a leading filler octet is misparsed as an IEI and
+        # crashes the peer ("Bad constructed NAS message", VM 2026-12-13).
         reject = nas5g.pdu_session_establishment_reject(5, 1, 111)
-        self.assertEqual(reject.hex(), "ee0501c3016f")
+        self.assertEqual(reject.hex(), "ee0501c36f")
 
     def test_establishment_request_rejects_wrong_type(self):
         with self.assertRaises(nas5g.Nas5gError):
