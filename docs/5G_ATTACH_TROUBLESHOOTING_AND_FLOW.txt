@@ -572,6 +572,32 @@ Problem 15 — VM release verification was silent; codec Cause IE id wrong:
   "PFCP Session Deletion successful". Release gate cleared; next is
   re-attach IP reuse (allocator is lowest-free, so the same address
   is expected) and then multi-user dynamic IP assignment.
+  Re-attach VM CONFIRMED: fresh UE got 10.60.0.2 again, ping 3/3.
+
+Problem 16 — multi-user IP: static-IP-ok in UDM but dropped by SMF, and
+  a str/int allocator bug behind it: vendor evidence in D:\core dpi\
+  (IPLOOK-family OAM DB dump + IP plan) is dynamic per-DNN pools
+  (ipStart+mask+count, e.g. 10.128.0.0/16 per PGW) with
+  blackoutInterval=60 quarantine after release; no per-subscriber
+  static-IP table exists there, so static is our extension. Our UDM
+  already carried ipv4_addr_alloc/static_ipv4 and emitted
+  static_ip_address in sm-data, but SMF _normalize_sm_data dropped it
+  and create_sm_context always allocated dynamically. Worse, the
+  allocator's requested-IP path stored the IPv4 string in the int
+  allocated set, so a static request could re-hand-out an address a
+  dynamic allocation already owned. Fix: IPPoolManager stores ints
+  only (thread-locked), rejects static claims that are invalid,
+  out-of-pool, the gateway, or already allocated; optional per-pool
+  blackout_seconds (default 0; vendor 60) quarantines released IPs
+  from dynamic reuse while a static owner's reclaim bypasses it.
+  _normalize_sm_data maps static_ip_address -> staticIpv4; create
+  allocates with requested_ip and REJECTS with IP_ADDRESS_UNAVAILABLE
+  when a static IP cannot be honoured (strict, per operator choice).
+  Tests: tests/test_ip_pool.py (lowest-free/gateway, reuse,
+  static-once, dynamic/static conflict regression, out-of-pool +
+  gateway + malformed rejection, blackout skip/expiry/bypass,
+  normalize snake/camel, create reject-before-PFCP and
+  claim-then-release-on-PFCP-failure).
 
 ================================================================================
 SECTION 5 — WHAT IS STILL NOT IMPLEMENTED (FUTURE WORK)

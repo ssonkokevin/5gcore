@@ -129,6 +129,21 @@ def _normalize_sm_data(payload: Dict, dnn: str) -> Dict:
     charging = entry.get("3gppChargingCharacteristics", entry.get("3gpp_charging_characteristics"))
     if charging is not None:
         result["chargingCharacteristics"] = charging
+    static_entries = (
+        entry.get("staticIpAddress") or entry.get("static_ip_address")
+        or entry.get("staticIpv4") or entry.get("static_ipv4")
+    )
+    static_ip = None
+    if isinstance(static_entries, list) and static_entries:
+        first = static_entries[0]
+        if isinstance(first, dict):
+            static_ip = first.get("ipv4Addr") or first.get("ipv4_addr") or first.get("ipv4")
+        elif isinstance(first, str):
+            static_ip = first
+    elif isinstance(static_entries, str):
+        static_ip = static_entries
+    if static_ip:
+        result["staticIpv4"] = static_ip
     return result
 
 
@@ -289,6 +304,7 @@ class SmContext:
     dl_far_id: int = 0
     upf_teid_allocated: bool = False
     ue_ipv4: Optional[str] = None
+    static_ipv4: Optional[str] = None
     ue_ipv6_prefix: Optional[str] = None
     ue_ipv6_if_id: Optional[str] = None
     pdu_session_type: PduSessionType = PduSessionType.IPV4
@@ -326,75 +342,111 @@ class SmContext:
 class IPPoolManager:
     def __init__(self, pools: List[Dict]):
         self.pools = {}
+        self._lock = threading.Lock()
         for pool in pools:
+            blackout = pool.get("blackout_seconds", pool.get("blackoutInterval", 0)) or 0
             self.pools[pool["name"]] = {
                 "cidr": pool["cidr"],
                 "gateway": pool.get("gateway"),
                 "dns_primary": pool.get("dns_primary"),
                 "dns_secondary": pool.get("dns_secondary"),
                 "allocated": set(),
+                "blackout_seconds": float(blackout),
+                "blackout_until": {},
                 "network": self._parse_cidr(pool["cidr"]),
             }
-    
+
+    @staticmethod
+    def _ip_to_int(ip) -> Optional[int]:
+        try:
+            parts = [int(x) for x in str(ip).split(".")]
+        except (TypeError, ValueError):
+            return None
+        if len(parts) != 4 or any(not 0 <= p <= 255 for p in parts):
+            return None
+        return (parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]
+
+    @staticmethod
+    def _int_to_ip(value: int) -> str:
+        return ".".join(str((value >> (8 * j)) & 0xFF) for j in (3, 2, 1, 0))
+
     def _parse_cidr(self, cidr: str) -> Tuple[int, int]:
         if ":" in cidr:
             # IPv6 - simplified
             return (0, 0)
         network_str, prefix = cidr.split("/")
         prefix = int(prefix)
-        ip_parts = [int(x) for x in network_str.split(".")]
-        ip_int = (ip_parts[0] << 24) | (ip_parts[1] << 16) | (ip_parts[2] << 8) | ip_parts[3]
+        ip_int = self._ip_to_int(network_str)
+        if ip_int is None:
+            raise ValueError(f"invalid pool CIDR {cidr!r}")
         mask = (0xFFFFFFFF << (32 - prefix)) & 0xFFFFFFFF
         network = ip_int & mask
         return (network, prefix)
-    
+
     def allocate(self, pool_name: str, requested_ip: Optional[str] = None) -> Optional[str]:
         pool = self.pools.get(pool_name)
         if not pool:
             return None
-        
-        if requested_ip:
-            if self._ip_in_pool(requested_ip, pool):
-                if requested_ip not in pool["allocated"]:
-                    pool["allocated"].add(requested_ip)
-                    return requested_ip
+
+        with self._lock:
+            if requested_ip:
+                ip_int = self._ip_to_int(requested_ip)
+                if ip_int is None:
+                    return None
+                ip_str = self._int_to_ip(ip_int)
+                if ip_str == pool["gateway"]:
+                    return None
+                if not self._ip_in_pool(ip_str, pool):
+                    return None
+                if ip_int in pool["allocated"]:
+                    return None
+                pool["allocated"].add(ip_int)
+                pool["blackout_until"].pop(ip_int, None)
+                return ip_str
+
+            network, prefix = pool["network"]
+            if prefix == 0:  # IPv6
+                return "2001:db8::1"
+
+            now = time.time()
+            for i in range(1, (1 << (32 - prefix)) - 1):
+                ip_int = network | i
+                if ip_int in pool["allocated"]:
+                    continue
+                blackout_until = pool["blackout_until"].get(ip_int)
+                if blackout_until is not None:
+                    if blackout_until > now:
+                        continue
+                    del pool["blackout_until"][ip_int]
+                ip_str = self._int_to_ip(ip_int)
+                if ip_str == pool["gateway"]:
+                    continue
+                pool["allocated"].add(ip_int)
+                return ip_str
             return None
-        
-        network, prefix = pool["network"]
-        if prefix == 0:  # IPv6
-            return "2001:db8::1"
-        
-        for i in range(1, (1 << (32 - prefix)) - 1):
-            ip_int = network | i
-            if ip_int in pool["allocated"]:
-                continue
-            ip_str = ".".join(str((ip_int >> (8 * j)) & 0xFF) for j in [3, 2, 1, 0])
-            if ip_str == pool["gateway"]:
-                continue
-            pool["allocated"].add(ip_int)
-            return ip_str
-        return None
-    
+
     def release(self, pool_name: str, ip: str):
         pool = self.pools.get(pool_name)
-        if pool:
-            try:
-                ip_parts = [int(x) for x in ip.split(".")]
-                ip_int = (ip_parts[0] << 24) | (ip_parts[1] << 16) | (ip_parts[2] << 8) | ip_parts[3]
-                pool["allocated"].discard(ip_int)
-            except:
-                pass
-    
+        if not pool:
+            return
+        ip_int = self._ip_to_int(ip)
+        if ip_int is None:
+            return
+        with self._lock:
+            pool["allocated"].discard(ip_int)
+            if pool["blackout_seconds"] > 0:
+                pool["blackout_until"][ip_int] = time.time() + pool["blackout_seconds"]
+
     def _ip_in_pool(self, ip: str, pool: Dict) -> bool:
-        try:
-            ip_parts = [int(x) for x in ip.split(".")]
-            ip_int = (ip_parts[0] << 24) | (ip_parts[1] << 16) | (ip_parts[2] << 8) | ip_parts[3]
-            network, prefix = pool["network"]
-            mask = (0xFFFFFFFF << (32 - prefix)) & 0xFFFFFFFF
-            return (ip_int & mask) == network
-        except:
+        ip_int = self._ip_to_int(ip)
+        if ip_int is None:
             return False
-    
+        network, prefix = pool["network"]
+        if prefix == 0:
+            return False
+        mask = (0xFFFFFFFF << (32 - prefix)) & 0xFFFFFFFF
+        return (ip_int & mask) == network
+
     def get_pool_info(self, pool_name: str) -> Dict:
         pool = self.pools.get(pool_name)
         if not pool:
@@ -405,6 +457,8 @@ class IPPoolManager:
             "dns_primary": pool.get("dns_primary"),
             "dns_secondary": pool.get("dns_secondary"),
             "allocated_count": len(pool["allocated"]),
+            "blackout_seconds": pool.get("blackout_seconds", 0),
+            "blackout_count": len(pool.get("blackout_until", {})),
         }
 
 
@@ -1199,11 +1253,20 @@ class SMFEngine:
         ctx.upf_n3_ipv4 = upf.get("n3_ipv4")
         ctx.upf_n3_port = upf.get("n3_port", 2152)
         
-        # Allocate UE IP
+        # Allocate UE IP. A subscriber with a static IPv4 in its UDM APN
+        # profile gets exactly that address or the session is rejected;
+        # everyone else takes the lowest free pool address.
         dnn_config = self.config.get("dnn_configs", {}).get(dnn, {})
         ip_pools = dnn_config.get("ip_pools", ["default-ipv4", "default-ipv6"])
-        ctx.ue_ipv4 = self.ip_pools.allocate(ip_pools[0])
+        requested_static = subs_data.get("staticIpv4") or None
+        ctx.static_ipv4 = requested_static
+        ctx.ue_ipv4 = self.ip_pools.allocate(ip_pools[0], requested_ip=requested_static)
         if not ctx.ue_ipv4:
+            if requested_static:
+                log.warning(
+                    "SM context %s: static UE IPv4 %s unavailable in pool %s; rejecting session",
+                    sm_context_ref, requested_static, ip_pools[0],
+                )
             return {"cause": "IP_ADDRESS_UNAVAILABLE"}, 500, {}
         
         # Setup PFCP association
@@ -1530,6 +1593,7 @@ class SMFHandler(BaseHTTPRequestHandler):
             "pduSessionId": getattr(ctx, "pdu_session_id", None),
             "dnn": getattr(ctx, "dnn", None),
             "ipv4Address": getattr(ctx, "ue_ipv4", None),
+            "staticIpv4": getattr(ctx, "static_ipv4", None),
             "upCnxState": getattr(getattr(ctx, "up_cnx_state", None), "value", None),
         }
 
