@@ -26,9 +26,9 @@ Examples:
     python3 scripts/import_subscribers.py --csv subs.csv \
         --assign-static-from 10.60.1.10
 
-    # against the compose UDM from the VM host
+    # against the compose UDM from the VM host (published host port)
     python3 scripts/import_subscribers.py --csv subs.csv \
-        --url http://127.0.0.1:8080
+        --url http://127.0.0.1:8007
 """
 
 import argparse
@@ -159,8 +159,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Bulk-import SA subscribers (+ optional static IPs) into UDM.")
     parser.add_argument("--csv", required=True, help="subscriber CSV file")
-    parser.add_argument("--url", default="http://127.0.0.1:8080",
-                        help="UDM base URL (default: http://127.0.0.1:8080)")
+    parser.add_argument("--url", default="http://127.0.0.1:8007",
+                        help="UDM base URL (default: http://127.0.0.1:8007, the "
+                             "published CUSTOM_UDM_HOST_PORT; use :8080 in-container)")
     parser.add_argument("--dnn", default="internet",
                         help="DNN/APN for rows without one (default: internet)")
     parser.add_argument("--assign-static-from", default=None,
