@@ -75,7 +75,7 @@ def ensure_network(name, ue_subnet):
         iptables_best_effort(rule)
 
 
-def gtpu_listener(port, stop, pfcp_server, tun_fd):
+def gtpu_listener(port, stop, pfcp_server, tun_fd, forwarder_ready=None):
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     s.bind(("0.0.0.0", port))
@@ -91,6 +91,8 @@ def gtpu_listener(port, stop, pfcp_server, tun_fd):
         os.write(tun_fd, packet)
 
     forwarder = GTPUForwarder(pfcp_server, send_n3, inject_n6, n3_port=port)
+    if forwarder_ready is not None:
+        forwarder_ready(forwarder)
     log.info("GTP-U/N3 listener on UDP %s", port)
     try:
         while not stop.is_set():
@@ -117,6 +119,8 @@ def dl_reader(tun_fd, stop, forwarder_holder):
         forwarder = forwarder_holder()
         if forwarder is not None:
             forwarder.handle_n6_packet(packet)
+        else:
+            log.debug("discarding DL packet from TUN: forwarder not ready")
 
 
 def main():
@@ -163,7 +167,10 @@ def main():
     forwarder_holder = {"forwarder": None}
 
     def _listener(*args):
-        forwarder_holder["forwarder"] = gtpu_listener(*args)
+        gtpu_listener(
+            *args,
+            forwarder_ready=lambda f: forwarder_holder.__setitem__("forwarder", f),
+        )
 
     threads = [
         threading.Thread(

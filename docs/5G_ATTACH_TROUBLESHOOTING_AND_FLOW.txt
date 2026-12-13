@@ -724,6 +724,24 @@ Problem 22 — after the Problem 21 fix, gNB UL GTP-U reached the
   Lesson: UPF DEBUG-level drops are invisible in production logs —
   when packets vanish silently, capture hex before theorizing.
 
+Problem 23 — UL forwarded (MASQUERADE counting) but zero DL bytes
+  ever left the UPF: replies reached gtpu0 (RX/FORWARD counters
+  moved) yet no GTP-U returned toward the gNB and no drop was
+  logged even at DEBUG. Root cause was thread wiring in
+  upf/src/upf_server.py: gtpu_listener() creates the
+  GTPUForwarder internally, then serves forever and only returns
+  the forwarder at shutdown. main()'s _listener stored that return
+  value into forwarder_holder["forwarder"], which therefore stayed
+  None for the life of the process. dl_reader() read every reply
+  from the TUN, got None from the holder, and silently discarded
+  the packet. Fix: gtpu_listener() takes a forwarder_ready callback
+  invoked immediately after creating the forwarder; main() uses it
+  to publish into the holder. dl_reader() now DEBUG-logs discards
+  while the holder is empty. Regression test
+  GtpuListenerWiringTests publishes-before-serves in
+  tests/test_upf_forwarding.py. (Note: LOG_LEVEL must be uppercase
+  — lowercase "debug" crashes services with ValueError.)
+
 ================================================================================
 SECTION 5 — WHAT IS STILL NOT IMPLEMENTED (FUTURE WORK)
 ================================================================================

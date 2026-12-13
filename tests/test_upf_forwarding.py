@@ -12,6 +12,7 @@ on PFCP session deletion.
 import ipaddress
 import struct
 import sys
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -199,6 +200,40 @@ class UPFForwardingTests(unittest.TestCase):
     def test_far_destination_extraction(self):
         self.assertEqual(PFCPServer.far_destination(None), (None, None, None))
         self.assertEqual(PFCPServer.far_destination({}), (None, None, None))
+
+
+class GtpuListenerWiringTests(unittest.TestCase):
+    def test_forwarder_published_to_holder_before_listener_serves(self):
+        # Regression: gtpu_listener only returns at shutdown, so the
+        # holder must be filled via the forwarder_ready callback at
+        # creation time, or dl_reader discards every DL packet.
+        sys.path.insert(0, str(ROOT / "upf" / "src"))
+        import upf_server
+
+        server = PFCPServer(
+            node_id="upf.test.local", n4_address="192.0.2.20", n3_address="192.0.2.21"
+        )
+        holder = {"forwarder": None}
+        stop = threading.Event()
+        thread = threading.Thread(
+            target=upf_server.gtpu_listener,
+            args=(0, stop, server, None),
+            kwargs={
+                "forwarder_ready": lambda f: holder.__setitem__("forwarder", f),
+            },
+            daemon=True,
+        )
+        thread.start()
+        try:
+            for _ in range(100):
+                if holder["forwarder"] is not None:
+                    break
+                threading.Event().wait(0.01)
+            self.assertIsNotNone(holder["forwarder"])
+            self.assertTrue(hasattr(holder["forwarder"], "handle_n6_packet"))
+        finally:
+            stop.set()
+            thread.join(timeout=2)
 
 
 class GtpuCodecTests(unittest.TestCase):
