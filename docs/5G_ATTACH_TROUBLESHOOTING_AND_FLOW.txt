@@ -684,6 +684,45 @@ Problem 20 — concurrent-UE verification (191 dynamic + 192 static)
   at time of writing: 191 source-bound ping 0/3 despite TUN up,
   PFCP session active, gtpu0 and MASQUERADE present in the UPF;
   packet capture (uesimtun0/gtpu0) pending to locate the drop.
+  (Drop located — see Problem 21.)
+
+Problem 21 — source-bound pings 0/3 on both UEs: gNB sent UL GTP-U
+  to 10.11.0.7:2152 (a dead address) instead of the UPF at
+  172.30.0.30:2152. Host-wide capture showed the gNB's GTP-U packets
+  egressing ens18 toward 10.11.0.7, while the Docker bridge and the
+  UPF gtpu0 saw nothing. Root cause is configuration, not codec:
+  the VM .env carried N3_UPF_ADDR=10.11.0.7 (copied from the old
+  .env.example lab addressing). That one variable feeds both ends:
+  SMF overrides its topology n3_ipv4 from it (smf/src/smf_server.py,
+  ~L477), and compose passes it to the UPF as UPF_N3_ADDRESS, so the
+  UPF's PFCP Created PDR F-TEID also advertises 10.11.0.7 and SMF
+  takes cnTunnelInfo.ipv4Addr from there. AMF faithfully encoded
+  10.11.0.7 into NGAP IE 139 — the APER BIT STRING encoding itself
+  was verified correct (pycrate roundtrip of 172.30.0.30 =
+  0xAC1E001E). Fix: .env.example default changed to
+  N3_UPF_ADDR=172.30.0.30; on the VM set the same value in .env and
+  recreate custom-smf + custom-upf (SMF also re-derives association
+  state on restart), then restart the gNB+UE pair. Leaving
+  N3_UPF_ADDR empty also works (SMF uses topology, UPF uses its
+  local IPv4), but an explicit matching value is clearer.
+
+Problem 22 — after the Problem 21 fix, gNB UL GTP-U reached the
+  UPF (172.30.0.30:2152 on the bridge) but pings still failed 0/3:
+  no UPF warnings, MASQUERADE counter stayed 0, GTP-U thread alive.
+  Hex capture of one packet showed flags 0x34 (E bit set), TEID 3,
+  optional field with Next Extension Header Type 0x85, then a
+  4-octet PDU Session Container extension header (01 10 09 00)
+  ahead of the inner IPv4 packet. Our decode_gtpu() ignored the
+  extension chain, so ipv4_addrs() saw 0x01 as the inner IP version
+  and the packet was dropped at DEBUG level ("inner packet is not
+  IPv4") — invisible at INFO. The gNB adds the container because
+  QFI 9 is present in the QoS flow setup. Fix: decode_gtpu() now
+  walks the extension header chain (each header: length octet x4,
+  last octet = next type, 0 = end) before returning the payload;
+  malformed/truncated chains raise GtpuError. Regression tests in
+  tests/test_upf_forwarding.py mirror the capture byte-for-byte.
+  Lesson: UPF DEBUG-level drops are invisible in production logs —
+  when packets vanish silently, capture hex before theorizing.
 
 ================================================================================
 SECTION 5 — WHAT IS STILL NOT IMPLEMENTED (FUTURE WORK)
