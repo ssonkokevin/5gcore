@@ -843,5 +843,53 @@ docker logs -f ueransim-ue
 #    manually as a last resort.
 
 ================================================================================
+SESSION LOG 2026-12-13/14 — THREE-UE DATA PATH
+================================================================================
+
+Goal carried over from Problem 20: both UEs (191 dynamic, 192
+static) registered with PDU sessions up, but source-bound pings
+failed 0/3. Three independent defects stacked on the user plane;
+each was found by capture, not guesswork:
+
+  1. (Problem 21) gNB UL GTP-U went to 10.11.0.7:2152 — a dead
+     address from N3_UPF_ADDR in the VM .env (stale .env.example
+     default). It fed both the SMF topology override and the
+     UPF's PFCP Created PDR F-TEID, so cnTunnelInfo.ipv4Addr was
+     wrong end-to-end. NGAP BIT STRING encoding was verified
+     innocent (pycrate roundtrip). Fix: default 172.30.0.30.
+
+  2. (Problem 22) With N3 fixed, GTP-U reached the UPF but UL
+     was dropped silently. Hex capture: flags 0x34 (E bit),
+     Next-Ext-Type 0x85, PDU Session Container extension header
+     ahead of the inner IP. decode_gtpu() ignored the extension
+     chain, so the inner version nibble read 0x01 -> DEBUG drop.
+     Fix: walk the extension chain; regression tests mirror the
+     capture bytes.
+
+  3. (Problem 23) UL then forwarded (MASQUERADE counting) but
+     zero DL bytes left the UPF; replies reached gtpu0 yet no
+     GTP-U returned and nothing logged even at DEBUG. Wiring bug:
+     gtpu_listener() only returns the GTPUForwarder at shutdown,
+     so main()'s forwarder_holder stayed None for the process
+     lifetime and dl_reader discarded every TUN packet. Fix:
+     forwarder_ready callback publishes the forwarder at creation;
+     dl_reader DEBUG-logs holder-empty discards.
+
+Verification (VM, 2026-12-13 21:02 EAT and 2026-12-14 09:06 EAT):
+191 dynamic 10.60.0.2, 192 static 10.60.0.99, 193 dynamic
+10.60.0.3 (provisioned mid-session via the split AuC importer;
+its first SQN-0 vector sync-failed and the T3511 retry with the
+resync vector succeeded, TUN uesimtun2). Each UE: source-bound
+ping 8.8.8.8 3/3, ~19 ms, correct rt_tables entry. Commits:
+8845108 (ext-header decode), 78aeb1f (N3 default + Problems
+21-22), d0db202 (forwarder holder + Problem 23), 691a762 (this
+log's Problem 20 addendum).
+
+Follow-on production-hardening slices (same session): AUSF test
+SNN authorization fix; SMF PFCP association self-healing after
+UPF-only restart; LPP full-suite flake; QER rate enforcement;
+URR usage counting/reporting toward OCS charging. See Section 5.
+
+================================================================================
 END OF DOCUMENT
 ================================================================================
