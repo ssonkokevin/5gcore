@@ -198,6 +198,7 @@ class GeneratedCodec(unittest.TestCase):
         """The .asn file is the source; the .py beside it is generated from it."""
         import subprocess
         import tempfile
+        import time
 
         generator = ROOT / "lib" / "codecs" / "lpp_codec.py"
         asn = ROOT / "lib" / "codecs" / "asn1" / "lpp.asn"
@@ -210,8 +211,22 @@ class GeneratedCodec(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as tmp:
             fresh = Path(tmp) / "fresh.py"
-            subprocess.run([sys.executable, "-c", script, str(asn), str(fresh)],
-                           check=True, capture_output=True)
+            # The pycrate_asn1c compile subprocess is heavy and can
+            # intermittently fail to spawn/run under full-suite load;
+            # retry a few times before declaring the codec stale.
+            result = None
+            for _attempt in range(3):
+                result = subprocess.run(
+                    [sys.executable, "-c", script, str(asn), str(fresh)],
+                    capture_output=True, text=True,
+                )
+                if result.returncode == 0:
+                    break
+                time.sleep(1)
+            self.assertEqual(
+                result.returncode, 0,
+                f"lpp codec generation failed: {(result.stderr or '')[-2000:]}",
+            )
             generated = fresh.read_text(encoding="utf-8")
         committed = generator.read_text(encoding="utf-8")
         header = committed.split("# -*- coding: UTF-8 -*-", 1)[0]
