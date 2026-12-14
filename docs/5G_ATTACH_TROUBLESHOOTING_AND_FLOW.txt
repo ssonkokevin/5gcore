@@ -767,23 +767,110 @@ Problem 24 — lone UPF restart broke new PDU sessions until SMF was
   touching SMF. Recreating custom-smf+custom-upf together remains
   a harmless fallback.
 
+Problem 25 — QERs were structural only; no gate/MBR enforcement.
+  The UPF stored raw QER IEs and the forwarder ignored them, so
+  session AMBR signalled in the QER had no effect on traffic.
+  Reference check (TS 29.244 in the local 3gpp standard files):
+  our wire types were already spec-correct — Gate Status=25,
+  MBR=26, GBR=27, QFI=124 in this codebase's QER encoding.
+  Fix: PFCPServer._parse_qer now decodes structured fields
+  (gate byte: bit0 UL closed, bit1 DL closed; MBR/GBR UL+DL in
+  bit/s from uint40 kbit/s wire values; QFI). GTPUForwarder
+  enforces per-QER gate (closed = drop) and an MBR token bucket
+  (capacity = MBR/8 x burst_seconds, default 1 s burst; oversize
+  packets may pass once the bucket is full). Buckets live on the
+  PFCPSession object. GBR is parsed/stored but not scheduled —
+  guaranteed-bit-rate scheduling is a scheduler function, not a
+  policer. SMF _encode_qer gained optional GBR (IE 27) and gate
+  encoding. Tests: QEREnforcementTests (fake clock; UL 8000 bit/s
+  bucket admits 35x28B then drops; DL bucket uses DL MBR; gates).
+
+Problem 26 — no usage metering: URRs were never provisioned.
+  SMF had a dead _encode_urr; the UPF had no Create URR handling;
+  nothing counted bytes per subscriber, so charging had no input.
+  Design follows the local vendor guide (TS29244 DPI guide:
+  CP keeps URR ID -> charging key binding; URR ID is the UPF's
+  only key) and TS 29.244 exact encodings verified against
+  core_specs/29244-fulltext.txt: Create URR=6, URR ID=81,
+  Reporting Triggers=37 (2 octets; octet5 PERIO=0x01 VOLTH=0x02
+  TIMTH=0x04), Volume Threshold=31 (flags byte TOVOL=0x01 +
+  uint64 total), Time Threshold=32 (uint32 seconds — our old
+  uint64 encoding was wrong), Measurement Method=62 (VOLUM=0x02;
+  our old IE 1 was wrong), Usage Report (Session Report)=80,
+  Volume Measurement=66 (flags TOVOL|ULVOL|DLVOL|TONOP|ULNOP|
+  DLNOP = 0x3F + six uint64s in spec order). Session setup now:
+  SMF creates one charging URR per session (IDs >= 7; 1-6 are
+  reserved for MBQE/MAQE measurement in the free5GC convention),
+  referenced by both PDRs, thresholds from env
+  URR_VOLUME_THRESHOLD_BYTES (default 1048576) and
+  URR_TIME_THRESHOLD_SEC (default 60). The UPF forwarder counts
+  octets/packets per URR direction and, on volume/time threshold,
+  resets the window and sends a PFCP Session Report Request
+  (type 56) to the SMF peer. SMF PFCPClient demultiplexes reports
+  from responses with a per-socket reader thread (synchronous
+  callers now read from a queue; fake transports in tests fall
+  back to direct recv), accumulates per-context usage
+  (usageUlOctets/usageDlOctets in the context summary) via
+  on_usage_report. Tests: URRReportingTests (provisioning fields
+  + threshold reports byte-checked) and
+  PFCPUsageReportDemuxTests (real loopback UDP; report arrives
+  on the connected PFCP socket between responses).
+  NOT yet done (next slices): quota enforcement (Volume Quota
+  IE 73 + Subsequent Volume Quota 121, granted by CHF), the
+  Nchf_ConvergedCharging SBI service in SMF (TS 32.290; SMF as
+  CTF, CCR-equivalent Create/Update/Release per session), and
+  Diameter Gy/Ro CCR to the OCS via ocs/src/ocs_client.py
+  (async client needs an owner thread in SMF) for 4G-converged
+  charging interop. Converged model per TS 32.240: CHF replaces
+  separate OCS (Gy/Ro) + OFCS (Gz/Rf); 4G PGW-C continues Gy/Ro
+  to OCS/CHF interworking. No Huawei-specific charging docs were
+  found locally (only MSC pcaps under D:\Core dpi\sql\pcap);
+  the 3GPP converged-charging model above is what Huawei-class
+  converged cores implement.
+  SCP note: the HTTPS routing gateway the user asked about is
+  the 5G Service Communication Proxy (TS 23.501 cl.6): indirect
+  SBI communication via SCP with NRF-based routing and OAuth2
+  authorization — the HTTP counterpart of DRA (Diameter) and
+  STP (SS7/MAP). CAUTION name collision: this repo's scp/ is
+  the legacy CAMEL/INAP SCP for 2G/3G services, NOT the 5G SCP.
+  Our NFs currently use direct SBI + NRF discovery with static
+  env fallbacks (no SCP in path). Implementing a 5G SCP proxy
+  service (rename legacy scp/ to camel-scp, add scp5g/) is a
+  separate future slice; SEPP remains the inter-PLMN edge case.
+
 ================================================================================
 SECTION 5 — WHAT IS STILL NOT IMPLEMENTED (FUTURE WORK)
 ================================================================================
 
 From KILOCODE_HANDOFF.md, the remaining gates in order:
 
-  1. N11 PDU Session Setup
-   Phone requests a data session (PDU) for an APN/DNN (e.g. "internet").
-   AMF talks to SMF (Session Management Function) over N11.
-   (Registration Accept / Complete — the previous gate 1 — is DONE,
-   see Section 4.)
-
-  2. UPF N3 / N6 Forwarding
-   UPF (User Plane Function) forwards data packets:
-     * N3 — between gNB and UPF (the radio data path)
-     * N6 — between UPF and the internet / data network
-   Without this, the phone is registered but cannot send or receive data.
+  1. N11 PDU Session Setup — DONE (see Problems 9-11, Section 4).
+  2. UPF N3/N6 Forwarding — DONE (Phase 5; multi-UE verified
+     2026-12-14, Problems 21-23).
+  3. QER enforcement — DONE 2026-12-14 (Problem 25: gate + MBR
+     token bucket in the UPF forwarder).
+  4. URR usage metering — DONE 2026-12-14 (Problem 26: counting,
+     threshold reports over PFCP, SMF per-subscriber accounting).
+  5. Converged charging (CHF/N40 + quota): SMF as CTF must call
+     Nchf_ConvergedCharging Create/Update/Release (TS 32.290),
+     CHF grants quota, SMF programs Volume Quota (IE 73) /
+     Subsequent Volume Quota (IE 121) into the URR and enforces
+     exhaustion (drop/gate) at the UPF. Diameter Gy/Ro CCR via
+     ocs/src/ocs_client.py (async; needs an owner thread inside
+     SMF) covers 4G-converged interop toward OCS/CHF. This is the
+     "Huawei-level" production charging slice; metering input for
+     it exists (item 4).
+  6. 5G SCP (Service Communication Proxy): indirect SBI routing
+     gateway (NRF discovery, authorization, load balancing) —
+     the HTTPS counterpart of DRA/STP. NOT to be confused with
+     this repo's legacy CAMEL scp/ service (name collision; see
+     Problem 26 note). Requires renaming the legacy service and
+     adding a proxy service; NFs currently use direct SBI + NRF
+     with env fallbacks. SEPP (inter-PLMN edge) is out of scope
+     for the lab.
+  7. Pre-existing test-suite hygiene: full-suite runs should now
+     be clean (AUSF SNN fix, LPP subprocess retry — 2026-12-14);
+     confirm on the next full run.
 
 ================================================================================
 SECTION 6 — FILES TOUCHED IN THIS LAB
