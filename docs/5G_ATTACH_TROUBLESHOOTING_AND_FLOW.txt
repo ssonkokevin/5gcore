@@ -494,6 +494,8 @@ Problem 12 — PFCP Session Establishment timeout after fresh SMF
   UDP; handler forced to raise once; the next association still
   succeeds). If it recurs, `docker logs core-custom-upf` around
   the failure now shows the traceback instead of a dead listener.
+  (Superseded operationally by Problem 24: the SMF now re-associates
+  automatically, so recreating both is no longer required.)
 
 Problem 13 — second PFCP Session Establishment times out (SMF:
   "PFCP Session Establishment failed: timed out", AMF sends 5GSM
@@ -514,6 +516,7 @@ Problem 13 — second PFCP Session Establishment times out (SMF:
   an empty association table while the SMF caches its PFCP
   association for the process lifetime, so a lone UPF restart
   makes establishments fail with REQUEST_REJECTED instead.
+  (Fixed by Problem 24: SMF now self-heals; see there.)
 
 Problem 14 — detached UEs leak sessions and IP addresses (no release
   path): the SMF already had a complete release (PFCP Session Deletion
@@ -744,6 +747,25 @@ Problem 23 — UL forwarded (MASQUERADE counting) but zero DL bytes
   GtpuListenerWiringTests publishes-before-serves in
   tests/test_upf_forwarding.py. (Note: LOG_LEVEL must be uppercase
   — lowercase "debug" crashes services with ValueError.)
+
+Problem 24 — lone UPF restart broke new PDU sessions until SMF was
+  also recreated (the Problem 13 deploy-note workaround): the UPF
+  rejects Session Establishment with REQUEST_REJECTED when the
+  peer is absent from its association table (fresh after restart),
+  while the SMF cached "established" for the process lifetime and
+  never re-associated. Fix (SMF PFCPClient.session_establishment):
+  on any establishment failure (rejection or transport error),
+  invalidate the cached association, re-run association_setup,
+  and retry the establishment once with a FRESH PFCP sequence
+  number — reusing the old sequence would replay the cached
+  rejection from the UPF transaction cache. Regression test:
+  PFCPReassociationTests (in-process PFCPServer state wiped to
+  simulate restart; stale SMF cache retained; establishment must
+  still succeed). Scope note: sessions already established at the
+  UPF do not survive a UPF restart (their state is gone); UEs
+  re-attach and create fresh sessions, which now works without
+  touching SMF. Recreating custom-smf+custom-upf together remains
+  a harmless fallback.
 
 ================================================================================
 SECTION 5 — WHAT IS STILL NOT IMPLEMENTED (FUTURE WORK)
