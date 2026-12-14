@@ -37,6 +37,10 @@ IE_UPDATE_FAR = 10
 IE_CREATE_FAR = 3
 IE_FAR_ID = 108
 IE_QER_ID = 109
+IE_CREATE_URR = 6
+IE_URR_ID = 81
+IE_USAGE_REPORT = 80
+IE_VOLUME_MEASUREMENT = 66
 
 CAUSE_ACCEPTED = 1
 CAUSE_REQUEST_REJECTED = 64
@@ -51,6 +55,12 @@ class PFCPSession:
     pdrs: Dict[int, Dict] = field(default_factory=dict)
     fars: Dict[int, Dict] = field(default_factory=dict)
     qers: Dict[int, Dict] = field(default_factory=dict)
+    urrs: Dict[int, Dict] = field(default_factory=dict)
+    # Per-QER token buckets owned by the forwarder; lifecycle tied to
+    # the session so deletion needs no extra bookkeeping.
+    qer_buckets: Dict[str, Dict] = field(default_factory=dict)
+    # Per-URR usage counters (octets/packets/duration), same lifecycle.
+    urr_counters: Dict[int, Dict] = field(default_factory=dict)
     created_at: float = field(default_factory=time.time)
 
 
@@ -80,6 +90,8 @@ class PFCPServer:
         self._recovery_timestamp = int(time.time()) + 2_208_988_800
         self._transactions: OrderedDict[Tuple, Tuple[bytes, bytes]] = OrderedDict()
         self._lock = threading.RLock()
+        self._transport = None
+        self._report_sequence = 0
 
     @staticmethod
     def _local_ipv4() -> str:
@@ -216,6 +228,81 @@ class PFCPServer:
         return pdr_id, record, created_pdr
 
     @staticmethod
+    def _parse_urr(grouped_ie: Dict) -> Tuple[int, Dict]:
+        fields = decode_ies(grouped_ie["data"])
+        urr_id = PFCPServer._uint(
+            PFCPServer._find(fields, IE_URR_ID, required=True), 4
+        )
+
+        def _byte(ie_type: int, default: int = 0) -> int:
+            ie = PFCPServer._find(fields, ie_type)
+            if ie is None or not ie["data"]:
+                return default
+            return ie["data"][0]
+
+        volume_threshold = 0
+        vol_ie = PFCPServer._find(fields, 31)
+        if vol_ie is not None and vol_ie["data"]:
+            data = vol_ie["data"]
+            if len(data) >= 9:
+                flags = data[0]
+                offset = 1
+                if flags & 0x01:
+                    volume_threshold = int.from_bytes(data[offset:offset + 8], "big")
+            elif len(data) == 8:
+                volume_threshold = int.from_bytes(data, "big")
+
+        time_threshold = 0
+        time_ie = PFCPServer._find(fields, 32)
+        if time_ie is not None and time_ie["data"]:
+            time_threshold = int.from_bytes(time_ie["data"], "big")
+
+        measurement = _byte(62, 0) or _byte(1, 0x02)
+        return urr_id, {
+            "ies": fields,
+            "urr_id": urr_id,
+            "reporting_triggers": _byte(37),
+            "volume_threshold": volume_threshold,
+            "time_threshold": time_threshold,
+            "measurement_method": measurement,
+        }
+
+    def send_usage_report(self, session, urr_id: int, counters: Dict) -> bool:
+        """Send a PFCP Session Report Request (type 56) with one Usage Report."""
+        if self._transport is None:
+            log.debug("no PFCP transport bound; usage report for URR %s dropped", urr_id)
+            return False
+        ul_octets = int(counters.get("ul_octets", 0))
+        dl_octets = int(counters.get("dl_octets", 0))
+        ul_packets = int(counters.get("ul_packets", 0))
+        dl_packets = int(counters.get("dl_packets", 0))
+        volume_flags = 0x3F
+        volume_data = bytes((volume_flags,)) + (
+            (ul_octets + dl_octets).to_bytes(8, "big")
+            + ul_octets.to_bytes(8, "big")
+            + dl_octets.to_bytes(8, "big")
+            + (ul_packets + dl_packets).to_bytes(8, "big")
+            + ul_packets.to_bytes(8, "big")
+            + dl_packets.to_bytes(8, "big")
+        )
+        inner = (
+            encode_ie(IE_URR_ID, int(urr_id).to_bytes(4, "big"))
+            + encode_ie(IE_VOLUME_MEASUREMENT, volume_data)
+        )
+        payload = encode_ie(IE_USAGE_REPORT, inner)
+        with self._lock:
+            self._report_sequence = (self._report_sequence + 1) % 0xFFFFFF
+            sequence = self._report_sequence
+        packet = encode_header(56, sequence, len(payload), seid=session.cp_seid)
+        packet += payload
+        try:
+            self._transport(packet, session.peer)
+            return True
+        except Exception as exc:
+            log.warning("usage report send to %s failed: %s", session.peer, exc)
+            return False
+
+    @staticmethod
     def _parse_far(grouped_ie: Dict) -> Tuple[int, Dict]:
         fields = decode_ies(grouped_ie["data"])
         far_id_ie = PFCPServer._find(fields, IE_FAR_ID, required=True)
@@ -243,9 +330,40 @@ class PFCPServer:
     @staticmethod
     def _parse_qer(grouped_ie: Dict) -> Tuple[int, Dict]:
         fields = decode_ies(grouped_ie["data"])
-        qer_id_ie = PFCPServer._find(fields, IE_QER_ID, required=True)
-        qer_id = PFCPServer._uint(qer_id_ie, 4)
-        return qer_id, {"ies": fields}
+        qer_id = PFCPServer._uint(
+            PFCPServer._find(fields, IE_QER_ID, required=True), 4
+        )
+
+        def _rates(ie_type: int) -> Tuple[int, int]:
+            ie = PFCPServer._find(fields, ie_type)
+            if ie is None:
+                return 0, 0
+            if len(ie["data"]) != 10:
+                raise PFCPError(f"QER rate IE {ie_type} must be 10 octets (UL/DL uint40 kbit/s)")
+            # Wire unit is kbit/s (uint40 per direction); store bit/s.
+            return (
+                int.from_bytes(ie["data"][0:5], "big") * 1000,
+                int.from_bytes(ie["data"][5:10], "big") * 1000,
+            )
+
+        gate_ie = PFCPServer._find(fields, 25)
+        gate = gate_ie["data"][0] if gate_ie and gate_ie["data"] else 0
+        mbr_ul, mbr_dl = _rates(26)
+        gbr_ul, gbr_dl = _rates(27)
+        qfi_ie = PFCPServer._find(fields, 124)
+        result = {
+            "ies": fields,
+            "qer_id": qer_id,
+            "gate": gate,
+            "ul_open": not gate & 0x01,
+            "dl_open": not gate & 0x02,
+            "mbr_ul_bps": mbr_ul,
+            "mbr_dl_bps": mbr_dl,
+            "gbr_ul_bps": gbr_ul,
+            "gbr_dl_bps": gbr_dl,
+            "qfi": qfi_ie["data"][0] if qfi_ie and qfi_ie["data"] else None,
+        }
+        return qer_id, result
 
     @staticmethod
     def pdr_ue_ipv4(pdr: Dict) -> Optional[str]:
@@ -367,13 +485,22 @@ class PFCPServer:
                 return self._cause_response(51, header["sequence"], cp_seid, CAUSE_REQUEST_REJECTED)
             qers[qer_id] = qer
 
+        urrs = {}
+        for urr_ie in (ie for ie in fields if ie["type"] == IE_CREATE_URR):
+            urr_id, urr = self._parse_urr(urr_ie)
+            if urr_id in urrs:
+                return self._cause_response(51, header["sequence"], cp_seid, CAUSE_REQUEST_REJECTED)
+            urrs[urr_id] = urr
+
         if any(pdr["far_id"] not in fars for pdr in pdrs.values()):
             return self._cause_response(51, header["sequence"], cp_seid, CAUSE_REQUEST_REJECTED)
         if any(qer_id not in qers for pdr in pdrs.values() for qer_id in pdr["qer_ids"]):
             return self._cause_response(51, header["sequence"], cp_seid, CAUSE_REQUEST_REJECTED)
+        if any(urr_id not in urrs for pdr in pdrs.values() for urr_id in pdr["urr_ids"]):
+            return self._cause_response(51, header["sequence"], cp_seid, CAUSE_REQUEST_REJECTED)
 
         up_seid = self._allocate_seid()
-        session = PFCPSession(cp_seid=cp_seid, up_seid=up_seid, peer=peer, pdrs=pdrs, fars=fars, qers=qers)
+        session = PFCPSession(cp_seid=cp_seid, up_seid=up_seid, peer=peer, pdrs=pdrs, fars=fars, qers=qers, urrs=urrs)
         self.sessions[up_seid] = session
         payload = (
             encode_ie(IE_CAUSE, bytes((CAUSE_ACCEPTED,)))
@@ -507,6 +634,7 @@ class PFCPServer:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind((host, port))
         sock.settimeout(1)
+        self._transport = sock.sendto
         log.info("PFCP/N4 listener on UDP %s:%s", host, port)
         try:
             while not stop.is_set():

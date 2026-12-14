@@ -11,6 +11,7 @@ import json
 import ipaddress
 import logging
 import os
+import queue
 import signal
 import socket
 import struct
@@ -302,6 +303,9 @@ class SmContext:
     cp_f_seid: int = 0
     up_f_seid: int = 0
     dl_far_id: int = 0
+    urr_id: int = 0
+    usage_ul_octets: int = 0
+    usage_dl_octets: int = 0
     upf_teid_allocated: bool = False
     ue_ipv4: Optional[str] = None
     static_ipv4: Optional[str] = None
@@ -336,7 +340,7 @@ class SmContext:
     pdr_counter: int = 1
     far_counter: int = 1
     qer_counter: int = 1
-    urr_counter: int = 1
+    urr_counter: int = 7
 
 
 class IPPoolManager:
@@ -533,7 +537,11 @@ class PFCPClient:
         self.associations: Dict[str, Dict] = {}
         self.sequence_numbers: Dict[str, int] = {}
         self.lock = threading.Lock()
-    
+        self._response_queues: Dict[str, queue.Queue] = {}
+        self._reader_keys = set()
+        self.usage_reports: List[Dict] = []
+        self.on_usage_report = None
+
     def _get_socket(self, upf_ip: str, upf_port: int) -> socket.socket:
         key = f"{upf_ip}:{upf_port}"
         if key not in self.sockets:
@@ -542,7 +550,82 @@ class PFCPClient:
             sock.bind(("0.0.0.0", 0))
             sock.connect((upf_ip, upf_port))
             self.sockets[key] = sock
+            self._response_queues[key] = queue.Queue()
+        if key not in self._reader_keys:
+            self._reader_keys.add(key)
+            threading.Thread(
+                target=self._reader_loop,
+                args=(key, upf_ip, self.sockets[key]),
+                daemon=True,
+                name=f"pfcp-rx-{key}",
+            ).start()
         return self.sockets[key]
+
+    def _reader_loop(self, key: str, upf_ip: str, sock: socket.socket) -> None:
+        responses = self._response_queues[key]
+        while True:
+            try:
+                data = sock.recv(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            try:
+                header = decode_pfcp_header(data)
+            except Exception:
+                log.debug("discarding undecodable PFCP packet from UPF %s", upf_ip)
+                continue
+            if header.get("message_type") == 56:
+                self._handle_session_report(data, header, upf_ip)
+            else:
+                responses.put(data)
+
+    def _recv_response(self, upf_ip: str, upf_port: int) -> bytes:
+        key = f"{upf_ip}:{upf_port}"
+        responses = self._response_queues.get(key)
+        if responses is not None:
+            return responses.get(timeout=5)
+        return self._get_socket(upf_ip, upf_port).recv(4096)
+
+    def _handle_session_report(self, data: bytes, header: Dict, upf_ip: str) -> None:
+        try:
+            payload = data[header["header_length"]:]
+            for ie in decode_pfcp_ies(payload):
+                if ie["type"] != 80:
+                    continue
+                entry: Dict[str, Any] = {
+                    "upf_ip": upf_ip,
+                    "cp_seid": header.get("seid"),
+                    "urr_id": None,
+                }
+                for field_ie in decode_pfcp_ies(ie["data"]):
+                    if field_ie["type"] == 81 and len(field_ie["data"]) >= 4:
+                        entry["urr_id"] = int.from_bytes(field_ie["data"][:4], "big")
+                    elif field_ie["type"] == 66 and field_ie["data"]:
+                        raw = field_ie["data"]
+                        flags = raw[0]
+                        offset = 1
+                        for name, bit in (
+                            ("total_octets", 0x01), ("ul_octets", 0x02),
+                            ("dl_octets", 0x04), ("total_packets", 0x08),
+                            ("ul_packets", 0x10), ("dl_packets", 0x20),
+                        ):
+                            if flags & bit and offset + 8 <= len(raw):
+                                entry[name] = int.from_bytes(raw[offset:offset + 8], "big")
+                                offset += 8
+                self.usage_reports.append(entry)
+                log.info(
+                    "PFCP usage report from UPF %s SEID=%s URR=%s UL=%s DL=%s octets",
+                    upf_ip, entry["cp_seid"], entry["urr_id"],
+                    entry.get("ul_octets", 0), entry.get("dl_octets", 0),
+                )
+                if self.on_usage_report is not None:
+                    try:
+                        self.on_usage_report(entry)
+                    except Exception:
+                        log.exception("usage report handler failed")
+        except Exception:
+            log.warning("failed to parse PFCP Session Report from UPF %s", upf_ip, exc_info=True)
     
     def _next_sequence(self, upf_ip: str) -> int:
         with self.lock:
@@ -622,7 +705,7 @@ class PFCPClient:
     
     def _encode_qer(self, qer: Dict, qer_id: int) -> bytes:
         data = self._encode_ie(109, qer_id.to_bytes(4, "big"))
-        data += self._encode_ie(25, b"\x00")
+        data += self._encode_ie(25, bytes((int(qer.get("gate", 0)) & 0x03,)))
         if "mbr" in qer:
             mbr = qer["mbr"]
             ul = int(mbr.get("ul", 0))
@@ -633,18 +716,31 @@ class PFCPClient:
                     ((ul + 999) // 1000).to_bytes(5, "big")
                     + ((dl + 999) // 1000).to_bytes(5, "big"),
                 )
+        if "gbr" in qer:
+            gbr = qer["gbr"]
+            ul = int(gbr.get("ul", 0))
+            dl = int(gbr.get("dl", 0))
+            if ul or dl:
+                data += self._encode_ie(
+                    27,
+                    ((ul + 999) // 1000).to_bytes(5, "big")
+                    + ((dl + 999) // 1000).to_bytes(5, "big"),
+                )
         if "qfi" in qer:
             data += self._encode_ie(124, struct.pack("!B", qer["qfi"]))
         return self._encode_ie(7, data)
 
     def _encode_pdr(
-        self, pdr_id: int, precedence: int, pdi: Dict, far_id: int, qer_id: int
+        self, pdr_id: int, precedence: int, pdi: Dict, far_id: int, qer_id: int,
+        urr_id: int = 0,
     ) -> bytes:
         data = self._encode_ie(56, pdr_id.to_bytes(2, "big"))
         data += self._encode_ie(29, struct.pack("!I", precedence))
         data += self._encode_pdi(pdi)
         data += self._encode_ie(108, far_id.to_bytes(4, "big"))
         data += self._encode_ie(109, qer_id.to_bytes(4, "big"))
+        if urr_id:
+            data += self._encode_ie(81, int(urr_id).to_bytes(4, "big"))
         return self._encode_ie(1, data)
 
     @staticmethod
@@ -676,18 +772,31 @@ class PFCPClient:
             raise ValueError("PFCP Created PDR F-TEID has trailing bytes")
         return result
     
-    def _encode_urr(self, urr: Dict) -> bytes:
-        # IE 6: URR
+    def _encode_urr(self, urr: Dict, urr_id: Optional[int] = None) -> bytes:
         data = b""
-        data += self._encode_ie(37, struct.pack("!B", urr.get("reporting_triggers", 0)))
+        if urr_id is not None:
+            data += self._encode_ie(81, int(urr_id).to_bytes(4, "big"))
+        triggers = int(urr.get("reporting_triggers", 0)) & 0xFF
+        data += self._encode_ie(37, bytes((triggers, 0x00)))
         if "volume_threshold" in urr:
-            data += self._encode_ie(31, struct.pack("!Q", int(urr["volume_threshold"])))
+            data += self._encode_ie(
+                31, b"\x01" + int(urr["volume_threshold"]).to_bytes(8, "big")
+            )
         if "time_threshold" in urr:
-            data += self._encode_ie(32, struct.pack("!Q", int(urr["time_threshold"])))
+            data += self._encode_ie(
+                32, int(urr["time_threshold"]).to_bytes(4, "big")
+            )
         if "measurement_method" in urr:
-            data += self._encode_ie(1, struct.pack("!B", urr["measurement_method"]))
+            data += self._encode_ie(62, bytes((int(urr["measurement_method"]) & 0x07,)))
         return self._encode_ie(6, data)
     
+    @staticmethod
+    def _env_int(name: str, default: int) -> int:
+        try:
+            return int(os.getenv(name, "") or default)
+        except ValueError:
+            return default
+
     def session_establishment(self, upf_ip: str, upf_port: int, sm_context: SmContext) -> Tuple[bool, Dict]:
         sock = self._get_socket(upf_ip, upf_port)
 
@@ -722,8 +831,11 @@ class PFCPClient:
             "qfi": qfi,
         }
 
-        msg += self._encode_pdr(ul_pdr_id, 100, ul_pdi, ul_far_id, ul_qer_id)
-        msg += self._encode_pdr(dl_pdr_id, 100, dl_pdi, dl_far_id, dl_qer_id)
+        urr_id = sm_context.urr_counter
+        sm_context.urr_counter += 1
+        sm_context.urr_id = urr_id
+        msg += self._encode_pdr(ul_pdr_id, 100, ul_pdi, ul_far_id, ul_qer_id, urr_id=urr_id)
+        msg += self._encode_pdr(dl_pdr_id, 100, dl_pdi, dl_far_id, dl_qer_id, urr_id=urr_id)
         msg += self._encode_far({
             "far_id": ul_far_id,
             "apply_action": 2,
@@ -749,6 +861,15 @@ class PFCPClient:
             {"qfi": qfi, "mbr": ambr},
             dl_qer_id,
         )
+        msg += self._encode_urr(
+            {
+                "reporting_triggers": 0x06,
+                "volume_threshold": self._env_int("URR_VOLUME_THRESHOLD_BYTES", 1048576),
+                "time_threshold": self._env_int("URR_TIME_THRESHOLD_SEC", 60),
+                "measurement_method": 0x02,
+            },
+            urr_id=urr_id,
+        )
         sm_context.pdr_counter = dl_pdr_id + 1
         sm_context.far_counter = dl_far_id + 1
         sm_context.qer_counter = dl_qer_id + 1
@@ -764,7 +885,7 @@ class PFCPClient:
             full_msg = encode_pfcp_header(50, sequence, len(msg), seid=0) + msg
             try:
                 sock.send(full_msg)
-                data = sock.recv(4096)
+                data = self._recv_response(upf_ip, upf_port)
                 response = decode_pfcp_header(data)
                 if (
                     response["message_type"] == 51
@@ -831,7 +952,7 @@ class PFCPClient:
         
         try:
             sock.send(full_msg)
-            data = sock.recv(4096)
+            data = self._recv_response(upf_ip, upf_port)
             response = decode_pfcp_header(data)
             if (
                 response["message_type"] == 53
@@ -854,7 +975,7 @@ class PFCPClient:
         
         try:
             sock.send(full_msg)
-            data = sock.recv(4096)
+            data = self._recv_response(upf_ip, upf_port)
             response = decode_pfcp_header(data)
             if (
                 response["message_type"] == 55
@@ -879,7 +1000,7 @@ class PFCPClient:
         
         try:
             sock.send(full_msg)
-            data = sock.recv(4096)
+            data = self._recv_response(upf_ip, upf_port)
             response = decode_pfcp_header(data)
             if (
                 response["message_type"] == 6
@@ -1151,10 +1272,34 @@ class SMFEngine:
         self.ip_pools = IPPoolManager(config.get("ip_pools", []))
         self.upf_selector = UPFSelector(config.get("upf", {}).get("topology_file", UPF_TOPOLOGY_PATH))
         self.pfcp_client = PFCPClient(config.get("n4", {}))
+        self.pfcp_client.on_usage_report = self._on_pfcp_usage_report
         self.gtpc_server = GTPv2CServer(config.get("gtpc", {}), self)
         self.context_lock = threading.Lock()
         self._register_with_nrf()
     
+    def _on_pfcp_usage_report(self, entry: Dict) -> None:
+        cp_seid = entry.get("cp_seid")
+        with self.context_lock:
+            ctx = next(
+                (c for c in self.sm_contexts.values() if c.cp_f_seid == cp_seid),
+                None,
+            )
+            if ctx is None:
+                log.warning(
+                    "usage report for unknown CP F-SEID %s dropped", cp_seid
+                )
+                return
+            ctx.usage_ul_octets = getattr(ctx, "usage_ul_octets", 0) + int(
+                entry.get("ul_octets", 0) or 0
+            )
+            ctx.usage_dl_octets = getattr(ctx, "usage_dl_octets", 0) + int(
+                entry.get("dl_octets", 0) or 0
+            )
+        log.info(
+            "usage for %s: UL=%d DL=%d octets (cumulative)",
+            ctx.supi, ctx.usage_ul_octets, ctx.usage_dl_octets,
+        )
+
     def _register_with_nrf(self):
         nrf_endpoint = _endpoint_url(
             self.config, "nrf", "NRF_ADDR", "NRF_PORT", "custom-nrf", 8000
@@ -1630,6 +1775,8 @@ class SMFHandler(BaseHTTPRequestHandler):
             "dnn": getattr(ctx, "dnn", None),
             "ipv4Address": getattr(ctx, "ue_ipv4", None),
             "staticIpv4": getattr(ctx, "static_ipv4", None),
+            "usageUlOctets": getattr(ctx, "usage_ul_octets", 0),
+            "usageDlOctets": getattr(ctx, "usage_dl_octets", 0),
             "upCnxState": getattr(getattr(ctx, "up_cnx_state", None), "value", None),
         }
 

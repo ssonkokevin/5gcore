@@ -10,10 +10,14 @@ on PFCP session deletion.
 """
 
 import ipaddress
+import os
+import socket
 import struct
 import sys
 import threading
+import time
 import unittest
+from unittest import mock
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -200,6 +204,224 @@ class UPFForwardingTests(unittest.TestCase):
     def test_far_destination_extraction(self):
         self.assertEqual(PFCPServer.far_destination(None), (None, None, None))
         self.assertEqual(PFCPServer.far_destination({}), (None, None, None))
+
+
+class QEREnforcementTests(unittest.TestCase):
+    def setUp(self):
+        self.server = PFCPServer(
+            node_id="upf.test.local", n4_address="192.0.2.20", n3_address="192.0.2.21"
+        )
+        self.transport = LocalPFCPTransport(self.server, ("192.0.2.10", 8805))
+        self.client = PFCPClient({})
+        self.client._get_socket = lambda _ip, _port: self.transport
+        self.assertTrue(self.client.association_setup("192.0.2.20", 8805))
+        self.context = SimpleNamespace(
+            cp_f_seid=0, up_f_seid=0, qos_flows=[], ue_ipv4=UE_IP, dnn="internet",
+            pdr_counter=1, far_counter=1, qer_counter=1, urr_counter=1,
+            session_ambr={"uplink": "8000", "downlink": "16000"},
+            charging_id=None,
+        )
+        success, _resp = self.client.session_establishment("192.0.2.20", 8805, self.context)
+        self.assertTrue(success)
+        session = self.server.sessions[self.context.up_f_seid]
+        self.session = session
+        self.ul_teid = session.pdrs[1]["local_fteid"]["teid"]
+        self.assertTrue(
+            self.client.session_modification(
+                "192.0.2.20", 8805, self.context, str(GNB_TEID), GNB_IP
+            )
+        )
+        self.session = self.server.sessions[self.context.up_f_seid]
+        self.clock = [1000.0]
+        self.sent_n3 = []
+        self.injected_n6 = []
+        self.forwarder = GTPUForwarder(
+            self.server,
+            send_n3=lambda data, addr: self.sent_n3.append((data, addr)),
+            inject_n6=self.injected_n6.append,
+            time_fn=lambda: self.clock[0],
+        )
+
+    def test_qer_mbr_parsed_from_wire(self):
+        qers = self.session.qers
+        self.assertEqual(len(qers), 2)
+        for qer in qers.values():
+            self.assertEqual(qer["mbr_ul_bps"], 8000)
+            self.assertEqual(qer["mbr_dl_bps"], 16000)
+            self.assertTrue(qer["ul_open"])
+            self.assertTrue(qer["dl_open"])
+
+    def test_ul_token_bucket_limits_to_mbr_burst(self):
+        # UL MBR 8000 bit/s, burst 1 s -> 1000-byte bucket; 28-byte
+        # inner packets: 35 pass (980 B), the rest drop while frozen.
+        inner = ipv4_packet(UE_IP, "8.8.8.8")
+        for _ in range(50):
+            self.forwarder.handle_n3_packet(
+                encode_gtpu(self.ul_teid, inner), (GNB_IP, 2152)
+            )
+        self.assertEqual(self.forwarder.ul_forwarded, 35)
+        self.assertEqual(self.forwarder.qer_rate_drops, 15)
+        self.assertEqual(len(self.injected_n6), 35)
+        # Refill after 1 s of clock time: bucket full again.
+        self.clock[0] += 1.0
+        self.forwarder.handle_n3_packet(
+            encode_gtpu(self.ul_teid, inner), (GNB_IP, 2152)
+        )
+        self.assertEqual(self.forwarder.ul_forwarded, 36)
+
+    def test_dl_token_bucket_uses_dl_mbr(self):
+        inner = ipv4_packet("8.8.8.8", UE_IP)
+        # DL MBR 16000 bit/s -> 2000-byte bucket; 28-byte packets.
+        for _ in range(80):
+            self.forwarder.handle_n6_packet(inner)
+        self.assertEqual(self.forwarder.dl_forwarded, 71)
+        self.assertEqual(self.forwarder.qer_rate_drops, 9)
+
+    def test_closed_gates_drop_packets(self):
+        for qer in self.session.qers.values():
+            qer["ul_open"] = False
+            qer["dl_open"] = False
+        inner = ipv4_packet(UE_IP, "8.8.8.8")
+        self.forwarder.handle_n3_packet(
+            encode_gtpu(self.ul_teid, inner), (GNB_IP, 2152)
+        )
+        self.forwarder.handle_n6_packet(ipv4_packet("8.8.8.8", UE_IP))
+        self.assertEqual(self.forwarder.ul_forwarded, 0)
+        self.assertEqual(self.forwarder.dl_forwarded, 0)
+        self.assertEqual(self.forwarder.qer_gate_drops, 2)
+
+
+class URRReportingTests(unittest.TestCase):
+    def _establish(self, env):
+        self.server = PFCPServer(
+            node_id="upf.test.local", n4_address="192.0.2.20", n3_address="192.0.2.21"
+        )
+        self.reports = []
+        self.server._transport = lambda packet, peer: self.reports.append((packet, peer))
+        transport = LocalPFCPTransport(self.server, ("192.0.2.10", 8805))
+        client = PFCPClient({})
+        client._get_socket = lambda _ip, _port: transport
+        self.assertTrue(client.association_setup("192.0.2.20", 8805))
+        self.context = SimpleNamespace(
+            cp_f_seid=0, up_f_seid=0, qos_flows=[], ue_ipv4=UE_IP, dnn="internet",
+            pdr_counter=1, far_counter=1, qer_counter=1, urr_counter=7,
+            session_ambr={"uplink": "1000000", "downlink": "1000000"},
+            charging_id=None,
+        )
+        with mock.patch.dict(os.environ, env):
+            success, _resp = client.session_establishment(
+                "192.0.2.20", 8805, self.context
+            )
+        self.assertTrue(success)
+        session = self.server.sessions[self.context.up_f_seid]
+        self.ul_teid = session.pdrs[1]["local_fteid"]["teid"]
+        self.clock = [1000.0]
+        self.forwarder = GTPUForwarder(
+            self.server,
+            send_n3=lambda data, addr: None,
+            inject_n6=lambda packet: None,
+            time_fn=lambda: self.clock[0],
+        )
+        return session
+
+    def _decoded_report(self, packet):
+        from corelib.pfcp import decode_header, decode_ies
+
+        header = decode_header(packet)
+        self.assertEqual(header["message_type"], 56)
+        self.assertEqual(header["seid"], self.context.cp_f_seid)
+        payload = packet[header["header_length"]:]
+        groups = [ie for ie in decode_ies(payload) if ie["type"] == 80]
+        self.assertEqual(len(groups), 1)
+        fields = {ie["type"]: ie["data"] for ie in decode_ies(groups[0]["data"])}
+        self.assertEqual(int.from_bytes(fields[81][:4], "big"), self.context.urr_id)
+        volume = fields[66]
+        self.assertEqual(volume[0], 0x3F)
+        values = [
+            int.from_bytes(volume[1 + 8 * i:9 + 8 * i], "big") for i in range(6)
+        ]
+        return values
+
+    def test_urr_provisioned_and_volume_threshold_reports(self):
+        session = self._establish({"URR_VOLUME_THRESHOLD_BYTES": "100"})
+        urr = session.urrs[self.context.urr_id]
+        self.assertEqual(urr["volume_threshold"], 100)
+        self.assertEqual(urr["time_threshold"], 60)
+        self.assertEqual(urr["measurement_method"], 0x02)
+        self.assertEqual(urr["reporting_triggers"], 0x06)
+
+        inner = ipv4_packet(UE_IP, "8.8.8.8")
+        for _ in range(3):
+            self.forwarder.handle_n3_packet(
+                encode_gtpu(self.ul_teid, inner), (GNB_IP, 2152)
+            )
+        self.assertEqual(self.reports, [])
+        self.forwarder.handle_n3_packet(
+            encode_gtpu(self.ul_teid, inner), (GNB_IP, 2152)
+        )
+        self.assertEqual(len(self.reports), 1)
+        values = self._decoded_report(self.reports[0][0])
+        self.assertEqual(values, [112, 112, 0, 4, 4, 0])
+
+    def test_time_threshold_reports_on_next_packet(self):
+        session = self._establish(
+            {"URR_VOLUME_THRESHOLD_BYTES": "1000000", "URR_TIME_THRESHOLD_SEC": "10"}
+        )
+        inner = ipv4_packet(UE_IP, "8.8.8.8")
+        self.forwarder.handle_n3_packet(
+            encode_gtpu(self.ul_teid, inner), (GNB_IP, 2152)
+        )
+        self.assertEqual(self.reports, [])
+        self.clock[0] += 11.0
+        self.forwarder.handle_n3_packet(
+            encode_gtpu(self.ul_teid, inner), (GNB_IP, 2152)
+        )
+        self.assertEqual(len(self.reports), 1)
+        values = self._decoded_report(self.reports[0][0])
+        self.assertEqual(values, [56, 56, 0, 2, 2, 0])
+
+
+class PFCPUsageReportDemuxTests(unittest.TestCase):
+    def test_session_report_demultiplexed_from_responses(self):
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+        probe.close()
+
+        server = PFCPServer(
+            node_id="upf.test.local", n4_address="127.0.0.1", n3_address="127.0.0.1"
+        )
+        stop = threading.Event()
+        thread = threading.Thread(
+            target=server.serve_forever, args=("127.0.0.1", port, stop), daemon=True
+        )
+        thread.start()
+        collected = []
+        client = PFCPClient({})
+        client.on_usage_report = collected.append
+        try:
+            self.assertTrue(client.association_setup("127.0.0.1", port))
+            target = client._get_socket("127.0.0.1", port).getsockname()
+            session = SimpleNamespace(cp_seid=424242, peer=target)
+            counters = {
+                "ul_octets": 200, "dl_octets": 100,
+                "ul_packets": 3, "dl_packets": 2,
+            }
+            self.assertTrue(server.send_usage_report(session, 7, counters))
+            deadline = time.time() + 3
+            while not collected and time.time() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(len(collected), 1)
+            entry = collected[0]
+            self.assertEqual(entry["cp_seid"], 424242)
+            self.assertEqual(entry["urr_id"], 7)
+            self.assertEqual(entry["ul_octets"], 200)
+            self.assertEqual(entry["dl_octets"], 100)
+            self.assertEqual(entry["ul_packets"], 3)
+            self.assertEqual(entry["dl_packets"], 2)
+        finally:
+            stop.set()
+            thread.join(timeout=2)
 
 
 class PFCPReassociationTests(unittest.TestCase):

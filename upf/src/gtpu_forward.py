@@ -5,23 +5,30 @@ SMF; this module consults that state per packet:
 
 * UL (N3 -> N6): GTP-U packet arrives on a TEID owned by an
   Access-source PDR. The inner IPv4 packet is validated against the
-  PDR's UE IP, then injected raw on the TUN device (kernel forwards
-  + NATs it out of the N6 side).
+  PDR's UE IP, checked against the PDR's QERs (gate status and MBR
+  token bucket), then injected raw on the TUN device (kernel
+  forwards + NATs it out of the N6 side).
 * DL (N6 -> N3): an IPv4 packet read from the TUN is matched by
-  destination UE IP to a Core-source PDR. Its FAR must be FORW to
-  Access with an Outer Header Creation tunnel; the packet is then
-  encapsulated in GTP-U toward the gNB.
+  destination UE IP to a Core-source PDR, checked against the
+  PDR's QERs, then its FAR must be FORW to Access with an Outer
+  Header Creation tunnel; the packet is then encapsulated in
+  GTP-U toward the gNB.
 
 Session deletion needs no extra bookkeeping here: lookups go through
 the live PFCP session table, so a deleted session stops forwarding
-immediately. QERs are consulted only structurally (a PDR's QER list
-must exist); rate enforcement is out of scope for the lab.
+immediately, and per-QER token buckets / per-URR counters live on
+the session object itself. MBR is enforced with a token bucket
+(burst = burst_seconds of traffic); GBR is parsed and stored but
+not scheduled — guaranteed-bit-rate scheduling is a scheduler
+concern, not a policer. A QER with no MBR (0) rate is unlimited.
 """
 
 import ipaddress
 import logging
 import struct
 import subprocess
+import threading
+import time
 from dataclasses import dataclass
 from typing import Callable, Optional, Tuple
 
@@ -165,14 +172,103 @@ class GTPUForwarder:
         send_n3: Callable[[bytes, Tuple[str, int]], None],
         inject_n6: Callable[[bytes], None],
         n3_port: int = GTPU_PORT,
+        time_fn: Callable[[], float] = time.monotonic,
+        burst_seconds: float = 1.0,
     ):
         self.pfcp = pfcp_server
         self.send_n3 = send_n3
         self.inject_n6 = inject_n6
         self.n3_port = n3_port
+        self.time_fn = time_fn
+        self.burst_seconds = burst_seconds
+        self._qer_lock = threading.Lock()
         self.ul_forwarded = 0
         self.dl_forwarded = 0
         self.dropped = 0
+        self.qer_gate_drops = 0
+        self.qer_rate_drops = 0
+
+    def _qer_admit(self, session, pdr, direction: str, nbytes: int) -> bool:
+        """Gate + MBR token-bucket check for one packet; consumes on pass.
+
+        direction is "ul" or "dl". All QERs referenced by the PDR must
+        admit the packet; tokens are consumed only when every QER
+        admits it. Missing QER records impose no constraint.
+        """
+        now = self.time_fn()
+        with self._qer_lock:
+            admitted = []
+            for qer_id in pdr.get("qer_ids") or []:
+                qer = session.qers.get(qer_id)
+                if qer is None:
+                    continue
+                if direction == "ul" and not qer.get("ul_open", True):
+                    self.qer_gate_drops += 1
+                    log.debug("UL gate closed on QER %s; dropping", qer_id)
+                    return False
+                if direction == "dl" and not qer.get("dl_open", True):
+                    self.qer_gate_drops += 1
+                    log.debug("DL gate closed on QER %s; dropping", qer_id)
+                    return False
+                bps = qer.get("mbr_ul_bps" if direction == "ul" else "mbr_dl_bps", 0) or 0
+                if bps <= 0:
+                    continue
+                capacity = max(1, int(bps / 8 * self.burst_seconds))
+                key = f"{qer_id}:{direction}"
+                bucket = session.qer_buckets.get(key)
+                if bucket is None:
+                    bucket = {"tokens": capacity, "updated": now}
+                    session.qer_buckets[key] = bucket
+                refill = bps / 8 * max(0.0, now - bucket["updated"])
+                bucket["tokens"] = min(capacity, bucket["tokens"] + refill)
+                bucket["updated"] = now
+                # An oversize packet may pass once the bucket is full,
+                # draining it completely; otherwise it needs nbytes.
+                if bucket["tokens"] < nbytes and bucket["tokens"] < capacity:
+                    self.qer_rate_drops += 1
+                    log.debug(
+                        "QER %s %s rate exceeded (%d bit/s); dropping %d bytes",
+                        qer_id, direction.upper(), bps, nbytes,
+                    )
+                    return False
+                admitted.append((bucket, capacity))
+            for bucket, capacity in admitted:
+                bucket["tokens"] = max(0.0, min(bucket["tokens"] - nbytes, capacity))
+            return True
+
+    def _account_usage(self, session, pdr, direction: str, nbytes: int) -> None:
+        """Count one forwarded packet against the PDR's URRs; report on threshold."""
+        now = self.time_fn()
+        for urr_id in pdr.get("urr_ids") or []:
+            urr = session.urrs.get(urr_id)
+            if urr is None:
+                continue
+            counters = session.urr_counters.setdefault(
+                urr_id,
+                {
+                    "ul_octets": 0, "dl_octets": 0,
+                    "ul_packets": 0, "dl_packets": 0,
+                    "window_start": now,
+                },
+            )
+            counters[f"{direction}_octets"] += nbytes
+            counters[f"{direction}_packets"] += 1
+            volume_threshold = urr.get("volume_threshold", 0) or 0
+            time_threshold = urr.get("time_threshold", 0) or 0
+            volume_hit = volume_threshold > 0 and (
+                counters["ul_octets"] + counters["dl_octets"] >= volume_threshold
+            )
+            time_hit = time_threshold > 0 and (
+                now - counters["window_start"] >= time_threshold
+            )
+            if volume_hit or time_hit:
+                snapshot = dict(counters)
+                counters["ul_octets"] = counters["dl_octets"] = 0
+                counters["ul_packets"] = counters["dl_packets"] = 0
+                counters["window_start"] = now
+                send = getattr(self.pfcp, "send_usage_report", None)
+                if send is not None:
+                    send(session, urr_id, snapshot)
 
     def _far_for(self, session, pdr) -> Optional[dict]:
         far_id = pdr.get("far_id")
@@ -224,6 +320,10 @@ class GTPUForwarder:
                 src, ue_ipv4, msg.teid,
             )
             return
+        if not self._qer_admit(session, pdr, "ul", len(msg.payload)):
+            self.dropped += 1
+            return
+        self._account_usage(session, pdr, "ul", len(msg.payload))
         self.inject_n6(msg.payload)
         self.ul_forwarded += 1
 
@@ -251,5 +351,9 @@ class GTPUForwarder:
                 "DL FAR for UE IP %s lacks Access outer tunnel; dropping", dst
             )
             return
+        if not self._qer_admit(session, pdr, "dl", len(packet)):
+            self.dropped += 1
+            return
+        self._account_usage(session, pdr, "dl", len(packet))
         self.send_n3(encode_gtpu(teid, packet), (ipv4, self.n3_port))
         self.dl_forwarded += 1
