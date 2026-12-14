@@ -380,6 +380,37 @@ class URRReportingTests(unittest.TestCase):
         values = self._decoded_report(self.reports[0][0])
         self.assertEqual(values, [56, 56, 0, 2, 2, 0])
 
+    def test_ul_volume_threshold_parsed_and_enforced(self):
+        from corelib.pfcp import encode_ie
+
+        inner = (
+            encode_ie(81, (7).to_bytes(4, "big"))
+            + encode_ie(31, b"\x02" + (56).to_bytes(8, "big"))
+            + encode_ie(37, b"\x02\x00")
+            + encode_ie(62, b"\x02")
+        )
+        _urr_id, parsed = PFCPServer._parse_urr({"data": inner})
+        self.assertEqual(parsed["volume_threshold"], 0)
+        self.assertEqual(parsed["volume_threshold_ul"], 56)
+        self.assertEqual(parsed["volume_threshold_dl"], 0)
+
+        session = self._establish({"URR_VOLUME_THRESHOLD_BYTES": "1000000"})
+        session.urrs[self.context.urr_id]["volume_threshold"] = 0
+        session.urrs[self.context.urr_id]["volume_threshold_ul"] = 56
+        session.urr_counters.clear()
+        inner_pkt = ipv4_packet(UE_IP, "8.8.8.8")
+        self.forwarder.handle_n3_packet(
+            encode_gtpu(self.ul_teid, inner_pkt), (GNB_IP, 2152)
+        )
+        self.assertEqual(self.reports, [])
+        self.forwarder.handle_n3_packet(
+            encode_gtpu(self.ul_teid, inner_pkt), (GNB_IP, 2152)
+        )
+        self.assertEqual(len(self.reports), 1)
+        self.assertEqual(
+            self._decoded_report(self.reports[0][0]), [56, 56, 0, 2, 2, 0]
+        )
+
 
 class PFCPUsageReportDemuxTests(unittest.TestCase):
     def test_session_report_demultiplexed_from_responses(self):

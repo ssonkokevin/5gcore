@@ -823,10 +823,9 @@ Problem 26 — no usage metering: URRs were never provisioned.
   (async client needs an owner thread in SMF) for 4G-converged
   charging interop. Converged model per TS 32.240: CHF replaces
   separate OCS (Gy/Ro) + OFCS (Gz/Rf); 4G PGW-C continues Gy/Ro
-  to OCS/CHF interworking. No Huawei-specific charging docs were
-  found locally (only MSC pcaps under D:\Core dpi\sql\pcap);
-  the 3GPP converged-charging model above is what Huawei-class
-  converged cores implement.
+  to OCS/CHF interworking. See Problem 27 for the Huawei
+  CloudUGW/CloudUSN HDX findings (EPC-era charging; PFCP URR
+  signaling pages only, no Nchf/CHF content).
   SCP note: the HTTPS routing gateway the user asked about is
   the 5G Service Communication Proxy (TS 23.501 cl.6): indirect
   SBI communication via SCP with NRF-based routing and OAuth2
@@ -837,6 +836,52 @@ Problem 26 — no usage metering: URRs were never provisioned.
   env fallbacks (no SCP in path). Implementing a 5G SCP proxy
   service (rename legacy scp/ to camel-scp, add scp5g/) is a
   separate future slice; SEPP remains the inter-PLMN edge case.
+
+Problem 27 — URR env vars never reached the SMF container; Huawei
+  HDX charging docs are EPC-era; Volume Threshold UL/DL flags.
+  (a) VM verification of Problem 26 failed silently: .env had
+  URR_VOLUME_THRESHOLD_BYTES=2000 but docker-compose.yml never
+  passed URR_* into the custom-smf environment, so the container
+  kept the 1 MiB default and ~9 KB of ping traffic never fired a
+  report. Fix: pass-through in docker-compose.yml (custom-smf):
+    - URR_VOLUME_THRESHOLD_BYTES=${URR_VOLUME_THRESHOLD_BYTES:-1048576}
+    - URR_TIME_THRESHOLD_SEC=${URR_TIME_THRESHOLD_SEC:-60}
+  SMF side was verified correct by inspection: _handle_session_report
+  (IE 80/81/66 flag walk, type 56 demux in _reader_loop),
+  _on_pfcp_usage_report accumulation into usageUl/usageDlOctets,
+  and URRReportingTests + PFCPUsageReportDemuxTests already cover
+  provisioning, volume/time triggers, and loopback delivery.
+  (b) Huawei docs located at C:\Users\KEVIN\Downloads\libraries\
+  CloudUGW_V100R020C60SPC100_04_en_CEK0811G.hdx (270 MB ZIP,
+  30596 entries) and CloudUSN_V100R020C10_02_en_CEI10141.hdx
+  (33147 entries); extracted_UGW/ and extracted_USN/ hold only
+  profile.xml + resources/. Findings: CloudUGW is EPC
+  (GGSN/S-GW/P-GW) — MML charging model ADD CHARGECHAR /
+  SET CHARGECTRL (ONLINE|OFFLINE|BOTH per VISIT/HOME/ROAM) /
+  SET DEFAULTQUOTA (DCC template), Gy online + offline CDR,
+  Online/Offline AVPs 1009/1008 per TS 29.212. CloudUSN is the
+  SGSN (Gn/Ga charging). Neither contains Nchf/CHF 5G charging.
+  The only 5G-relevant pages are PFCP signaling references
+  (ie_query_urr, ie_usage_report_rep/mod/del) citing TS 29.244
+  V16.2.0 — confirming the PFCP URR model in Problem 26, not a
+  vendor CHF API. TS 29.244 Annex C worked example (intermediate
+  quota 100 MB, Volume Threshold 90 MB, threshold-triggered
+  report before quota exhaustion) is the template for the
+  deferred quota slice in Section 5 item 5.
+  (c) Volume Threshold IE 31 flags (TS 29.244 cl.8.2.13):
+  TOVOL=0x01, ULVOL=0x02, DLVOL=0x04, fields in that order.
+  Our SMF encodes TOVOL only (correct), but the UPF parser only
+  read the first field. PFCPServer._parse_urr now decodes all
+  three (volume_threshold / _ul / _dl, truncated IE rejects the
+  session) and GTPUForwarder._account_usage fires on total, UL,
+  or DL threshold respectively.
+  VM re-verify: git pull --ff-only; ensure .env has
+  URR_VOLUME_THRESHOLD_BYTES=2000; docker compose up -d
+  --force-recreate custom-upf custom-smf; docker restart
+  ueransim-ue; sleep 25; docker exec ueransim-ue ping -c 20
+  -s 200 -I 10.60.0.2 8.8.8.8; docker logs core-custom-smf
+  --since 2m | grep -E 'usage report|usage for' must show
+  PFCP usage report + cumulative usage lines.
 
 ================================================================================
 SECTION 5 — WHAT IS STILL NOT IMPLEMENTED (FUTURE WORK)

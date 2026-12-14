@@ -241,16 +241,31 @@ class PFCPServer:
             return ie["data"][0]
 
         volume_threshold = 0
+        volume_ul = 0
+        volume_dl = 0
         vol_ie = PFCPServer._find(fields, 31)
         if vol_ie is not None and vol_ie["data"]:
             data = vol_ie["data"]
-            if len(data) >= 9:
+            if len(data) == 8:
+                volume_threshold = int.from_bytes(data, "big")
+            else:
                 flags = data[0]
                 offset = 1
+
+                def _next_u64() -> int:
+                    nonlocal offset
+                    if offset + 8 > len(data):
+                        raise PFCPError("Volume Threshold IE truncated")
+                    value = int.from_bytes(data[offset:offset + 8], "big")
+                    offset += 8
+                    return value
+
                 if flags & 0x01:
-                    volume_threshold = int.from_bytes(data[offset:offset + 8], "big")
-            elif len(data) == 8:
-                volume_threshold = int.from_bytes(data, "big")
+                    volume_threshold = _next_u64()
+                if flags & 0x02:
+                    volume_ul = _next_u64()
+                if flags & 0x04:
+                    volume_dl = _next_u64()
 
         time_threshold = 0
         time_ie = PFCPServer._find(fields, 32)
@@ -263,6 +278,8 @@ class PFCPServer:
             "urr_id": urr_id,
             "reporting_triggers": _byte(37),
             "volume_threshold": volume_threshold,
+            "volume_threshold_ul": volume_ul,
+            "volume_threshold_dl": volume_dl,
             "time_threshold": time_threshold,
             "measurement_method": measurement,
         }

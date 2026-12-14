@@ -254,9 +254,15 @@ class GTPUForwarder:
             counters[f"{direction}_octets"] += nbytes
             counters[f"{direction}_packets"] += 1
             volume_threshold = urr.get("volume_threshold", 0) or 0
+            volume_ul = urr.get("volume_threshold_ul", 0) or 0
+            volume_dl = urr.get("volume_threshold_dl", 0) or 0
             time_threshold = urr.get("time_threshold", 0) or 0
-            volume_hit = volume_threshold > 0 and (
-                counters["ul_octets"] + counters["dl_octets"] >= volume_threshold
+            volume_hit = (
+                (volume_threshold > 0 and (
+                    counters["ul_octets"] + counters["dl_octets"] >= volume_threshold
+                ))
+                or (volume_ul > 0 and counters["ul_octets"] >= volume_ul)
+                or (volume_dl > 0 and counters["dl_octets"] >= volume_dl)
             )
             time_hit = time_threshold > 0 and (
                 now - counters["window_start"] >= time_threshold
