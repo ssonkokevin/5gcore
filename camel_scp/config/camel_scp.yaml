@@ -1,4 +1,4 @@
-scp:
+camel_scp:
   origin_host: "scp.core.local"
   origin_realm: "core.local"
   port: 3868

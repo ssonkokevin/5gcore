@@ -12,7 +12,7 @@
 #   6379  redis ${REDIS_HOST_PORT}
 #   2905  osmo-stp  sctp+udp ${STP_HOST_PORT}
 #   2906  map-sccp tcp+udp ${MAP_HOST_PORT}
-#   2908  scp sctp ${SCP_SCTP_HOST_PORT}      3871  scp tcp ${SCP_HOST_PORT}
+#   2908  camel-scp sctp ${SCP_SCTP_HOST_PORT}      3871  camel-scp tcp ${SCP_HOST_PORT}
 #   3868  dra tcp+sctp ${DRA_HOST_PORT}
 #   3880  diameter-s6a-cx ${DIAMETER_HOST_PORT}
 #   3873  pcf Gx ${PCF_GX_HOST_PORT}          3874  pcf Gy ${PCF_GY_HOST_PORT}
@@ -328,11 +328,11 @@ services:
     networks:
       - core-net
 
-  scp:
+  camel-scp:
     build:
       context: .
-      dockerfile: docker/scp/Dockerfile
-    container_name: core-scp
+      dockerfile: docker/camel_scp/Dockerfile
+    container_name: core-camel-scp
     restart: unless-stopped
     depends_on:
       db:
@@ -354,12 +354,43 @@ services:
       - REDIS_PASSWORD=${REDIS_PASSWORD:-change-me}
       - LOG_LEVEL=${LOG_LEVEL:-info}
     volumes:
-      - ./scp/src:/app/src
-      - ./scp/config:/app/config:ro
+      - ./camel_scp/src:/app/src
+      - ./camel_scp/config:/app/config:ro
     ports:
       - "${LAB_BIND_IP:-127.0.0.1}:${SCP_HOST_PORT:-3871}:3869/tcp"
       - "${LAB_BIND_IP:-127.0.0.1}:${SCP_SCTP_HOST_PORT:-2908}:2905/sctp"
     command: ["python", "/app/src/scp_engine.py"]
+    networks:
+      - core-net
+
+  # 5G SCP (Service Communication Proxy, TS 23.501): indirect SBI routing
+  # gateway. Scaffold profile: reached on core-net as scp5g:8080, not
+  # published on the host and not started by default. NOT the legacy
+  # CAMEL SCP above (camel-scp).
+  scp5g:
+    profiles: ["scaffold"]
+    build:
+      context: .
+      dockerfile: docker/scp5g/Dockerfile
+    container_name: core-scp5g
+    restart: unless-stopped
+    depends_on:
+      custom-amf:
+        condition: service_started
+      custom-smf:
+        condition: service_started
+      custom-nrf:
+        condition: service_started
+    environment:
+      - SCP5G_HOST=0.0.0.0
+      - SCP5G_PORT=8080
+      - SCP5G_ROUTES=${SCP5G_ROUTES:-}
+      - SCP5G_NF_TARGETS=${SCP5G_NF_TARGETS:-}
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+    volumes:
+      - ./scp5g/src:/app/src
+      - ./scp5g/config:/app/config:ro
+    command: ["python", "/app/src/scp5g_server.py"]
     networks:
       - core-net
 

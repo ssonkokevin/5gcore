@@ -15,7 +15,8 @@ talk over standard 3GPP interfaces only.
 |-----------|------|------|------|
 | STP | osmo-stp / SIGTRAN M3UA | 2905 | SS7/SIGTRAN routing (STP plane) |
 | DRA | Python Diameter agent (stub) | 3868 | Diameter routing/translation (separate plane from STP) |
-| SCP | Python CAMEL/INAP (stub) | 3869, 2906 | Service control plane (SCP-IN / CAMEL context) |
+| CAMEL-SCP | Python CAMEL/INAP (stub) | 3869, 2906 | Legacy CAMEL service control point (not the 5G SCP) |
+| SCP5G | Python 5G Service Communication Proxy (scaffold) | 8080 (core-net) | Indirect SBI routing by service prefix / target-NF header |
 | NRF | Python, Redis/memory | 8000 | NF registry and discovery (TS 29.510 subset) |
 | AUSF | Python, FastAPI + UDM | 8085 (internal) | 5G-AKA vector challenge and RES* confirmation; registered with NRF |
 | UDM | REST + MariaDB | 8007 (container 8080) | Tri-mode subscriber data, Milenage vectors, SUCI Profiles A/B |
@@ -45,7 +46,7 @@ verification remain outstanding.
 
 | Area | State |
 |---|---|
-| osmo-stp, DRA, SCP, OAM | Configs and stubs that start; no conformance testing |
+| osmo-stp, DRA, CAMEL-SCP, OAM | Configs and stubs that start; no conformance testing |
 | UDM/HSS/HLR (`udm/`, `hss/`) | Substantial: 115 HTTP endpoints, S6a/Cx, MAP answering, Milenage/SUCI vectors shared with the HSS |
 | UDR (`udr/`) | Nudr subscription data with ETag handling and SQN concurrency |
 | MAP/SCCP (`map_sccp/`) | Lab answering only; responses are hand-built byte strings, **not** ASN.1-conformant |
@@ -82,7 +83,7 @@ The STP renders its configuration at container start from `STP_LOCAL_PC`,
 `STP_REMOTE_PCS` and `STP_ROUTES`; no point code is committed. Defaults are lab
 values (1.2.3 with peers 1.2.4 and 1.2.5).
 
-> PCF/SMF/UPF and the local DRA/SCP are **buildable scaffolds/stubs** (config, APIs, and interface placeholders), not protocol-complete or production-ready network functions. Integrate and validate real protocol stacks, simulators, and security controls before any lab interop beyond basic health checks.
+> PCF/SMF/UPF and the local DRA/CAMEL-SCP are **buildable scaffolds/stubs** (config, APIs, and interface placeholders), not protocol-complete or production-ready network functions. Integrate and validate real protocol stacks, simulators, and security controls before any lab interop beyond basic health checks.
 
 Docker is not available on the current Windows development host, so the
 container build is **unverified**. Python services run directly on the host for
@@ -94,7 +95,8 @@ tests.
 5g-core-engine/
 ├── stp/            # SIGTRAN/M3UA STP (osmo-stp configs + build)
 ├── dra/            # Diameter routing agent stub/config
-├── scp/            # CAMEL/INAP service control plane stub
+├── camel_scp/      # Legacy CAMEL/INAP service control point stub
+├── scp5g/          # 5G SCP: indirect SBI routing proxy (scaffold)
 ├── nrf/            # NF registry and discovery
 ├── udm/            # Tri-mode UDM/HSS/HLR reference service
 ├── udr/            # Nudr data repository with conditional writes

@@ -833,9 +833,9 @@ Problem 26 — no usage metering: URRs were never provisioned.
   STP (SS7/MAP). CAUTION name collision: this repo's scp/ is
   the legacy CAMEL/INAP SCP for 2G/3G services, NOT the 5G SCP.
   Our NFs currently use direct SBI + NRF discovery with static
-  env fallbacks (no SCP in path). Implementing a 5G SCP proxy
-  service (rename legacy scp/ to camel-scp, add scp5g/) is a
-  separate future slice; SEPP remains the inter-PLMN edge case.
+  env fallbacks (no SCP in path at the time). Implemented in
+  Problem 28 (legacy renamed camel-scp; scp5g proxy added as
+  scaffold); SEPP remains the inter-PLMN edge case.
 
 Problem 27 — URR env vars never reached the SMF container; Huawei
   HDX charging docs are EPC-era; Volume Threshold UL/DL flags.
@@ -883,6 +883,35 @@ Problem 27 — URR env vars never reached the SMF container; Huawei
   --since 2m | grep -E 'usage report|usage for' must show
   PFCP usage report + cumulative usage lines.
 
+Problem 28 — legacy SCP renamed camel_scp; true 5G SCP (scp5g) added.
+  Name collision resolved: the CAMEL/INAP service formerly in scp/
+  (Diameter 3868 + M3UA/SCTP 2905, Redis service logic) is now
+  camel_scp/ with compose service camel-scp (container
+  core-camel-scp, docker/camel_scp/Dockerfile, config
+  camel_scp/config/camel_scp.yaml). Env var names (SCP_*,
+  SCP_HOST_PORT, SCP_SCTP_HOST_PORT) and ports are unchanged so a
+  VM .env keeps working; only SCP_HOST default changed
+  scp -> camel-scp. Nothing else depended_on the old service.
+  New scp5g/ is the 5G Service Communication Proxy (TS 23.501
+  cl.6): stdlib-only HTTP reverse proxy routing by SBI service
+  prefix (namf-comm->custom-amf:8001, nsmf-pdusession->
+  custom-smf:7777, nnrf-nfm/nnrf-disc->custom-nrf:8000,
+  nausf-auth->custom-ausf:8085, nudm-*->custom-udm:8080,
+  nudr-dr->custom-udr:8006, npcf-policyauthorization->
+  custom-pcf:7777), overridable via SCP5G_ROUTES JSON env;
+  3gpp-Sbi-Target-Nf-Id header honoured via SCP5G_NF_TARGETS.
+  Compose service scp5g is scaffold profile (36th service),
+  core-net only as scp5g:8080, no host ports, not started by
+  default and not yet in any NF's path (NFs still call each
+  other directly + NRF discovery). No NRF-backed discovery,
+  OAuth2, or SEPP — deferred. Tests: tests/test_scp5g.py
+  (loopback stub upstreams: prefix routing, header override,
+  POST body/status fidelity, 404 problem JSON, 502 upstream
+  down, /health). VM smoke (optional, does not touch the lab
+  attach path): docker compose --profile scaffold up -d scp5g,
+  then from core-net curl scp5g:8080/health and a routed call
+  e.g. curl scp5g:8080/nnrf-disc/v1/nf-instances.
+
 ================================================================================
 SECTION 5 — WHAT IS STILL NOT IMPLEMENTED (FUTURE WORK)
 ================================================================================
@@ -907,12 +936,14 @@ From KILOCODE_HANDOFF.md, the remaining gates in order:
      it exists (item 4).
   6. 5G SCP (Service Communication Proxy): indirect SBI routing
      gateway (NRF discovery, authorization, load balancing) —
-     the HTTPS counterpart of DRA/STP. NOT to be confused with
-     this repo's legacy CAMEL scp/ service (name collision; see
-     Problem 26 note). Requires renaming the legacy service and
-     adding a proxy service; NFs currently use direct SBI + NRF
-     with env fallbacks. SEPP (inter-PLMN edge) is out of scope
-     for the lab.
+     the HTTPS counterpart of DRA/STP. Initial proxy DONE
+     2026-12-14 (Problem 28: scp5g service, prefix + target-NF
+     routing, scaffold profile, tests). Remaining: NRF-backed
+     discovery instead of the static route table, OAuth2 token
+     handling, and putting an NF's SBI calls through it.
+     NOT to be confused with the legacy CAMEL SCP, now renamed
+     camel-scp (camel_scp/). SEPP (inter-PLMN edge) is out of
+     scope for the lab.
   7. Pre-existing test-suite hygiene: full-suite runs should now
      be clean (AUSF SNN fix, LPP subprocess retry — 2026-12-14);
      confirm on the next full run.

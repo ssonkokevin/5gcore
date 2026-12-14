@@ -1,0 +1,14 @@
+scp5g:
+  port: 8080
+  # Env overrides (merged over the built-in defaults in scp5g_server.py):
+  #   SCP5G_ROUTES={"namf-comm":"http://custom-amf:8001"}
+  #   SCP5G_NF_TARGETS={"amf-instance":"http://custom-amf:8001"}
+  routes:
+    namf-comm: "http://custom-amf:8001"
+    nsmf-pdusession: "http://custom-smf:7777"
+    nnrf-nfm: "http://custom-nrf:8000"
+    nnrf-disc: "http://custom-nrf:8000"
+    nausf-auth: "http://custom-ausf:8085"
+    nudm-sdm: "http://custom-udm:8080"
+    npcf-policyauthorization: "http://custom-pcf:7777"
+  log_level: "info"

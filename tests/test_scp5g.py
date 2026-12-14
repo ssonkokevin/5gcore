@@ -1,0 +1,181 @@
+"""5G SCP proxy tests (scp5g/src/scp5g_server.py).
+
+    python -m unittest tests.test_scp5g
+
+Loopback only: a stub upstream NF records what it receives; the SCP
+must forward method/path/query/headers/body faithfully, route by SBI
+prefix and by 3gpp-Sbi-Target-Nf-Id, and report 404/502 locally.
+"""
+
+import http.client
+import importlib.util
+import json
+import sys
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+_spec = importlib.util.spec_from_file_location(
+    "scp5g_server", ROOT / "scp5g" / "src" / "scp5g_server.py"
+)
+scp5g = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(scp5g)
+
+
+class StubUpstream:
+    def __init__(self, name):
+        self.name = name
+        self.requests = []
+
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def _handle(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(length) if length else b""
+                outer.requests.append({
+                    "method": self.command,
+                    "path": self.path,
+                    "headers": dict(self.headers),
+                    "body": body,
+                })
+                payload = json.dumps({
+                    "upstream": outer.name,
+                    "path": self.path,
+                }).encode()
+                status = 201 if self.command == "POST" else 200
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("X-Upstream", outer.name)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(payload)
+
+            do_GET = _handle
+            do_POST = _handle
+            do_PUT = _handle
+            do_DELETE = _handle
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class SCP5GProxyTests(unittest.TestCase):
+    def setUp(self):
+        self.amf = StubUpstream("amf").__enter__()
+        self.addCleanup(self.amf.server.shutdown)
+        self.smf = StubUpstream("smf").__enter__()
+        self.addCleanup(self.smf.server.shutdown)
+        routes = {
+            "namf-comm": self.amf.base,
+            "nsmf-pdusession": self.smf.base,
+            "nnrf-nfm": "http://127.0.0.1:1",
+        }
+        self.server = scp5g.make_server(
+            "127.0.0.1", 0, routes=routes,
+            nf_targets={"smf-instance": self.smf.base},
+        )
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(
+            target=self.server.serve_forever, daemon=True
+        )
+        self.thread.start()
+        self.addCleanup(self.server.shutdown)
+
+    def _call(self, method, path, body=None, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request(method, path, body=body, headers=headers or {})
+        resp = conn.getresponse()
+        data = resp.read()
+        conn.close()
+        return resp, data
+
+    def test_health_is_local(self):
+        resp, data = self._call("GET", "/health")
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(json.loads(data)["service"], "scp5g")
+
+    def test_prefix_routing_forwards_path_query_and_headers(self):
+        resp, data = self._call(
+            "GET", "/namf-comm/v1/n2-info?foo=bar",
+            headers={"3gpp-Sbi-Target-Nf-Service-Name": "COMMUNICATION"},
+        )
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(json.loads(data)["upstream"], "amf")
+        self.assertEqual(resp.getheader("X-SCP5G-Route"), "namf-comm")
+        seen = self.amf.requests[-1]
+        self.assertEqual(seen["path"], "/namf-comm/v1/n2-info?foo=bar")
+        self.assertEqual(
+            seen["headers"].get("3gpp-Sbi-Target-Nf-Service-Name"), "COMMUNICATION"
+        )
+        self.assertEqual(self.smf.requests, [])
+
+    def test_post_body_and_status_fidelity(self):
+        payload = json.dumps({"supi": "imsi-001010000000191"}).encode()
+        resp, data = self._call(
+            "POST", "/nsmf-pdusession/v1/sm-contexts",
+            body=payload, headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(resp.status, 201)
+        self.assertEqual(json.loads(data)["upstream"], "smf")
+        self.assertEqual(self.smf.requests[-1]["body"], payload)
+
+    def test_target_nf_id_header_overrides_prefix(self):
+        resp, _data = self._call(
+            "GET", "/namf-comm/v1/anything",
+            headers={"3gpp-Sbi-Target-Nf-Id": "smf-instance"},
+        )
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(resp.getheader("X-SCP5G-Route"), "nf:smf-instance")
+        self.assertEqual(len(self.smf.requests), 1)
+        self.assertEqual(self.amf.requests, [])
+
+    def test_unknown_prefix_is_404_problem_json(self):
+        resp, data = self._call("GET", "/nunknown/v1/x")
+        self.assertEqual(resp.status, 404)
+        self.assertEqual(json.loads(data)["status"], 404)
+
+    def test_unreachable_upstream_is_502(self):
+        resp, data = self._call("GET", "/nnrf-nfm/v1/nf-instances")
+        self.assertEqual(resp.status, 502)
+        self.assertEqual(json.loads(data)["status"], 502)
+
+
+class ResolveTargetTests(unittest.TestCase):
+    def test_prefix_and_header_resolution(self):
+        routes = {"namf-comm": "http://amf:8001/"}
+        targets = {"smf-instance": "http://smf:7777"}
+        self.assertEqual(
+            scp5g.resolve_target("/namf-comm/v1/x?y=1", None, routes, targets),
+            ("http://amf:8001", "namf-comm"),
+        )
+        self.assertEqual(
+            scp5g.resolve_target("/namf-comm/v1/x", "smf-instance", routes, targets),
+            ("http://smf:7777", "nf:smf-instance"),
+        )
+        self.assertIsNone(
+            scp5g.resolve_target("/nope/v1", "unknown-id", routes, targets)
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

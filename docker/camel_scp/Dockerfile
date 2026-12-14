@@ -9,8 +9,8 @@ RUN pip install --no-cache-dir \
     aiofiles==23.2.1 \
     python-dotenv==1.0.0
 
-COPY ./scp/src/ /app/src/
-COPY ./scp/config/ /app/config/
+COPY ./camel_scp/src/ /app/src/
+COPY ./camel_scp/config/ /app/config/
 
 EXPOSE 3868/tcp 2905/sctp
 CMD ["python", "/app/src/scp_engine.py"]
