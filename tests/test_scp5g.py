@@ -164,17 +164,171 @@ class ResolveTargetTests(unittest.TestCase):
     def test_prefix_and_header_resolution(self):
         routes = {"namf-comm": "http://amf:8001/"}
         targets = {"smf-instance": "http://smf:7777"}
+        nrf = None
+        base_urls = {}
+        prefix_map = {}
         self.assertEqual(
-            scp5g.resolve_target("/namf-comm/v1/x?y=1", None, routes, targets),
+            scp5g.resolve_target("/namf-comm/v1/x?y=1", None, routes, targets, nrf, base_urls, prefix_map),
             ("http://amf:8001", "namf-comm"),
         )
         self.assertEqual(
-            scp5g.resolve_target("/namf-comm/v1/x", "smf-instance", routes, targets),
+            scp5g.resolve_target("/namf-comm/v1/x", "smf-instance", routes, targets, nrf, base_urls, prefix_map),
             ("http://smf:7777", "nf:smf-instance"),
         )
         self.assertIsNone(
-            scp5g.resolve_target("/nope/v1", "unknown-id", routes, targets)
+            scp5g.resolve_target("/nope/v1", "unknown-id", routes, targets, nrf, base_urls, prefix_map)
         )
+
+    def test_target_nf_id_resolves_via_nrf_nf_type_base_url(self):
+        routes = {}
+        targets = {}
+        nrf = scp5g.NRFClient("http://127.0.0.1:1")
+        nrf._get = lambda path: {"nfInstanceId": "smf-2", "nfType": "SMF", "nfStatus": "REGISTERED"}
+        base_urls = {"SMF": "http://custom-smf:7777"}
+        prefix_map = {}
+        base, label = scp5g.resolve_target(
+            "/anything/v1/x", "smf-2", routes, targets, nrf, base_urls, prefix_map
+        )
+        self.assertEqual(base, "http://custom-smf:7777")
+        self.assertEqual(label, "nf:smf-2(SMF)")
+
+    def test_prefix_routing_via_nrf_discovery(self):
+        routes = {}
+        targets = {}
+        nrf = scp5g.NRFClient("http://127.0.0.1:1")
+        nrf.discover = lambda nf_type, service_names=None: ["smf-a", "smf-b"]
+        nrf.next_instance = lambda nf_type, service_names=None: "smf-a"
+        base_urls = {"SMF": "http://custom-smf:7777"}
+        prefix_map = {"nsmf-pdusession": "SMF"}
+        base, label = scp5g.resolve_target(
+            "/nsmf-pdusession/v1/sm-contexts", None, routes, targets, nrf, base_urls, prefix_map
+        )
+        self.assertEqual(base, "http://custom-smf:7777")
+        self.assertEqual(label, "nrf:SMF:smf-a")
+
+    def test_unroutable_without_nrf(self):
+        routes = {}
+        targets = {}
+        self.assertIsNone(
+            scp5g.resolve_target("/nsmf-pdusession/v1/x", None, routes, targets, None, {}, {})
+        )
+
+
+class StubNRF:
+    def __init__(self, discovery_map=None, profile_map=None):
+        self.discovery_map = discovery_map or {}
+        self.profile_map = profile_map or {}
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            outer = None
+
+            def log_message(self, *args):
+                pass
+
+            def _do(self):
+                if self.path.startswith("/nnrf-disc/v1/nf-instances"):
+                    import re
+                    m = re.search(r"target-nf-type=([^&]+)", self.path)
+                    nf_type = m.group(1) if m else None
+                    instances = self.outer.discovery_map.get(nf_type, [])
+                    body = json.dumps({
+                        "nfInstances": [
+                            {"nfInstanceId": i, "nfType": nf_type} for i in instances
+                        ],
+                        "validityPeriod": 30,
+                    }).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif self.path.startswith("/nnrf-nfm/v1/nf-instances/"):
+                    nid = self.path.rsplit("/", 1)[-1]
+                    if nid in self.outer.profile_map:
+                        body = json.dumps(self.outer.profile_map[nid]).encode()
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                    else:
+                        self.send_response(404)
+                        self.end_headers()
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            do_GET = _do
+
+        Handler.outer = self
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class NRFDiscoveryProxyTests(unittest.TestCase):
+    def setUp(self):
+        self.nrf = StubNRF(
+            discovery_map={"SMF": ["smf-1", "smf-2"], "AMF": ["amf-1"]},
+            profile_map={"smf-2": {"nfInstanceId": "smf-2", "nfType": "SMF"}},
+        ).__enter__()
+        self.static_amf = StubUpstream("static-amf").__enter__()
+        self.upstream = StubUpstream("discovered-smf").__enter__()
+        routes = {"namf-comm": self.static_amf.base}
+        targets = {}
+        base_urls = {"SMF": self.upstream.base}
+        prefix_map = dict(scp5g.DEFAULT_PREFIX_TO_NF_TYPE)
+        nrf_client = scp5g.NRFClient(self.nrf.base)
+        self.server = scp5g.make_server(
+            "127.0.0.1", 0,
+            routes=routes,
+            nf_targets=targets,
+            nrf_client=nrf_client,
+            nf_base_urls=base_urls,
+            prefix_to_nf_type=prefix_map,
+        )
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.addCleanup(self.server.shutdown)
+
+    def _call(self, method, path, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request(method, path, headers=headers or {})
+        resp = conn.getresponse()
+        data = resp.read()
+        conn.close()
+        return resp, data
+
+    def test_unknown_prefix_uses_nrf_discovery(self):
+        resp, data = self._call("GET", "/nsmf-pdusession/v1/sm-contexts")
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(resp.getheader("X-SCP5G-Route"), "nrf:SMF:smf-1")
+        self.assertEqual(json.loads(data)["upstream"], "discovered-smf")
+
+    def test_target_nf_id_uses_nrf_profile(self):
+        resp, data = self._call(
+            "GET", "/any/v1/x",
+            headers={"3gpp-Sbi-Target-Nf-Id": "smf-2"},
+        )
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(resp.getheader("X-SCP5G-Route"), "nf:smf-2(SMF)")
+        self.assertEqual(json.loads(data)["upstream"], "discovered-smf")
+
+    def test_static_prefix_still_wins_over_nrf(self):
+        resp, data = self._call("GET", "/namf-comm/v1/x")
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(resp.getheader("X-SCP5G-Route"), "namf-comm")
+        self.assertEqual(json.loads(data)["upstream"], "static-amf")
 
 
 if __name__ == "__main__":

@@ -914,17 +914,34 @@ Problem 28 — legacy SCP renamed camel_scp; true 5G SCP (scp5g) added.
   nudr-dr->custom-udr:8006, npcf-policyauthorization->
   custom-pcf:7777), overridable via SCP5G_ROUTES JSON env;
   3gpp-Sbi-Target-Nf-Id header honoured via SCP5G_NF_TARGETS.
+  Slice 1 (NRF-backed dynamic routing — DONE): SCP5G now queries
+  the NRF for live NF instances instead of relying only on static
+  routes:
+    - SCP5G_NRF_ADDR / SCP5G_NRF_PORT (default custom-nrf:8000)
+      point the SCP at the NRF.
+    - SCP5G_NF_BASE_URLS (JSON nfType->base URL) maps an NF type
+      to its reachable base URL; defaults use Docker service names
+      on core-net.
+    - Resolution order: explicit 3gpp-Sbi-Target-Nf-Id ->
+      nf_targets override; same header -> NRF profile read ->
+      nfType -> base URL; static prefix route (SCP5G_ROUTES);
+      prefix -> nfType map -> NRF discovery -> round-robin live
+      instance -> nf_targets[instance] or nf_base_urls[nfType].
+    - Discovery results are cached with TTL from NRF's
+      validityPeriod; NRF unreachable falls back to static config
+      (never hard-fails the SCP).
+    - Tests: NRFClientTests + NRFDiscoveryProxyTests in
+      tests/test_scp5g.py (NRF profile read, prefix->nfType
+      discovery routing, target-Nf-Id via NRF, static-prefix
+      priority). Full suite: 624 tests OK (7 skipped).
   Compose service scp5g is scaffold profile (36th service),
   core-net only as scp5g:8080, no host ports, not started by
   default and not yet in any NF's path (NFs still call each
-  other directly + NRF discovery). No NRF-backed discovery,
-  OAuth2, or SEPP — deferred. Tests: tests/test_scp5g.py
-  (loopback stub upstreams: prefix routing, header override,
-  POST body/status fidelity, 404 problem JSON, 502 upstream
-  down, /health). VM smoke (optional, does not touch the lab
-  attach path): docker compose --profile scaffold up -d scp5g,
+  other directly + NRF discovery). OAuth2 and SEPP remain
+  deferred. VM smoke (optional, does not touch the lab attach
+  path): docker compose --profile scaffold up -d scp5g,
   then from core-net curl scp5g:8080/health and a routed call
-  e.g. curl scp5g:8080/nnrf-disc/v1/nf-instances.
+  e.g. curl 'http://scp5g:8080/nnrf-disc/v1/nf-instances?target-nf-type=AMF'.
   VM VERIFIED 2026-12-14 (commit 0e57f99): docker compose
   --profile scaffold up -d scp5g built and started core-scp5g.
   An immediate docker exec /health probe hit Connection
@@ -961,19 +978,19 @@ From KILOCODE_HANDOFF.md, the remaining gates in order:
      SMF) covers 4G-converged interop toward OCS/CHF. This is the
      "Huawei-level" production charging slice; metering input for
      it exists (item 4).
-  6. 5G SCP (Service Communication Proxy): indirect SBI routing
-     gateway (NRF discovery, authorization, load balancing) —
-     the HTTPS counterpart of DRA/STP. Initial proxy DONE
-     2026-12-14 (Problem 28: scp5g service, prefix + target-NF
-     routing, scaffold profile, tests). Remaining: NRF-backed
-     discovery instead of the static route table, OAuth2 token
-     handling, and putting an NF's SBI calls through it.
-     NOT to be confused with the legacy CAMEL SCP, now renamed
-     camel-scp (camel_scp/). SEPP (inter-PLMN edge) is out of
-     scope for the lab.
-  7. Pre-existing test-suite hygiene: full-suite runs should now
-     be clean (AUSF SNN fix, LPP subprocess retry — 2026-12-14);
-     confirm on the next full run.
+   6. 5G SCP (Service Communication Proxy): indirect SBI routing
+      gateway (NRF discovery, authorization, load balancing) —
+      the HTTPS counterpart of DRA/STP. Initial proxy + NRF-backed
+      dynamic routing DONE 2026-12-14 (Problem 28: scp5g service,
+      NRF discovery client with cached TTL, round-robin, static
+      fallback, scaffold profile, tests). Remaining: OAuth2 token
+      handling, mTLS termination, load balancing across NF
+      instances, putting an NF's SBI calls through the SCP, and
+      SEPP (inter-PLMN edge). NOT to be confused with the legacy
+      CAMEL SCP, now renamed camel-scp (camel_scp/).
+   7. Pre-existing test-suite hygiene: full-suite runs should now
+      be clean (AUSF SNN fix, LPP subprocess retry — 2026-12-14);
+      confirm on the next full run.
 
 ================================================================================
 SECTION 6 — FILES TOUCHED IN THIS LAB

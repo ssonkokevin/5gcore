@@ -384,6 +384,8 @@ services:
     environment:
       - SCP5G_HOST=0.0.0.0
       - SCP5G_PORT=8080
+      - SCP5G_NRF_ADDR=custom-nrf
+      - SCP5G_NRF_PORT=8000
       - SCP5G_ROUTES=${SCP5G_ROUTES:-}
       - SCP5G_NF_TARGETS=${SCP5G_NF_TARGETS:-}
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
