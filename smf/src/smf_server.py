@@ -690,8 +690,7 @@ class PFCPClient:
     
     def session_establishment(self, upf_ip: str, upf_port: int, sm_context: SmContext) -> Tuple[bool, Dict]:
         sock = self._get_socket(upf_ip, upf_port)
-        sequence = self._next_sequence(upf_ip)
-        
+
         cp_f_seid = sm_context.cp_f_seid or (int(time.time() * 1000) & 0xFFFFFFFFFFFF)
         sm_context.cp_f_seid = cp_f_seid
         
@@ -755,40 +754,56 @@ class PFCPClient:
         sm_context.qer_counter = dl_qer_id + 1
         sm_context.dl_far_id = dl_far_id
         
-        # Finalize message
-        full_msg = encode_pfcp_header(50, sequence, len(msg), seid=0) + msg
-        
-        try:
-            sock.send(full_msg)
-            data = sock.recv(4096)
-            response = decode_pfcp_header(data)
-            if (
-                response["message_type"] == 51
-                and response["sequence"] == sequence
-                and response["seid"] == cp_f_seid
-            ):
-                response_payload = data[response["header_length"]:]
-                if not has_accepted_cause(response_payload):
-                    return False, {}
-                ies = decode_pfcp_ies(response_payload)
-                up_f_seid = next((ie["data"] for ie in ies if ie["type"] == 57), None)
-                if up_f_seid is not None:
-                    sm_context.up_f_seid = decode_f_seid(up_f_seid)
-                    for created_pdr in (ie for ie in ies if ie["type"] == 8):
-                        created_fields = decode_pfcp_ies(created_pdr["data"])
-                        fteid_ie = next(
-                            (ie for ie in created_fields if ie["type"] == 21), None
+        # Send; on failure (e.g. UPF restarted alone and dropped our
+        # cached association), invalidate the cached association,
+        # re-associate, and retry once with a fresh sequence number.
+        # The fresh sequence matters: the UPF transaction cache would
+        # otherwise replay the first attempt's rejection verbatim.
+        for attempt in range(2):
+            sequence = self._next_sequence(upf_ip)
+            full_msg = encode_pfcp_header(50, sequence, len(msg), seid=0) + msg
+            try:
+                sock.send(full_msg)
+                data = sock.recv(4096)
+                response = decode_pfcp_header(data)
+                if (
+                    response["message_type"] == 51
+                    and response["sequence"] == sequence
+                    and response["seid"] == cp_f_seid
+                ):
+                    response_payload = data[response["header_length"]:]
+                    if not has_accepted_cause(response_payload):
+                        log.warning(
+                            "PFCP Session Establishment rejected by UPF %s (attempt %d)",
+                            upf_ip, attempt + 1,
                         )
-                        if fteid_ie is not None:
-                            allocated_fteid = self._decode_created_fteid(fteid_ie["data"])
-                            if allocated_fteid.get("ipv4"):
-                                sm_context.upf_n3_ipv4 = allocated_fteid["ipv4"]
-                            sm_context.upf_n3_teid = str(allocated_fteid["teid"])
-                    log.info("PFCP Session established with UPF %s, UP F-SEID=%d", upf_ip, sm_context.up_f_seid)
-                    return True, {"up_f_seid": sm_context.up_f_seid}
-        except Exception as e:
-            log.error("PFCP Session Establishment failed: %s", e)
-        
+                    else:
+                        ies = decode_pfcp_ies(response_payload)
+                        up_f_seid = next((ie["data"] for ie in ies if ie["type"] == 57), None)
+                        if up_f_seid is not None:
+                            sm_context.up_f_seid = decode_f_seid(up_f_seid)
+                            for created_pdr in (ie for ie in ies if ie["type"] == 8):
+                                created_fields = decode_pfcp_ies(created_pdr["data"])
+                                fteid_ie = next(
+                                    (ie for ie in created_fields if ie["type"] == 21), None
+                                )
+                                if fteid_ie is not None:
+                                    allocated_fteid = self._decode_created_fteid(fteid_ie["data"])
+                                    if allocated_fteid.get("ipv4"):
+                                        sm_context.upf_n3_ipv4 = allocated_fteid["ipv4"]
+                                    sm_context.upf_n3_teid = str(allocated_fteid["teid"])
+                            log.info("PFCP Session established with UPF %s, UP F-SEID=%d", upf_ip, sm_context.up_f_seid)
+                            return True, {"up_f_seid": sm_context.up_f_seid}
+            except Exception as e:
+                log.error("PFCP Session Establishment failed: %s", e)
+            if attempt == 0:
+                log.info(
+                    "Re-associating with UPF %s and retrying PFCP Session Establishment",
+                    upf_ip,
+                )
+                self.associations.pop(upf_ip, None)
+                if not self.association_setup(upf_ip, upf_port):
+                    break
         return False, {}
     
     def session_modification(self, upf_ip: str, upf_port: int, sm_context: SmContext, 

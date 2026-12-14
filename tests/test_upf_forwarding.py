@@ -202,6 +202,41 @@ class UPFForwardingTests(unittest.TestCase):
         self.assertEqual(PFCPServer.far_destination({}), (None, None, None))
 
 
+class PFCPReassociationTests(unittest.TestCase):
+    def test_establishment_self_heals_after_upf_restart(self):
+        # UPF restart alone: fresh server state (no associations, no
+        # sessions) while the SMF client still caches its association.
+        # First establishment attempt is REQUEST_REJECTED; the client
+        # must re-associate and retry with a fresh sequence.
+        server = PFCPServer(
+            node_id="upf.test.local", n4_address="192.0.2.20", n3_address="192.0.2.21"
+        )
+        transport = LocalPFCPTransport(server, ("192.0.2.10", 8805))
+        client = PFCPClient({})
+        client._get_socket = lambda _ip, _port: transport
+        self.assertTrue(client.association_setup("192.0.2.20", 8805))
+
+        def fresh_context():
+            return SimpleNamespace(
+                cp_f_seid=0, up_f_seid=0, qos_flows=[], ue_ipv4=UE_IP,
+                dnn="internet", pdr_counter=1, far_counter=1, qer_counter=1,
+                urr_counter=1, session_ambr={"uplink": "1000000", "downlink": "2000000"},
+                charging_id=None,
+            )
+
+        ok, _ = client.session_establishment("192.0.2.20", 8805, fresh_context())
+        self.assertTrue(ok)
+
+        # Simulate UPF process restart: brand-new control-plane state.
+        server.sessions.clear()
+        server.associations.clear()
+        server._transactions.clear()
+        self.assertTrue(client.associations.get("192.0.2.20"))  # stale SMF cache
+
+        ok, _ = client.session_establishment("192.0.2.20", 8805, fresh_context())
+        self.assertTrue(ok)
+
+
 class GtpuListenerWiringTests(unittest.TestCase):
     def test_forwarder_published_to_holder_before_listener_serves(self):
         # Regression: gtpu_listener only returns at shutdown, so the
