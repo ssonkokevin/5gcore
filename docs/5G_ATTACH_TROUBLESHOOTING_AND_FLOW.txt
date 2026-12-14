@@ -684,7 +684,10 @@ Problem 20 — concurrent-UE verification (191 dynamic + 192 static)
   at time of writing: 191 source-bound ping 0/3 despite TUN up,
   PFCP session active, gtpu0 and MASQUERADE present in the UPF;
   packet capture (uesimtun0/gtpu0) pending to locate the drop.
-  (Drop located — see Problem 21.)
+  (Drop located — see Problem 21. Resolution chain: Problems 21,
+  22, 23. Final state verified 2026-12-14: three UEs concurrent —
+  191 dynamic 10.60.0.2, 192 static 10.60.0.99, 193 dynamic
+  10.60.0.3 — each source-bound ping 3/3 to 8.8.8.8, ~19 ms.)
 
 Problem 21 — source-bound pings 0/3 on both UEs: gNB sent UL GTP-U
   to 10.11.0.7:2152 (a dead address) instead of the UPF at
