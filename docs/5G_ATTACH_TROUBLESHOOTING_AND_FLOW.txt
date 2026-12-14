@@ -882,6 +882,20 @@ Problem 27 — URR env vars never reached the SMF container; Huawei
   -s 200 -I 10.60.0.2 8.8.8.8; docker logs core-custom-smf
   --since 2m | grep -E 'usage report|usage for' must show
   PFCP usage report + cumulative usage lines.
+  VM VERIFIED 2026-12-14 (commit 0e57f99): git pull
+  6011e7a..0e57f99; URR_VOLUME_THRESHOLD_BYTES=2000 in .env;
+  custom-upf/custom-smf recreated; ueransim-ue restarted; ping
+  -c 20 -s 200 -I 10.60.0.2 8.8.8.8 => 20/20, 0% loss, avg
+  21.529 ms. SMF log shows repeated PFCP Session Report
+  (type 56) handling for URR=7: windows UL=1140 DL=912 octets
+  alternating with UL=912 DL=1140 (1140+912=2052 >= 2000
+  threshold), accumulated per-subscriber to cumulative
+  UL=4104 DL=4104 octets for imsi-001010000000191 (residual
+  <threshold window not yet reported). URR metering is
+  therefore live end-to-end: UPF counting -> PFCP report ->
+  SMF accounting. Note: compose warned of orphan container
+  core-scp (expected after the camel-scp rename; remove with
+  docker stop core-scp; docker rm core-scp when convenient).
 
 Problem 28 — legacy SCP renamed camel_scp; true 5G SCP (scp5g) added.
   Name collision resolved: the CAMEL/INAP service formerly in scp/
@@ -911,6 +925,19 @@ Problem 28 — legacy SCP renamed camel_scp; true 5G SCP (scp5g) added.
   attach path): docker compose --profile scaffold up -d scp5g,
   then from core-net curl scp5g:8080/health and a routed call
   e.g. curl scp5g:8080/nnrf-disc/v1/nf-instances.
+  VM VERIFIED 2026-12-14 (commit 0e57f99): docker compose
+  --profile scaffold up -d scp5g built and started core-scp5g.
+  An immediate docker exec /health probe hit Connection
+  refused (startup race: server not yet bound in the first
+  second) — retry after a few seconds instead of treating it
+  as failure; the container HEALTHCHECK covers readiness.
+  From core-net, curl http://scp5g:8080/health =>
+  {"status":"ok","service":"scp5g"}, and a routed call
+  curl http://scp5g:8080/nnrf-disc/v1/nf-instances reached
+  custom-nrf, which answered 422 missing query parameter
+  target-nf-type (FastAPI validation) — i.e. prefix routing
+  through the SCP works; a well-formed discovery call needs
+  e.g. ?target-nf-type=AMF. SCP5G routing verified on VM.
 
 ================================================================================
 SECTION 5 — WHAT IS STILL NOT IMPLEMENTED (FUTURE WORK)
