@@ -45,6 +45,12 @@ class AusfAuthentication(unittest.TestCase):
         self.nf_stop.start()
         self.addCleanup(self.nf_start.stop)
         self.addCleanup(self.nf_stop.stop)
+        # The AUSF derives its authorized serving network from
+        # PLMN_MCC/PLMN_MNC env (lab default 001/010); authorize the
+        # SNN these tests exercise.
+        self.snn = mock.patch.object(ausf, "SERVING_NETWORK_NAME", SNN)
+        self.snn.start()
+        self.addCleanup(self.snn.stop)
         self.client = TestClient(ausf.app)
         self.client.__enter__()
         self.addCleanup(self.client.__exit__, None, None, None)
