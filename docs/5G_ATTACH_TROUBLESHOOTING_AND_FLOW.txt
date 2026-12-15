@@ -1471,6 +1471,62 @@ Problem 38 — IPLOOK provisioning benchmark + target design
   before commit. Production APN pools also set
   blackout_seconds=60 (config only).
 
+Problem 39 — Static-IP reservation build (fixes the Problem
+  38 addendum gap): dynamic allocation can no longer take
+  an IP statically assigned in UDM, even before its owner
+  first attaches.
+  IPPoolManager: per-pool sticky ``reserved`` set. Dynamic
+  scan skips reserved addresses (also after the owner's
+  session ends — the reservation persists until explicitly
+  released, so a later dynamic UE cannot steal it between
+  owner sessions). Owner claim unchanged (exact IP,
+  conflict still rejects IP_ADDRESS_UNAVAILABLE, blackout
+  bypass). ``validate_static_ip(pool, ip)`` returns
+  ok/reason (invalid_ipv4, gateway_address, outside_pool,
+  already_allocated) for pre-flight; ``reserve`` is
+  idempotent, ``release_reservation`` explicit only;
+  ``get_pool_info``/``snapshot`` add reserved_count,
+  reserved_ips (capped 1000 + truncated flag), usable/free
+  address estimates.
+  SMF admin HTTP (same SBI listener): GET
+  /admin/ip-pools, GET /admin/ip-reservations/check?dnn=&
+  static_ipv4= (pre-flight for a future GUI batch),
+  POST /admin/ip-reservations {imsi,dnn,static_ipv4}
+  (201; 400 unknown DNN/pool or missing IP — strict DNN
+  resolution in admin paths, no silent default-pool
+  fallback; 409 with reason when not reservable),
+  POST /admin/ip-reservations/release,
+  POST /admin/ip-reservations/seed.
+  Seeding: UDM GET /subscribers/static-ips returns
+  {assignments:[{imsi,dnn,static_ipv4,ipv4_addr_alloc}]}
+  from tbl_apn_profile (route registered BEFORE
+  /subscribers/{imsi}); SMF main() seeds reservations from
+  it at startup (best-effort, logged, never blocks boot)
+  and the seed endpoint re-runs it. Provisioning push:
+  scripts/import_subscribers.py --mode static-ips gains
+  --smf-url; after a clean UDM upload it POSTs each static
+  row to the SMF (failures reported, exit 1; VM host:
+  --url http://127.0.0.1:8007 --smf-url http://127.0.0.1:8002,
+  SMF published LAB_BIND 8002). Dynamic remains the default
+  path with no per-subscriber step.
+  Config: smf.yaml default-ipv4 blackout_seconds 0 -> 60
+  (IPLOOK standard). Lab note: a dynamic UE reattaching
+  within 60 s of release may receive a different address
+  (old one quarantined); the UE TUN follows the NAS-assigned
+  IP, static UEs unaffected.
+  Tests: ReservationTests + EngineReservationAdminTests +
+  AdminHttpEndpointTests (real HTTP on ephemeral port) in
+  tests/test_ip_pool.py; _static_ip_assignments +
+  push_reservations tests in tests/test_udm_batch.py; full
+  suite 681 OK (7 skipped), stack contract OK.
+  VM verify: pull; docker compose up -d --build custom-smf
+  custom-udm; SMF log 'Seeded 1/1 static IP reservations'
+  (UE-192); curl 127.0.0.1:8002/admin/ip-pools shows
+  reserved_ips [10.60.0.99]; re-run the static-ips import
+  with --smf-url http://127.0.0.1:8002 (reservation log
+  lines); restart ueransim-ue + ueransim-ue-192, source-
+  bound ping both.
+
 ================================================================================
 SECTION 5 — WHAT IS STILL NOT IMPLEMENTED (FUTURE WORK)
 ================================================================================
