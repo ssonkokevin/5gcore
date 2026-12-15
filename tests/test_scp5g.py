@@ -1008,5 +1008,77 @@ class TlsProxyTests(unittest.TestCase):
         self.assertEqual(resp.status, 200)
 
 
+class AusfViaScpTests(unittest.TestCase):
+    """Slice 6: AUSF->UDM calls routed via SCP (AUSF_UDM_ADDR=scp5g)."""
+
+    def setUp(self):
+        self.udm = StubUpstream("udm").__enter__()
+        self.addCleanup(self.udm.server.shutdown)
+        self.server = scp5g.make_server(
+            "127.0.0.1", 0,
+            routes={
+                "nudm-ueau": self.udm.base,
+                "nudm-ueid": self.udm.base,
+            },
+            nf_targets={},
+        )
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(
+            target=self.server.serve_forever, daemon=True
+        )
+        self.thread.start()
+        self.addCleanup(self.server.shutdown)
+
+    def _call(self, method, path, body=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request(method, path, body=body)
+        resp = conn.getresponse()
+        data = resp.read()
+        conn.close()
+        return resp, data
+
+    def test_generate_auth_data_shape_routes_to_udm(self):
+        payload = json.dumps(
+            {"supportedFeatures": "aabbcc", "servingNetworkName": "nw"}
+        )
+        path = (
+            "/nudm-ueau/v1/imsi-001010000000191"
+            "/security-information/generate-auth-data"
+        )
+        resp, data = self._call("POST", path, body=payload)
+        self.assertEqual(resp.status, 201)
+        self.assertEqual(resp.getheader("X-SCP5G-Route"), "nudm-ueau")
+        self.assertEqual(json.loads(data)["upstream"], "udm")
+        seen = self.udm.requests[-1]
+        self.assertEqual(seen["method"], "POST")
+        self.assertEqual(seen["path"], path)
+        self.assertEqual(
+            json.loads(seen["body"].decode()), json.loads(payload)
+        )
+
+    def test_suci_deconceal_shape_routes_to_udm(self):
+        payload = json.dumps({"suci": "suci-0-001-01-0000-0-0-abc"})
+        resp, data = self._call(
+            "POST", "/nudm-ueid/v1/deconceal", body=payload
+        )
+        self.assertEqual(resp.status, 201)
+        self.assertEqual(resp.getheader("X-SCP5G-Route"), "nudm-ueid")
+        self.assertEqual(json.loads(data)["upstream"], "udm")
+
+    def test_default_routes_cover_all_in_tree_prefixes(self):
+        self.assertEqual(
+            scp5g.DEFAULT_ROUTES["nudm-ueid"], "http://custom-udm:8080"
+        )
+        self.assertEqual(
+            scp5g.DEFAULT_ROUTES["namf-loc"], "http://custom-amf:8001"
+        )
+        self.assertEqual(
+            scp5g.DEFAULT_PREFIX_TO_NF_TYPE["nudm-ueid"], "UDM"
+        )
+        self.assertEqual(
+            scp5g.DEFAULT_PREFIX_TO_NF_TYPE["namf-loc"], "AMF"
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

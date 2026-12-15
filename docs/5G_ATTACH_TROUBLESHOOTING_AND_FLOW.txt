@@ -1088,6 +1088,44 @@ Problem 32 — SCP slice 5: optional TLS/mTLS termination
     accepts client cert. 48 tests in tests/test_scp5g.py; full
     suite 659 OK (7 skipped), stack contract OK.
 
+Problem 33 — SCP slice 6: NF-through-SCP end-to-end (opt-in,
+  config only). AUSF (ausf/src/ausf_server.py:44) and SMF build
+  producer URLs from env, so no NF code changed: compose now
+  wires custom-ausf UDM_ADDR=${AUSF_UDM_ADDR:-custom-udm},
+  UDM_PORT=${AUSF_UDM_PORT:-8080} and custom-smf UDM_*=${SMF_UDM_*:-
+  custom-udm/8080}, PCF_*=${SMF_PCF_*:-custom-pcf/7777} (defaults
+  = direct, behaviour unchanged; .env.example documents the
+  opt-in). VM opt-in procedure:
+    cd /opt/net/5gcore && git pull --ff-only
+    # in VM .env add:
+    AUSF_UDM_ADDR=scp5g
+    AUSF_UDM_PORT=8080
+    SMF_UDM_ADDR=scp5g
+    SMF_UDM_PORT=8080
+    SMF_PCF_ADDR=scp5g
+    SMF_PCF_PORT=8080
+    docker compose --profile scaffold up -d scp5g
+    docker compose up -d custom-ausf custom-smf
+  Then run a UE attach: AUSF->UDM generate-auth-data (and SUCI
+  deconceal if used) and SMF->UDM sm-data / SMF->PCF policy calls
+  transit core-scp5g; verify with
+    docker logs core-scp5g | grep -E "nudm-ueau|nudm-sdm|npcf-"
+    docker exec core-scp5g python -c "import urllib.request,json;print(json.load(urllib.request.urlopen('http://127.0.0.1:8080/status')))"
+  Revert = unset the six vars + recreate custom-ausf/custom-smf
+  (direct again). AMF->SMF/AUSF still direct (AMF discovers
+  AUSF via NRF profile URI); follow-up slice can env-wire
+  AMF SMF_ADDR/AUSF discovery similarly — do NOT restart AMF
+  casually (SCTP, see NGAP notes). Also fixed en route: SCP
+  DEFAULT_ROUTES/PREFIX map lacked nudm-ueid (AUSF SUCI
+  deconceal, POST /nudm-ueid/v1/deconceal) and namf-loc — both
+  used in-tree; added (nudm-ueid->custom-udm:8080/UDM,
+  namf-loc->custom-amf:8001/AMF). Tests: AusfViaScpTests
+  (AUSF-shaped nudm-ueau POST with body fidelity, nudm-ueid
+  deconceal, default-route coverage) in tests/test_scp5g.py;
+  full suite 662 OK (7 skipped), stack contract OK. NOTE: this
+  slice is unit-verified on the dev host; VM attach-through-SCP
+  verification still pending user-pasted logs.
+
 ================================================================================
 SECTION 5 — WHAT IS STILL NOT IMPLEMENTED (FUTURE WORK)
 ================================================================================
@@ -1125,7 +1163,11 @@ From KILOCODE_HANDOFF.md, the remaining gates in order:
        SCP5G_DISCOVERY_FIRST) + TLS/mTLS termination DONE
        2026-12-15 (Problem 32: optional stdlib-ssl listener TLS,
        CA-gated mTLS, upstream TLS client context; rotation is
-       recreate-based). Remaining: putting an NF's SBI calls through the SCP, NRF
+       recreate-based) + NF-through-SCP opt-in DONE 2026-12-15
+       (Problem 33: AUSF->UDM and SMF->UDM/PCF env-wired via
+       ${AUSF_UDM_*}/${SMF_UDM_*}/${SMF_PCF_*} defaults direct;
+       nudm-ueid/namf-loc routes added; VM attach-through-SCP
+       verification pending). Remaining: putting AMF's SBI calls through the SCP, NRF
       OAuth2 token endpoint + RS256/JWKS, and
       SEPP (inter-PLMN edge). NOT to be confused with the legacy
       CAMEL SCP, now renamed camel-scp (camel_scp/).

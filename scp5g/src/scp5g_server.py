@@ -66,6 +66,17 @@ Slice 5 — TLS/mTLS termination (stdlib ssl, optional):
     (mount fresh PEMs, bounce the SCP); zero-downtime rotation
     via per-connection contexts is a later hardening item.
 
+Slice 6 — NF-through-SCP opt-in (config only, no NF changes):
+  * AUSF and SMF already build producer URLs from env
+    (UDM_ADDR/UDM_PORT, PCF_ADDR/PCF_PORT); compose now wires
+    those through ${AUSF_UDM_ADDR:-custom-udm} etc. Setting
+    AUSF_UDM_ADDR=scp5g / SMF_UDM_ADDR=scp5g / SMF_PCF_ADDR=scp5g
+    (port 8080) with the scaffold scp5g running puts those SBI
+    calls on the indirect (via-SCP) path. Defaults stay direct.
+  * DEFAULT_ROUTES/PREFIX map gained nudm-ueid (AUSF SUCI
+    deconceal -> UDM) and namf-loc (-> AMF), used in-tree but
+    previously unroutable via the SCP.
+
 Lab scope (deliberately minimal, stdlib only):
   * HTTP/1.1 reverse proxy; method, path+query, headers and body are
     forwarded verbatim (hop-by-hop headers stripped, response reframed
@@ -116,6 +127,7 @@ log = logging.getLogger("scp5g")
 
 DEFAULT_ROUTES: Dict[str, str] = {
     "namf-comm": "http://custom-amf:8001",
+    "namf-loc": "http://custom-amf:8001",
     "nsmf-pdusession": "http://custom-smf:7777",
     "nsmf-event-exposure": "http://custom-smf:7777",
     "nnrf-nfm": "http://custom-nrf:8000",
@@ -124,6 +136,7 @@ DEFAULT_ROUTES: Dict[str, str] = {
     "nudm-sdm": "http://custom-udm:8080",
     "nudm-uecm": "http://custom-udm:8080",
     "nudm-ueau": "http://custom-udm:8080",
+    "nudm-ueid": "http://custom-udm:8080",
     "nudr-dr": "http://custom-udr:8006",
     "npcf-policyauthorization": "http://custom-pcf:7777",
 }
@@ -132,6 +145,7 @@ DEFAULT_ROUTES: Dict[str, str] = {
 # discovery is needed to find a live instance of that type.
 DEFAULT_PREFIX_TO_NF_TYPE: Dict[str, str] = {
     "namf-comm": "AMF",
+    "namf-loc": "AMF",
     "nsmf-pdusession": "SMF",
     "nsmf-event-exposure": "SMF",
     "nnrf-nfm": "NRF",
@@ -140,6 +154,7 @@ DEFAULT_PREFIX_TO_NF_TYPE: Dict[str, str] = {
     "nudm-sdm": "UDM",
     "nudm-uecm": "UDM",
     "nudm-ueau": "UDM",
+    "nudm-ueid": "UDM",
     "nudr-dr": "UDR",
     "npcf-policyauthorization": "PCF",
 }
