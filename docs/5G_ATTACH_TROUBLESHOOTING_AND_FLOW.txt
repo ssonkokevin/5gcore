@@ -1252,6 +1252,108 @@ Problem 35 — PFCP orphan session at UPF breaks DL after SMF
   SCP already up -> wait /health -> docker restart
   ueransim-ue -> sleep -> ping -I 10.60.0.2 -c 10 8.8.8.8
   should pass; grep UPF log for 'replacing superseded'.
+  VM VERIFIED 2026-12-15: phase 1 and phase 2 (after SMF-only
+  recreate) both ping 10/10, 0% loss (~19 ms); UPF logged
+  'replacing superseded PFCP session UP-SEID=1'; SMF new
+  session UP F-SEID=2. Hypothesis confirmed (commit 5cd9257).
+
+Problem 36 — PCF crashes on naive/aware datetime comparison:
+  sm-policies POST dies, SCP surfaces it as 502.
+  Evidence (VM, attach-through-SCP round): SCP log showed
+  POST /npcf-smpolicycontrol/v1/sm-policies -> custom-pcf
+  ending 'Remote end closed connection without response'
+  (SCP 502 to SMF; SMF fell back to default QoS). Root cause
+  reproduced locally with the real repo PCF config
+  (pcf/config/pcf.yaml profiles): pcf_server.py
+  _evaluate_condition compared datetime.utcnow() (naive) with
+  fromisoformat() activation/deactivation times (offset-aware)
+  -> TypeError: can't compare offset-naive and offset-aware
+  datetimes, raised inside create_policy -> _apply_pcc_rules
+  -> _evaluate_condition, killing the handler thread before
+  any response. Fix (commit 9d20da0): now = aware
+  datetime.now(timezone.utc) and _as_utc() normalizes parsed
+  ISO times (naive stamps assumed UTC). Regression test
+  test_condition_evaluation_with_real_profiles_does_not_raise
+  (tests/test_pcf_config.py) uses synthetic relative
+  conditions (shipped day/night windows are absolute 2024
+  datetimes, both inactive now). Full suite 666 OK (7
+  skipped). VM verify: pull, recreate custom-pcf, restart
+  UE, expect SCP POST sm-policies 201 and no SMF 'no PCF
+  policy created' warning.
+
+Problem 37 — UE IP assignment benchmark (Huawei HDX +
+  Omnicore + TS 23.501) vs our SMF IPPoolManager; benchmark-
+  first rule: check vendor docs and 3GPP before redesigning
+  any mechanism (also required before CHF slice B1).
+  OURS (smf/src/smf_server.py:346 IPPoolManager, smf.yaml
+  pools): config per pool = CIDR/gateway/DNS/blackout_seconds
+  (lab 0; vendor pools commonly 60). Dynamic = lowest-free
+  integer scan (network+1..broadcast-1, gateway skipped).
+  Static = UDM staticIpv4 (sm-data normalize, keys
+  staticIpAddress/static_ip_address/staticIpv4/static_ipv4;
+  call site ~:1427): exact claim in pool, not gateway; on
+  conflict/unavailable reject IP_ADDRESS_UNAVAILABLE (no
+  dynamic fallback); static owner claim bypasses blackout
+  and clears it; stale same-SUPI/PSI contexts released
+  before claim (Problem 20). Release applies blackout only
+  if configured >0; PFCP PDRs carry UE IP IE 93 as source
+  and destination; NAS Accept returns ipv4Address. IPv6 is
+  a stub: CIDR parse returns (0,0) and allocate returns the
+  fixed "2001:db8::1" for every requester (duplicate) —
+  unused by the IPv4 lab. Pool chosen as ip_pools[0] per
+  DNN, NOT bound to the selected PSA UPF; allocation state
+  is in-memory per SMF process (two SMF replicas would
+  double-allocate). No DHCPv4/DHCPv6 server, no DN-AAA, no
+  Subscriber IP Index, UE-requested IP (PCO) ignored.
+  3GPP TS 23.501 clause 5.8.2.2: UE IP management =
+  allocation + release + renewal; three allocation owners:
+  (a) SMF from a pool corresponding to the selected PSA
+  UPF; (b) UPF via N4 (SMF supplies network instance;
+  capability discovered via NRF/N4 association; UPF may
+  return DNS; a pool has ONE controlling entity and may be
+  partitioned by pool IDs); (c) external DN DHCP/DN-AAA
+  (SMF is DHCP server toward UE or client toward DN).
+  Static IP/prefix from UDM per subscriber/DNN/S-NSSAI (or
+  DN-AAA fallback); UDM static change may trigger PDU
+  release with re-establishment cause. Subscriber's IP
+  Index (UDM, PCF overrides UDM) selects pools incl.
+  overlapping private ranges. Delivery via NAS at
+  establishment or DHCPv4 after (0.0.0.0 signals DHCP);
+  IPv6 /64 via SLAAC/RA from SMF (SMF records SUPI<->prefix,
+  answers NS/NA; globally unique prefix, no DAD needed),
+  optional DHCPv6 PD. TS 29.502: ueIpv4Address present
+  when SMF assigns. Our mechanism = 3GPP option (a) with
+  UDM static — standards-baseline compliant for IPv4.
+  OMNICORE (New content/Omnicore 2.txt): allocation owner
+  is the UPF — OmniUPF feature_ueip (default false) +
+  ueip_pool CIDR (default 10.60.0.0/24; examples
+  10.45.0.0/16), i.e. 3GPP option (b). Separate ePDG
+  simple-VPN ueip_pool (WiFi calling, not the 5G SMF path):
+  one IP per subscriber, ETS pool manager, Prometheus pool
+  metrics (allocated/available/utilization). OmniBSF
+  indexes UE IPv4 -> binding (ipv4Addr). No static-IP-from-
+  UDM or SMF-side pool evidence found in the Omnicore
+  texts searched.
+  HUAWEI HDX (extracted_UGW): searched filenames and
+  content for IPPOOL / UE IP pool / address pool MML — NO
+  UE-IP-pool surface in the local CloudUGW extract (hits
+  are VNF O&M/autoscaling pools only); CloudUGW HDX covers
+  EPC GGSN/SGW/PGW charging, no 5G Nchf/UEIP design.
+  Negative result recorded: do not claim Huawei UEIP
+  behavior from this HDX.
+  VERDICT/gap ranking (no redesign of the working IPv4
+  path): (1) IPv6 allocation stub duplicates one address —
+  real fix needed before any IPv6 UE (allocate /64s from
+  default-ipv6, SUPI<->prefix record, NAS IPv6 prefix);
+  (2) pool not bound to PSA UPF — bind pools per-UPF in
+  upf_topology when multi-UPF arrives; (3) multi-SMF
+  duplicate allocation — partition CIDR ranges per SMF
+  instance or shared store (Claude multi-instance rule);
+  (4) optional UPF-owner allocation (Omnicore/3GPP option
+  b via Created PDR UE IP) only if a deployment needs it;
+  (5) DHCP/DN-AAA/IP-Index deferred (low lab value).
+  Next UEIP slice = item (1) IPv6 prefixes, separate slice
+  with tests, when IPv6 UEs are introduced.
 
 ================================================================================
 SECTION 5 — WHAT IS STILL NOT IMPLEMENTED (FUTURE WORK)
