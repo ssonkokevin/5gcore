@@ -11,6 +11,11 @@ scp5g:
   #   SCP5G_OAUTH2_ISSUER=        (optional required iss claim)
   #   SCP5G_TENANT_NF_BASE_URLS=  (JSON tenant -> nfType -> base URL)
   #   SCP5G_DISCOVERY_FIRST=      (comma prefixes preferring NRF discovery)
+  #   SCP5G_TLS_ENABLED=false     (true = TLS listener; +CA = mTLS)
+  #   SCP5G_TLS_CERT=/app/tls/server-cert.pem
+  #   SCP5G_TLS_KEY=/app/tls/server-key.pem
+  #   SCP5G_TLS_CA=               (client-cert CA; unset = plain TLS)
+  #   SCP5G_UPSTREAM_TLS_CA= / _CERT= / _KEY= (https producer client ctx)
   routes:
     namf-comm: "http://custom-amf:8001"
     nsmf-pdusession: "http://custom-smf:7777"

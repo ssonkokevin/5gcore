@@ -12,11 +12,15 @@ import hashlib
 import hmac
 import http.client
 import importlib.util
+import ipaddress
 import json
+import ssl
 import sys
+import tempfile
 import threading
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -789,6 +793,219 @@ class BindingProxyTests(unittest.TestCase):
         self.assertEqual(
             resp.getheader("3gpp-Sbi-Binding"), binding
         )
+
+
+try:
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+
+    _TLS_CRYPTO = True
+except ImportError:  # pragma: no cover - slim test envs without cryptography
+    _TLS_CRYPTO = False
+
+
+def _make_tls_material(directory):
+    """Throwaway CA + server + client certs for TLS listener tests."""
+    directory = Path(directory)
+    now = datetime.now(timezone.utc)
+
+    def _name(cn):
+        return x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)])
+
+    def _key():
+        return rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+    def _write_pair(stem, key, cert):
+        (directory / f"{stem}-key.pem").write_bytes(
+            key.private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.PKCS8,
+                serialization.NoEncryption(),
+            )
+        )
+        (directory / f"{stem}-cert.pem").write_bytes(
+            cert.public_bytes(serialization.Encoding.PEM)
+        )
+
+    def _key_usage(key_cert_sign=False, crl_sign=False):
+        return x509.KeyUsage(
+            digital_signature=True,
+            content_commitment=False,
+            key_encipherment=True,
+            data_encipherment=False,
+            key_agreement=False,
+            key_cert_sign=key_cert_sign,
+            crl_sign=crl_sign,
+            encipher_only=False,
+            decipher_only=False,
+        )
+
+    ca_name = _name("scp5g-test-ca")
+    ca_key = _key()
+    ca_cert = (
+        x509.CertificateBuilder()
+        .subject_name(ca_name)
+        .issuer_name(ca_name)
+        .public_key(ca_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(days=1))
+        .not_valid_after(now + timedelta(days=30))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=0), True)
+        .add_extension(_key_usage(key_cert_sign=True, crl_sign=True), True)
+        .sign(ca_key, hashes.SHA256())
+    )
+    (directory / "ca-cert.pem").write_bytes(
+        ca_cert.public_bytes(serialization.Encoding.PEM)
+    )
+
+    def _leaf(cn, eku_oid, san=False):
+        key = _key()
+        builder = (
+            x509.CertificateBuilder()
+            .subject_name(_name(cn))
+            .issuer_name(ca_name)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - timedelta(days=1))
+            .not_valid_after(now + timedelta(days=30))
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), True)
+            .add_extension(_key_usage(), True)
+            .add_extension(x509.ExtendedKeyUsage([eku_oid]), False)
+        )
+        if san:
+            builder = builder.add_extension(
+                x509.SubjectAlternativeName([
+                    x509.DNSName("localhost"),
+                    x509.IPAddress(ipaddress.IPv4Address("127.0.0.1")),
+                ]),
+                False,
+            )
+        return key, builder.sign(ca_key, hashes.SHA256())
+
+    server_key, server_cert = _leaf(
+        "scp5g-test-server", ExtendedKeyUsageOID.SERVER_AUTH, san=True
+    )
+    _write_pair("server", server_key, server_cert)
+    client_key, client_cert = _leaf(
+        "scp5g-test-client", ExtendedKeyUsageOID.CLIENT_AUTH
+    )
+    _write_pair("client", client_key, client_cert)
+    return {
+        "ca": str(directory / "ca-cert.pem"),
+        "server_cert": str(directory / "server-cert.pem"),
+        "server_key": str(directory / "server-key.pem"),
+        "client_cert": str(directory / "client-cert.pem"),
+        "client_key": str(directory / "client-key.pem"),
+    }
+
+
+def _tls_env(material, with_ca=False):
+    env = {
+        "SCP5G_TLS_ENABLED": "true",
+        "SCP5G_TLS_CERT": material["server_cert"],
+        "SCP5G_TLS_KEY": material["server_key"],
+    }
+    if with_ca:
+        env["SCP5G_TLS_CA"] = material["ca"]
+    return env
+
+
+def _client_tls_ctx(cert=None, key=None):
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    if cert:
+        ctx.load_cert_chain(certfile=cert, keyfile=key)
+    return ctx
+
+
+@unittest.skipUnless(_TLS_CRYPTO, "cryptography not available")
+class TlsContextLoaderTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls._tmp.cleanup)
+        cls.material = _make_tls_material(cls._tmp.name)
+
+    def test_disabled_by_default(self):
+        self.assertIsNone(scp5g.load_tls_context({}))
+        self.assertIsNone(
+            scp5g.load_tls_context({"SCP5G_TLS_ENABLED": "false"})
+        )
+
+    def test_enabled_without_cert_key_fails_fast(self):
+        with self.assertRaises(ValueError):
+            scp5g.load_tls_context({"SCP5G_TLS_ENABLED": "true"})
+
+    def test_plain_tls_without_ca(self):
+        ctx = scp5g.load_tls_context(_tls_env(self.material))
+        self.assertIsNotNone(ctx)
+        self.assertEqual(ctx.verify_mode, ssl.CERT_NONE)
+
+    def test_mtls_with_ca_requires_client_certs(self):
+        ctx = scp5g.load_tls_context(_tls_env(self.material, with_ca=True))
+        self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
+
+    def test_upstream_context_unset_by_default(self):
+        self.assertIsNone(scp5g.load_upstream_tls_context({}))
+
+
+@unittest.skipUnless(_TLS_CRYPTO, "cryptography not available")
+class TlsProxyTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls._tmp.cleanup)
+        cls.material = _make_tls_material(cls._tmp.name)
+
+    def _start(self, with_ca=False):
+        upstream = StubUpstream("tls-upstream").__enter__()
+        self.addCleanup(upstream.server.shutdown)
+        ctx = scp5g.load_tls_context(
+            _tls_env(self.material, with_ca=with_ca)
+        )
+        server = scp5g.make_server(
+            "127.0.0.1", 0,
+            routes={"namf-comm": upstream.base},
+            nf_targets={},
+            tls_context=ctx,
+        )
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        return upstream, server.server_address[1]
+
+    def _https_get(self, port, path, ctx):
+        conn = http.client.HTTPSConnection(
+            "127.0.0.1", port, timeout=5, context=ctx
+        )
+        conn.request("GET", path)
+        resp = conn.getresponse()
+        data = resp.read()
+        conn.close()
+        return resp, data
+
+    def test_plain_tls_health_and_proxy(self):
+        _upstream, port = self._start(with_ca=False)
+        resp, _data = self._https_get(port, "/health", _client_tls_ctx())
+        self.assertEqual(resp.status, 200)
+        resp, data = self._https_get(
+            port, "/namf-comm/v1/x", _client_tls_ctx()
+        )
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(json.loads(data)["upstream"], "tls-upstream")
+
+    def test_mtls_rejects_no_client_cert_and_accepts_client_cert(self):
+        _upstream, port = self._start(with_ca=True)
+        with self.assertRaises((ssl.SSLError, OSError)):
+            self._https_get(port, "/health", _client_tls_ctx())
+        ctx = _client_tls_ctx(
+            self.material["client_cert"], self.material["client_key"]
+        )
+        resp, _data = self._https_get(port, "/health", ctx)
+        self.assertEqual(resp.status, 200)
 
 
 if __name__ == "__main__":

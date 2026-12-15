@@ -1056,6 +1056,38 @@ Problem 31 — SCP slice 4: tenant-aware + sticky routing
     BindingProxyTests (41 tests in tests/test_scp5g.py); full
     suite 652 OK (7 skipped), stack contract OK.
 
+Problem 32 — SCP slice 5: optional TLS/mTLS termination
+  (stdlib ssl; runtime stays dependency-free). Implemented in
+  scp5g/src/scp5g_server.py:
+    - SCP5G_TLS_ENABLED=true + SCP5G_TLS_CERT/SCP5G_TLS_KEY
+      wraps the listener (make_server(tls_context=...) wraps
+      the listening socket). Enabled without cert/key fails
+      fast (ValueError at startup, main() propagates).
+    - SCP5G_TLS_CA additionally load_verify_locations +
+      CERT_REQUIRED = mTLS (client certs required).
+      Without CA: plain TLS + startup warning.
+    - SCP5G_UPSTREAM_TLS_CA/_CERT/_KEY build load_upstream_tls_context()
+      used as HTTPSConnection context for https:// producers;
+      no CA = verify disabled + warning (lab self-signed).
+    - Disabled by default: plain HTTP unchanged.
+    - Certs are NOT in the repo/compose image: mount PEMs
+      read-only (e.g. ./scp5g/tls -> /app/tls:ro via a compose
+      override) and set SCP5G_TLS_CERT=/app/tls/server-cert.pem
+      etc. (.env.example defaults those paths).
+    - Rotation in this slice = mount new PEMs + recreate the
+      scp5g container (seconds, stateless, 2 replicas hide it);
+      zero-downtime per-connection context reload deferred.
+    - NOTE: docker/scp5g/Dockerfile HEALTHCHECK probes plain
+      http://127.0.0.1:8080/health — adjust/override it when
+      TLS is enabled or the container reports unhealthy.
+    Tests: TlsContextLoaderTests + TlsProxyTests generate a
+    throwaway CA/server/client PKI in a tempdir via
+    cryptography (already a repo test dependency, cf.
+    tests/test_suci.py; classes skip if unavailable): plain-TLS
+    health+proxy 200, mTLS rejects no-client-cert handshake and
+    accepts client cert. 48 tests in tests/test_scp5g.py; full
+    suite 659 OK (7 skipped), stack contract OK.
+
 ================================================================================
 SECTION 5 — WHAT IS STILL NOT IMPLEMENTED (FUTURE WORK)
 ================================================================================
@@ -1090,8 +1122,10 @@ From KILOCODE_HANDOFF.md, the remaining gates in order:
        profile, tests) + tenant/sticky routing DONE 2026-12-15
        (Problem 31: X-Tenant-Id/PLMN+S-NSSAI tenant bases,
        3gpp-Sbi-Binding pin + response binding, SUPI-hash sticky,
-       SCP5G_DISCOVERY_FIRST). Remaining: mTLS
-       termination, putting an NF's SBI calls through the SCP, NRF
+       SCP5G_DISCOVERY_FIRST) + TLS/mTLS termination DONE
+       2026-12-15 (Problem 32: optional stdlib-ssl listener TLS,
+       CA-gated mTLS, upstream TLS client context; rotation is
+       recreate-based). Remaining: putting an NF's SBI calls through the SCP, NRF
       OAuth2 token endpoint + RS256/JWKS, and
       SEPP (inter-PLMN edge). NOT to be confused with the legacy
       CAMEL SCP, now renamed camel-scp (camel_scp/).

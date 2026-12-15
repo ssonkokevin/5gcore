@@ -54,6 +54,18 @@ Slice 4 — tenant-aware + sticky routing (TS 23.501 Annex E):
     discovery over the static route (fallback: static).
     All of this is inert unless the headers/config are used.
 
+Slice 5 — TLS/mTLS termination (stdlib ssl, optional):
+  * SCP5G_TLS_ENABLED=true wraps the listener with
+    SCP5G_TLS_CERT/SCP5G_TLS_KEY; SCP5G_TLS_CA additionally
+    requires client certificates (CERT_REQUIRED = mTLS).
+    Enabled without cert/key fails fast at startup.
+  * SCP5G_UPSTREAM_TLS_CA / _CERT / _KEY build the client
+    context used for https:// producer upstreams.
+  * Disabled by default: plain HTTP lab behaviour unchanged.
+    Cert rotation is restart/recreate-based in this slice
+    (mount fresh PEMs, bounce the SCP); zero-downtime rotation
+    via per-connection contexts is a later hardening item.
+
 Lab scope (deliberately minimal, stdlib only):
   * HTTP/1.1 reverse proxy; method, path+query, headers and body are
     forwarded verbatim (hop-by-hop headers stripped, response reframed
@@ -62,9 +74,9 @@ Lab scope (deliberately minimal, stdlib only):
     prefix -> base URL) merged over DEFAULT_ROUTES.
   * NF base URLs: SCP5G_NF_BASE_URLS (JSON object nfType -> base URL).
   * NRF targets: SCP5G_NF_TARGETS (JSON object nfInstanceId -> base URL).
-  * Optional OAuth2 validation (HS256, slice 3); no TLS
-    termination yet. SEPP is the inter-PLMN variant and is out
-    of scope.
+  * Optional OAuth2 validation (HS256, slice 3) and optional
+    TLS/mTLS termination (slice 5); SEPP is the inter-PLMN
+    variant and is out of scope.
 
 This is NOT the legacy CAMEL/INAP SCP (see camel_scp/); the name
 collision is historical.
@@ -80,6 +92,7 @@ import json
 import logging
 import os
 import re
+import ssl
 import threading
 import time
 import uuid
@@ -308,6 +321,68 @@ def load_oauth2_validator(environ=None) -> Optional[OAuth2Validator]:
             "failing closed (all proxied requests 401)"
         )
     return validator
+
+
+def _env_truthy(env, name: str) -> bool:
+    return env.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def load_tls_context(environ=None) -> Optional[ssl.SSLContext]:
+    """Server TLS context, or None when SCP5G_TLS_ENABLED is off.
+
+    SCP5G_TLS_CERT + SCP5G_TLS_KEY are required when enabled
+    (fail fast). SCP5G_TLS_CA turns on client-cert verification
+    (mTLS, CERT_REQUIRED); without it the listener is plain TLS.
+    """
+    env = os.environ if environ is None else environ
+    if not _env_truthy(env, "SCP5G_TLS_ENABLED"):
+        return None
+    cert = env.get("SCP5G_TLS_CERT", "") or None
+    key = env.get("SCP5G_TLS_KEY", "") or None
+    if not cert or not key:
+        raise ValueError(
+            "SCP5G_TLS_ENABLED but SCP5G_TLS_CERT/SCP5G_TLS_KEY unset"
+        )
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(certfile=cert, keyfile=key)
+    ca = env.get("SCP5G_TLS_CA", "") or None
+    if ca:
+        ctx.load_verify_locations(cafile=ca)
+        ctx.verify_mode = ssl.CERT_REQUIRED
+    else:
+        log.warning(
+            "SCP5G TLS enabled without SCP5G_TLS_CA; "
+            "client certificates are not verified (plain TLS)"
+        )
+    return ctx
+
+
+def load_upstream_tls_context(environ=None) -> Optional[ssl.SSLContext]:
+    """Client context for https:// producer upstreams, or None.
+
+    Built when SCP5G_UPSTREAM_TLS_CA or _CERT is set. Without a
+    CA, hostname/cert verification is disabled with a warning
+    (lab self-signed upstreams); with a CA, defaults are kept.
+    """
+    env = os.environ if environ is None else environ
+    ca = env.get("SCP5G_UPSTREAM_TLS_CA", "") or None
+    cert = env.get("SCP5G_UPSTREAM_TLS_CERT", "") or None
+    key = env.get("SCP5G_UPSTREAM_TLS_KEY", "") or None
+    if not ca and not cert:
+        return None
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    if ca:
+        ctx.load_verify_locations(cafile=ca)
+    else:
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        log.warning(
+            "SCP5G upstream TLS without SCP5G_UPSTREAM_TLS_CA; "
+            "producer certificates are not verified"
+        )
+    if cert:
+        ctx.load_cert_chain(certfile=cert, keyfile=key)
+    return ctx
 
 
 class SCPMetrics:
@@ -702,6 +777,7 @@ class SCP5GHandler(BaseHTTPRequestHandler):
     oauth2_validator: Optional[OAuth2Validator] = None
     tenant_base_urls: Dict[str, Dict[str, str]] = {}
     discovery_first: set = set()
+    upstream_tls_context: Optional[ssl.SSLContext] = None
     started_at: float = time.time()
     upstream_timeout = 10.0
 
@@ -873,9 +949,13 @@ class SCP5GHandler(BaseHTTPRequestHandler):
             if parts.scheme == "https"
             else http.client.HTTPConnection
         )
+        conn_kwargs = {}
+        if parts.scheme == "https":
+            conn_kwargs["context"] = self.upstream_tls_context
         conn = conn_cls(
             parts.hostname, parts.port or (443 if parts.scheme == "https" else 80),
             timeout=self.upstream_timeout,
+            **conn_kwargs,
         )
         try:
             conn.request(self.command, self.path, body=body, headers=headers)
@@ -937,6 +1017,8 @@ def make_server(
     oauth2_validator=None,
     tenant_base_urls=None,
     discovery_first=None,
+    tls_context=None,
+    upstream_tls_context=None,
 ):
     handler = type("BoundSCP5GHandler", (SCP5GHandler,), {
         "routes": routes if routes is not None else load_routes(),
@@ -956,9 +1038,15 @@ def make_server(
             discovery_first if discovery_first is not None
             else load_discovery_first()
         ),
+        "upstream_tls_context": upstream_tls_context,
         "started_at": time.time(),
     })
-    return ThreadingHTTPServer((host, port), handler)
+    server = ThreadingHTTPServer((host, port), handler)
+    if tls_context is not None:
+        server.socket = tls_context.wrap_socket(
+            server.socket, server_side=True
+        )
+    return server
 
 
 def main() -> None:
@@ -972,13 +1060,21 @@ def main() -> None:
         eject_seconds=float(os.getenv("SCP5G_EJECT_SECONDS", "30")),
     )
     oauth2_validator = load_oauth2_validator()
+    tls_context = load_tls_context()
+    upstream_tls_context = load_upstream_tls_context()
     server = make_server(
-        host, port, nrf_client=nrf_client, oauth2_validator=oauth2_validator
+        host, port, nrf_client=nrf_client, oauth2_validator=oauth2_validator,
+        tls_context=tls_context, upstream_tls_context=upstream_tls_context,
     )
     log.info(
-        "SCP5G listening on %s:%d nrf=%s oauth2=%s routes=%s tenants=%s discovery_first=%s",
+        "SCP5G listening on %s:%d nrf=%s oauth2=%s tls=%s routes=%s tenants=%s discovery_first=%s",
         host, port, nrf_client.base_url,
         "enabled" if oauth2_validator is not None else "disabled",
+        (
+            "mtls" if tls_context is not None
+            and tls_context.verify_mode == ssl.CERT_REQUIRED
+            else "enabled" if tls_context is not None else "disabled"
+        ),
         sorted(server.RequestHandlerClass.routes),
         sorted(server.RequestHandlerClass.tenant_base_urls),
         sorted(server.RequestHandlerClass.discovery_first),
