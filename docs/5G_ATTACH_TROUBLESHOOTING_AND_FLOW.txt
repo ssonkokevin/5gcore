@@ -1280,6 +1280,11 @@ Problem 36 — PCF crashes on naive/aware datetime comparison:
   skipped). VM verify: pull, recreate custom-pcf, restart
   UE, expect SCP POST sm-policies 201 and no SMF 'no PCF
   policy created' warning.
+  VM VERIFIED 2026-12-15 (pull to 14cc87a): scp5g log
+  'POST /npcf-smpolicycontrol/v1/sm-policies ->
+  http://custom-pcf:7777 -> 201', PCF 201, no SMF 502/no-
+  policy warnings for the new session, UE ping 5/5 0% loss
+  (old 08:55 UTC 502 lines are pre-fix history in tail).
 
 Problem 37 — UE IP assignment benchmark (Huawei HDX +
   Omnicore + TS 23.501) vs our SMF IPPoolManager; benchmark-
@@ -1354,6 +1359,93 @@ Problem 37 — UE IP assignment benchmark (Huawei HDX +
   (5) DHCP/DN-AAA/IP-Index deferred (low lab value).
   Next UEIP slice = item (1) IPv6 prefixes, separate slice
   with tests, when IPv6 UEs are introduced.
+
+Problem 38 — IPLOOK provisioning benchmark + target design
+  (review only, nothing implemented): how a production
+  GUI-driven core lets an operator provision SIMs that are
+  immediately attachable, correctly pooled per APN, policy-
+  controlled and billed.
+  IPLOOK model (D:\Core dpi\5gc_dev_mgr_20261030.sql,
+  5G-Core-Architecture-Build-Template.md): management-plane
+  DB (5gc_dev_mgr) + web GUI + per-NF OAM agents
+  (oamSmfAgent/oamPcfAgent/oamUPFAgent) render and sync
+  NF config; SWconfig does one-click MVNO provisioning.
+  The DNN/APN profile tbl_Smfdnn is the product definition:
+  name in short / EPC-FQDN / MNC.MCC.GPRS forms, sscMode,
+  pdnType, policyProfile (PCF, e.g. n7Profile1),
+  addressProfile (selects the pool), subProfile (UDM/HSS
+  subscription profile), imsProfile, sessionLimit,
+  sNssais, gyProfile (OCS Gy), gxProfile, 3gppBilling.
+  Pools tbl_SmfaddressPoolProfile are per SMF node AND per
+  APN/tenant in the live data: default addressPool1
+  10.130.0.0/16 (50000 addrs), BLUECRANE 10.207.0.0/19,
+  init 10.205.0.0/24, PAXTEL 11.0.0.0/8, bccapn/cente/ec/
+  ftb/nssf/nwsc/ppty/ubos/upf/upfeps/upfmed/ura /22-/24s —
+  fields ipStart+subnetMask, numberOfAddresses, active,
+  reserved flag, blackoutInterval=60 on EVERY row.
+  tbl_SmfaddressProfile adds utilization alarm thresholds
+  (clear 80% / set 90%); tbl_SmfblockIpPoolProfile excludes
+  ipStart-ipEnd ranges inside a pool (disable flag).
+  UPF-side tbl_upf_ue_addr_pools/ranges (node +
+  network_instance/DNN + DPE group) exists but is EMPTY in
+  the dump: SMF-owned pools are the used design.
+  UDM GUI has Static IP lookup / Static IP configuration /
+  Batch static IP configuration pages (udmFastBulkSubscription)
+  — static IP per subscriber lives in UDM and is batch-
+  configured, matching our split batch-static-ips upload.
+  PCF GUI tables (tbl_Pcf_NFProfile, interfaces, Diameter
+  peers, emergencyApn) hold the policy side; per-subscriber
+  provisioning binds subProfile + DNN row, so at attach the
+  PCF policy and Gy charging profile are selected
+  automatically by (SUPI, DNN, S-NSSAI) — no per-card PCF
+  record is created by hand.
+  OUR mapping today: smf.yaml dnn_configs ~= tbl_Smfdnn
+  (ip_pools, 5QI/ARP/AMBR, pcc_rules, charging_characteristics,
+  SST/SSC/types, max sessions) but file-static (edit +
+  recreate to add an APN); pools ~= addressPoolProfile minus
+  block ranges and alarm thresholds, blackout lab 0 vs
+  IPLOOK 60; UDM batch + batch-static-ips ~= IPLOOK UDM batch
+  pages; PCF JSON profile files ~= policy profiles.
+  TARGET DESIGN for our private core (benchmark conclusion,
+  implement later as OAM slices, NOT now):
+  1. APN/DNN profile = the product, created once in GUI:
+     pool binding (CIDR/start, count, blackout default 60,
+     block ranges, alarm 80/90, metrics), PSA-UPF binding,
+     PCF policyProfile name, charging profile (CHF service /
+     Gy ref — Option B), session limit, SSC/PDU types,
+     S-NSSAI list. SMF admin REST API owns these profiles
+     (versioned JSON persisted in config dir, atomic reload,
+     no container recreate; yaml becomes seed only). GUI and
+     CLI both talk only to these APIs + UDM batch APIs.
+  2. Subscriber provisioning stays split but becomes one
+     operator workflow: (a) AuC batch upload (IMSI/Ki/OPc/
+     SQN) with dry-run validation; (b) service assignment
+     batch: one row per SIM = IMSI + APN + allocation mode
+     (dynamic-from-APN-pool | static IPv4 | IP-index pool),
+     PRE-FLIGHT checked before commit (APN exists, static
+     in pool range / not gateway / not blocked / not taken,
+     pool capacity vs batch size) with a per-row report;
+     commit writes UDM sm-data (DNN entries + staticIpv4).
+  3. Readiness state per IMSI (AuC ok / APN assigned / IP
+     mode valid / billing profile bound) so the customer
+     sees 'ready to attach' instead of discovering failures
+     at first attach (SQN desync, IP_ADDRESS_UNAVAILABLE).
+  4. Attach path unchanged: SMF reads UDM DNN+static,
+     allocates from the APN/S-NSSAI/PSA-bound pool, PCF
+     auto-selects policyProfile by DNN, charging starts from
+     the DNN charging profile. 4G-readiness: accept APN in
+     short, EPC-FQDN and MNC.MCC.GPRS forms like IPLOOK.
+  Customer perspective gains: one CSV per operation (today:
+  two uploads + file edits + recreates), templates with
+  examples, dry-run + per-row errors before anything is
+  committed, new APN live without restarts, pool-full
+  warnings at assignment time. Technical perspective: SMF
+  pool ownership (IPLOOK-proven), UDM as subscriber source
+  of truth, profiles versioned/audited; multi-SMF later via
+  shared profile store + per-instance pool partitioning.
+  Explicitly NOT adopted: UPF-owner pools (IPLOOK leaves
+  them empty), per-subscriber PCF records, central-DB agent
+  sync (our containers use REST + reload instead).
 
 ================================================================================
 SECTION 5 — WHAT IS STILL NOT IMPLEMENTED (FUTURE WORK)
