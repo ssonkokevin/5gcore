@@ -8,7 +8,8 @@ RUN pip install --no-cache-dir \
     pydantic==2.5.0 \
     pyyaml==6.0.1 \
     pycrate==0.8.1 \
-    pycryptodome==3.19.0
+    pycryptodome==3.19.0 \
+    pysctp
 
 COPY ./corelib/ /app/corelib/
 COPY ./lib/ /app/lib/
