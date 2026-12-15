@@ -145,6 +145,10 @@ DEFAULT_ROUTES: Dict[str, str] = {
     "nudr-dr": "http://custom-udr:8006",
     "npcf-policyauthorization": "http://custom-pcf:7777",
     "npcf-smpolicycontrol": "http://custom-pcf:7777",
+    # Non-3GPP UDM provisioning API, routed only so an SMF whose
+    # UDM address is the SCP (slice-6 opt-in) can seed its static-IP
+    # reservations from GET /subscribers/static-ips at startup.
+    "subscribers": "http://custom-udm:8080",
 }
 
 # Path prefix -> NF type used when no static route matches and NRF
@@ -164,6 +168,7 @@ DEFAULT_PREFIX_TO_NF_TYPE: Dict[str, str] = {
     "nudr-dr": "UDR",
     "npcf-policyauthorization": "PCF",
     "npcf-smpolicycontrol": "PCF",
+    "subscribers": "UDM",
 }
 
 # NF type -> default base URL (Docker service names on core-net).

@@ -1085,6 +1085,14 @@ class AusfViaScpTests(unittest.TestCase):
         self.assertEqual(
             scp5g.DEFAULT_PREFIX_TO_NF_TYPE["npcf-smpolicycontrol"], "PCF"
         )
+        # SMF startup seed of static-IP reservations (Problem 39):
+        # GET /subscribers/static-ips via an SCP-addressed SMF.
+        self.assertEqual(
+            scp5g.DEFAULT_ROUTES["subscribers"], "http://custom-udm:8080"
+        )
+        self.assertEqual(
+            scp5g.DEFAULT_PREFIX_TO_NF_TYPE["subscribers"], "UDM"
+        )
 
 
 class KeepAliveDesyncTests(unittest.TestCase):
