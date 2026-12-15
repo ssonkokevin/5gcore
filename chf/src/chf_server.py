@@ -34,8 +34,8 @@ from typing import Any, Dict, List, Optional, Tuple
 import requests
 import yaml
 
-ROOT = Path(__file__).resolve().parents[2]
-CONFIG_PATH = os.environ.get("CHF_CONFIG", str(ROOT / "chf" / "config" / "chf.yaml"))
+ROOT = Path(__file__).resolve().parent.parent
+CONFIG_PATH = os.environ.get("CHF_CONFIG", str(ROOT / "config" / "chf.yaml"))
 
 log = logging.getLogger("chf")
 
