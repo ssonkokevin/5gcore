@@ -12,6 +12,7 @@ import importlib.util
 import json
 import sys
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -329,6 +330,124 @@ class NRFDiscoveryProxyTests(unittest.TestCase):
         self.assertEqual(resp.status, 200)
         self.assertEqual(resp.getheader("X-SCP5G-Route"), "namf-comm")
         self.assertEqual(json.loads(data)["upstream"], "static-amf")
+
+
+class WeightedSelectionTests(unittest.TestCase):
+    def _client(self, profiles):
+        client = scp5g.NRFClient("http://127.0.0.1:1")
+        client._discover_profiles = (
+            lambda nf_type, service_names=None: list(profiles)
+        )
+        return client
+
+    def test_lower_priority_value_always_wins(self):
+        client = self._client([
+            {"nfInstanceId": "a", "nfPriority": 10, "nfCapacity": 1},
+            {"nfInstanceId": "b", "nfPriority": 20, "nfCapacity": 1000},
+        ])
+        picks = {client.next_instance("SMF") for _ in range(10)}
+        self.assertEqual(picks, {"a"})
+
+    def test_weighted_by_capacity_within_tier(self):
+        client = self._client([
+            {"nfInstanceId": "a", "nfPriority": 10, "nfCapacity": 100},
+            {"nfInstanceId": "b", "nfPriority": 10, "nfCapacity": 50},
+        ])
+        picks = [client.next_instance("SMF") for _ in range(30)]
+        self.assertEqual(picks.count("a"), 20)
+        self.assertEqual(picks.count("b"), 10)
+
+    def test_missing_capacity_priority_defaults_to_equal_share(self):
+        client = self._client([
+            {"nfInstanceId": "a"},
+            {"nfInstanceId": "b"},
+        ])
+        picks = [client.next_instance("SMF") for _ in range(20)]
+        self.assertEqual(picks.count("a"), 10)
+        self.assertEqual(picks.count("b"), 10)
+
+    def test_outlier_ejection_and_recovery(self):
+        client = self._client([
+            {"nfInstanceId": "a", "nfPriority": 10, "nfCapacity": 100},
+            {"nfInstanceId": "b", "nfPriority": 10, "nfCapacity": 100},
+        ])
+        for _ in range(3):
+            client.record_outcome("a", False)
+        self.assertEqual(client.ejected_instances(), ["a"])
+        self.assertEqual(
+            {client.next_instance("SMF") for _ in range(4)}, {"b"}
+        )
+        client._ejected_until["a"] = time.time() - 1
+        self.assertEqual(client.ejected_instances(), [])
+        client.record_outcome("a", True)
+        self.assertIn(client.next_instance("SMF"), {"a", "b"})
+
+    def test_success_resets_consecutive_failures(self):
+        client = self._client([{"nfInstanceId": "a"}])
+        client.record_outcome("a", False)
+        client.record_outcome("a", False)
+        client.record_outcome("a", True)
+        client.record_outcome("a", False)
+        client.record_outcome("a", False)
+        self.assertEqual(client.ejected_instances(), [])
+
+
+class ObservabilityTests(unittest.TestCase):
+    def setUp(self):
+        self.upstream = StubUpstream("amf").__enter__()
+        self.addCleanup(self.upstream.server.shutdown)
+        self.server = scp5g.make_server(
+            "127.0.0.1", 0,
+            routes={"namf-comm": self.upstream.base},
+            nf_targets={},
+        )
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(
+            target=self.server.serve_forever, daemon=True
+        )
+        self.thread.start()
+        self.addCleanup(self.server.shutdown)
+
+    def _call(self, method, path, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request(method, path, headers=headers or {})
+        resp = conn.getresponse()
+        data = resp.read()
+        conn.close()
+        return resp, data
+
+    def test_trace_id_propagated_and_echoed(self):
+        resp, _data = self._call(
+            "GET", "/namf-comm/v1/x", headers={"X-Trace-Id": "trace-123"}
+        )
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(resp.getheader("X-Trace-Id"), "trace-123")
+        seen = {k.lower(): v for k, v in self.upstream.requests[-1]["headers"].items()}
+        self.assertEqual(seen.get("x-trace-id"), "trace-123")
+
+    def test_trace_id_generated_when_absent(self):
+        resp, _data = self._call("GET", "/namf-comm/v1/x")
+        self.assertEqual(resp.status, 200)
+        trace = resp.getheader("X-Trace-Id")
+        self.assertTrue(trace)
+        self.assertEqual(len(trace), 32)
+
+    def test_metrics_and_status_endpoints(self):
+        self._call("GET", "/namf-comm/v1/x")
+        self._call("GET", "/namf-comm/v1/y")
+        resp, data = self._call("GET", "/metrics")
+        self.assertEqual(resp.status, 200)
+        text = data.decode()
+        self.assertIn(
+            'scp5g_requests_total{route="namf-comm",status="200"} 2', text
+        )
+        self.assertIn("scp5g_nrf_discovery_requests_total", text)
+        resp, data = self._call("GET", "/status")
+        self.assertEqual(resp.status, 200)
+        payload = json.loads(data)
+        self.assertEqual(payload["service"], "scp5g")
+        self.assertIn("namf-comm", payload["routes"])
+        self.assertIsNone(payload["nrf"])
 
 
 if __name__ == "__main__":

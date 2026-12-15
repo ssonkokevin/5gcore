@@ -388,6 +388,8 @@ services:
       - SCP5G_NRF_PORT=8000
       - SCP5G_ROUTES=${SCP5G_ROUTES:-}
       - SCP5G_NF_TARGETS=${SCP5G_NF_TARGETS:-}
+      - SCP5G_FAILURE_THRESHOLD=${SCP5G_FAILURE_THRESHOLD:-3}
+      - SCP5G_EJECT_SECONDS=${SCP5G_EJECT_SECONDS:-30}
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
     volumes:
       - ./scp5g/src:/app/src

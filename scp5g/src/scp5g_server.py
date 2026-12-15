@@ -14,6 +14,17 @@ Slice 1 — NRF-backed dynamic routing:
   * Graceful degradation: if NRF is unreachable or returns no matches,
     fall back to static routes / nf_base_urls; never hard-fail the SCP.
 
+Slice 2 — weighted selection + observability (Omnicore-aligned):
+  * Smooth weighted round-robin by nfCapacity within the lowest
+    nfPriority tier (TS 29.510 hints); outlier ejection after
+    SCP5G_FAILURE_THRESHOLD consecutive upstream failures for
+    SCP5G_EJECT_SECONDS (NRF heartbeat expiry remains the primary
+    health signal).
+  * X-Trace-Id propagated on every hop (generated when absent);
+    Prometheus /metrics and a /status topology endpoint. The SCP
+    stays stateless and optional: NFs still work direct via NRF
+    when it is not in their path.
+
 Lab scope (deliberately minimal, stdlib only):
   * HTTP/1.1 reverse proxy; method, path+query, headers and body are
     forwarded verbatim (hop-by-hop headers stripped, response reframed
@@ -37,6 +48,7 @@ import logging
 import os
 import threading
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Dict, List, Optional, Tuple
 from urllib.error import HTTPError, URLError
@@ -134,6 +146,61 @@ def load_nf_base_urls() -> Dict[str, str]:
     return urls
 
 
+class SCPMetrics:
+    """Thread-safe in-process counters rendered as Prometheus text."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._requests: Dict[Tuple[str, int], int] = {}
+        self._upstream_errors: Dict[str, int] = {}
+
+    @staticmethod
+    def _label(value: str) -> str:
+        return value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+
+    def inc_request(self, route: str, status: int) -> None:
+        with self._lock:
+            key = (route, status)
+            self._requests[key] = self._requests.get(key, 0) + 1
+
+    def inc_upstream_error(self, route: str) -> None:
+        with self._lock:
+            self._upstream_errors[route] = self._upstream_errors.get(route, 0) + 1
+
+    def render(self, nrf_client: Optional["NRFClient"] = None) -> str:
+        lines = [
+            "# HELP scp5g_requests_total Proxied requests by route and upstream status.",
+            "# TYPE scp5g_requests_total counter",
+        ]
+        with self._lock:
+            requests = dict(self._requests)
+            errors = dict(self._upstream_errors)
+        for (route, status), count in sorted(requests.items()):
+            lines.append(
+                'scp5g_requests_total{route="%s",status="%d"} %d'
+                % (self._label(route), status, count)
+            )
+        lines.append("# HELP scp5g_upstream_errors_total Upstream connect/read failures by route.")
+        lines.append("# TYPE scp5g_upstream_errors_total counter")
+        for route, count in sorted(errors.items()):
+            lines.append(
+                'scp5g_upstream_errors_total{route="%s"} %d' % (self._label(route), count)
+            )
+        lines.append("# HELP scp5g_nrf_discovery_requests_total NRF discovery calls.")
+        lines.append("# TYPE scp5g_nrf_discovery_requests_total counter")
+        lines.append(
+            "scp5g_nrf_discovery_requests_total %d"
+            % (nrf_client.discovery_requests if nrf_client else 0)
+        )
+        lines.append("# HELP scp5g_nrf_discovery_failures_total NRF discovery failures.")
+        lines.append("# TYPE scp5g_nrf_discovery_failures_total counter")
+        lines.append(
+            "scp5g_nrf_discovery_failures_total %d"
+            % (nrf_client.discovery_failures if nrf_client else 0)
+        )
+        return "\n".join(lines) + "\n"
+
+
 class NRFClient:
     """Thin client over the NRF north-bound discovery / registration API.
 
@@ -148,15 +215,25 @@ class NRFClient:
         base_url: str,
         timeout: float = 3.0,
         max_cache_ttl: float = 60.0,
+        failure_threshold: int = 3,
+        eject_seconds: float = 30.0,
+        default_capacity: int = 100,
     ):
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self.max_cache_ttl = max_cache_ttl
+        self.failure_threshold = max(1, failure_threshold)
+        self.eject_seconds = eject_seconds
+        self.default_capacity = default_capacity if default_capacity > 0 else 1
+        self.discovery_requests = 0
+        self.discovery_failures = 0
         self._discovery_cache: Dict[
-            Tuple[str, Optional[Tuple[str, ...]]], Tuple[List[str], float]
+            Tuple[str, Optional[Tuple[str, ...]]], Tuple[List[Dict], float]
         ] = {}
         self._profile_cache: Dict[str, Tuple[Dict, float]] = {}
-        self._rr_index: Dict[Tuple[str, Optional[Tuple[str, ...]]], int] = {}
+        self._swrr_current: Dict[str, int] = {}
+        self._consecutive_failures: Dict[str, int] = {}
+        self._ejected_until: Dict[str, float] = {}
         self._lock = threading.Lock()
 
     def _get(self, path: str) -> Optional[Dict]:
@@ -170,37 +247,44 @@ class NRFClient:
             log.debug("NRF request %s failed: %s", url, exc)
             return None
 
-    def discover(
+    def _discover_profiles(
         self, nf_type: str, service_names: Optional[List[str]] = None
-    ) -> List[str]:
-        """Return live nfInstanceIds for the given type (cached)."""
+    ) -> List[Dict]:
         key = (nf_type, tuple(sorted(service_names or [])) or None)
         now = time.time()
         with self._lock:
             cached = self._discovery_cache.get(key)
             if cached and cached[1] > now:
                 return list(cached[0])
+            self.discovery_requests += 1
         params = [("target-nf-type", nf_type)]
         if service_names:
             for name in service_names:
                 params.append(("service-names", name))
         query = urlencode(params)
         data = self._get(f"/nnrf-disc/v1/nf-instances?{query}")
-        instances: List[str] = []
+        profiles: List[Dict] = []
         if data:
-            instances = [
-                inst.get("nfInstanceId")
-                for inst in data.get("nfInstances", [])
-                if inst.get("nfInstanceId")
+            profiles = [
+                inst for inst in data.get("nfInstances", []) if inst.get("nfInstanceId")
             ]
             validity = float(data.get("validityPeriod", self.max_cache_ttl))
         else:
+            self.discovery_failures += 1
             validity = 2.0  # short TTL on failure so we retry quickly
         ttl = max(1.0, min(validity, self.max_cache_ttl))
         with self._lock:
-            self._discovery_cache[key] = (instances, now + ttl)
-            self._rr_index.setdefault(key, 0)
-        return instances
+            self._discovery_cache[key] = (profiles, now + ttl)
+        return profiles
+
+    def discover(
+        self, nf_type: str, service_names: Optional[List[str]] = None
+    ) -> List[str]:
+        """Return live nfInstanceIds for the given type (cached)."""
+        return [
+            p["nfInstanceId"]
+            for p in self._discover_profiles(nf_type, service_names)
+        ]
 
     def read_profile(self, nf_instance_id: str) -> Optional[Dict]:
         """Return the registered NF profile (cached)."""
@@ -216,18 +300,123 @@ class NRFClient:
             self._profile_cache[nf_instance_id] = (data, now + self.max_cache_ttl)
         return data
 
+    def _effective(self, profile: Dict) -> Tuple[int, int]:
+        """(priority, capacity) with TS 29.510 defaults when absent."""
+        try:
+            priority = int(profile.get("nfPriority", 0))
+        except (TypeError, ValueError):
+            priority = 0
+        try:
+            capacity = int(profile.get("nfCapacity", 0))
+        except (TypeError, ValueError):
+            capacity = 0
+        return priority, capacity if capacity > 0 else self.default_capacity
+
+    def record_outcome(self, nf_instance_id: str, success: bool) -> None:
+        """Feed upstream success/failure into outlier ejection."""
+        with self._lock:
+            if success:
+                self._consecutive_failures.pop(nf_instance_id, None)
+                return
+            count = self._consecutive_failures.get(nf_instance_id, 0) + 1
+            self._consecutive_failures[nf_instance_id] = count
+            if count >= self.failure_threshold:
+                self._ejected_until[nf_instance_id] = time.time() + self.eject_seconds
+
+    def ejected_instances(self) -> List[str]:
+        now = time.time()
+        with self._lock:
+            return sorted(
+                iid for iid, until in self._ejected_until.items() if until > now
+            )
+
+    def cached_topology(self) -> Dict[str, int]:
+        now = time.time()
+        with self._lock:
+            return {
+                key[0]: len(profiles)
+                for key, (profiles, expiry) in self._discovery_cache.items()
+                if expiry > now
+            }
+
     def next_instance(
         self, nf_type: str, service_names: Optional[List[str]] = None
     ) -> Optional[str]:
-        """Round-robin pick one live instance ID for the given type."""
-        instances = self.discover(nf_type, service_names)
-        if not instances:
+        """Smooth weighted round-robin within the lowest priority tier.
+
+        Selection follows TS 29.510 hints advertised in NF profiles:
+        lower nfPriority is preferred; within a tier, nfCapacity
+        weights the share. Ejected instances (repeated upstream
+        failures) are skipped unless every candidate is ejected.
+        """
+        profiles = self._discover_profiles(nf_type, service_names)
+        if not profiles:
             return None
-        key = (nf_type, tuple(sorted(service_names or [])) or None)
+        now = time.time()
         with self._lock:
-            idx = self._rr_index.get(key, 0) % len(instances)
-            self._rr_index[key] = idx + 1
-        return instances[idx]
+            healthy = [
+                p for p in profiles
+                if self._ejected_until.get(p["nfInstanceId"], 0) <= now
+            ]
+            candidates = healthy or profiles
+            weighted = [(p, *self._effective(p)) for p in candidates]
+            min_priority = min(prio for _p, prio, _cap in weighted)
+            tier = [
+                (p["nfInstanceId"], cap)
+                for p, prio, cap in weighted if prio == min_priority
+            ]
+            total = sum(cap for _iid, cap in tier)
+            best_id = None
+            best_current = None
+            for iid, cap in tier:
+                current = self._swrr_current.get(iid, 0) + cap
+                self._swrr_current[iid] = current
+                if best_current is None or current > best_current:
+                    best_current = current
+                    best_id = iid
+            self._swrr_current[best_id] -= total
+            return best_id
+
+
+def resolve_target_full(
+    path: str,
+    target_nf_id: Optional[str],
+    routes: Dict[str, str],
+    nf_targets: Dict[str, str],
+    nrf_client: Optional[NRFClient],
+    nf_base_urls: Dict[str, str],
+    prefix_to_nf_type: Dict[str, str],
+) -> Optional[Tuple[str, str, Optional[str]]]:
+    """Like resolve_target, plus the selected NF instance ID (if any).
+
+    Resolution order:
+      1. explicit 3gpp-Sbi-Target-Nf-Id -> nf_targets override
+      2. explicit 3gpp-Sbi-Target-Nf-Id -> NRF profile -> nfType base URL
+      3. static prefix route (SCP5G_ROUTES / DEFAULT_ROUTES)
+      4. NRF discovery by prefix->nfType -> weighted instance ->
+         nf_targets[instance] or nf_base_urls[nfType]
+    """
+    if target_nf_id:
+        if target_nf_id in nf_targets:
+            return nf_targets[target_nf_id], f"nf:{target_nf_id}", target_nf_id
+        if nrf_client:
+            profile = nrf_client.read_profile(target_nf_id)
+            if profile:
+                nf_type = profile.get("nfType")
+                base = nf_base_urls.get(nf_type) if nf_type else None
+                if base:
+                    return base, f"nf:{target_nf_id}({nf_type})", target_nf_id
+    first = path.split("?", 1)[0].strip("/").split("/", 1)[0]
+    if first in routes:
+        return routes[first].rstrip("/"), first, None
+    if nrf_client and first in prefix_to_nf_type:
+        nf_type = prefix_to_nf_type[first]
+        instance_id = nrf_client.next_instance(nf_type)
+        if instance_id:
+            base = nf_targets.get(instance_id) or nf_base_urls.get(nf_type)
+            if base:
+                return base, f"nrf:{nf_type}:{instance_id}", instance_id
+    return None
 
 
 def resolve_target(
@@ -239,36 +428,15 @@ def resolve_target(
     nf_base_urls: Dict[str, str],
     prefix_to_nf_type: Dict[str, str],
 ) -> Optional[Tuple[str, str]]:
-    """Return (upstream base URL, route label) or None when unroutable.
-
-    Resolution order:
-      1. explicit 3gpp-Sbi-Target-Nf-Id -> nf_targets override
-      2. explicit 3gpp-Sbi-Target-Nf-Id -> NRF profile -> nfType base URL
-      3. static prefix route (SCP5G_ROUTES / DEFAULT_ROUTES)
-      4. NRF discovery by prefix->nfType -> round-robin instance ->
-         nf_targets[instance] or nf_base_urls[nfType]
-    """
-    if target_nf_id:
-        if target_nf_id in nf_targets:
-            return nf_targets[target_nf_id], f"nf:{target_nf_id}"
-        if nrf_client:
-            profile = nrf_client.read_profile(target_nf_id)
-            if profile:
-                nf_type = profile.get("nfType")
-                base = nf_base_urls.get(nf_type) if nf_type else None
-                if base:
-                    return base, f"nf:{target_nf_id}({nf_type})"
-    first = path.split("?", 1)[0].strip("/").split("/", 1)[0]
-    if first in routes:
-        return routes[first].rstrip("/"), first
-    if nrf_client and first in prefix_to_nf_type:
-        nf_type = prefix_to_nf_type[first]
-        instance_id = nrf_client.next_instance(nf_type)
-        if instance_id:
-            base = nf_targets.get(instance_id) or nf_base_urls.get(nf_type)
-            if base:
-                return base, f"nrf:{nf_type}:{instance_id}"
-    return None
+    """Return (upstream base URL, route label) or None when unroutable."""
+    resolved = resolve_target_full(
+        path, target_nf_id, routes, nf_targets,
+        nrf_client, nf_base_urls, prefix_to_nf_type,
+    )
+    if resolved is None:
+        return None
+    base, label, _instance_id = resolved
+    return base, label
 
 
 class SCP5GHandler(BaseHTTPRequestHandler):
@@ -278,25 +446,72 @@ class SCP5GHandler(BaseHTTPRequestHandler):
     nrf_client: Optional[NRFClient] = None
     nf_base_urls: Dict[str, str] = {}
     prefix_to_nf_type: Dict[str, str] = {}
+    metrics: SCPMetrics = SCPMetrics()
+    started_at: float = time.time()
     upstream_timeout = 10.0
 
     def log_message(self, fmt, *args):  # route through logging, not stderr
         log.info("%s - %s", self.client_address[0], fmt % args)
 
+    def _trace_id(self) -> str:
+        return (
+            self.headers.get("X-Trace-Id")
+            or self.headers.get("X-Request-Id")
+            or uuid.uuid4().hex
+        )
+
     def _send_json(self, status: int, payload: Dict) -> None:
         body = json.dumps(payload).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/problem+json")
+        self.send_header("X-Trace-Id", getattr(self, "_trace_id_value", ""))
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
 
+    def _record_outcome(self, instance_id: Optional[str], success: bool) -> None:
+        if instance_id and self.nrf_client is not None:
+            self.nrf_client.record_outcome(instance_id, success)
+
+    def _status_payload(self) -> Dict:
+        client = self.nrf_client
+        return {
+            "service": "scp5g",
+            "uptime_seconds": round(time.time() - self.started_at, 3),
+            "routes": sorted(self.routes),
+            "nrf": (
+                {
+                    "base_url": client.base_url,
+                    "discovered": client.cached_topology(),
+                    "discovery_requests": client.discovery_requests,
+                    "discovery_failures": client.discovery_failures,
+                    "ejected": client.ejected_instances(),
+                }
+                if client is not None
+                else None
+            ),
+        }
+
     def _proxy(self) -> None:
+        self._trace_id_value = self._trace_id()
         if self.path == "/health":
             self._send_json(200, {"status": "ok", "service": "scp5g"})
             return
-        resolved = resolve_target(
+        if self.path == "/metrics":
+            body = self.metrics.render(self.nrf_client).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+            self.send_header("X-Trace-Id", self._trace_id_value)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+            return
+        if self.path == "/status":
+            self._send_json(200, self._status_payload())
+            return
+        resolved = resolve_target_full(
             self.path,
             self.headers.get("3gpp-Sbi-Target-Nf-Id"),
             self.routes,
@@ -306,15 +521,18 @@ class SCP5GHandler(BaseHTTPRequestHandler):
             self.prefix_to_nf_type,
         )
         if resolved is None:
+            self.metrics.inc_request("unrouted", 404)
             self._send_json(404, {
                 "title": "no SCP5G route for path",
                 "status": 404,
                 "detail": self.path,
             })
             return
-        base, label = resolved
+        base, label, instance_id = resolved
         parts = urlsplit(base)
         if parts.scheme not in ("http", "https") or not parts.hostname:
+            self.metrics.inc_request(label, 502)
+            self._record_outcome(instance_id, False)
             self._send_json(502, {
                 "title": "invalid upstream configured for route",
                 "status": 502,
@@ -328,6 +546,7 @@ class SCP5GHandler(BaseHTTPRequestHandler):
             if k.lower() not in HOP_BY_HOP
         }
         headers["X-Forwarded-For"] = self.client_address[0]
+        headers["X-Trace-Id"] = self._trace_id_value
         conn_cls = (
             http.client.HTTPSConnection
             if parts.scheme == "https"
@@ -342,7 +561,13 @@ class SCP5GHandler(BaseHTTPRequestHandler):
             resp = conn.getresponse()
             data = resp.read()
         except (OSError, http.client.HTTPException) as exc:
-            log.warning("upstream %s (%s) failed: %s", base, label, exc)
+            log.warning(
+                "upstream %s (%s) failed trace=%s: %s",
+                base, label, self._trace_id_value, exc,
+            )
+            self.metrics.inc_request(label, 502)
+            self.metrics.inc_upstream_error(label)
+            self._record_outcome(instance_id, False)
             self._send_json(502, {
                 "title": "upstream unreachable",
                 "status": 502,
@@ -351,12 +576,18 @@ class SCP5GHandler(BaseHTTPRequestHandler):
             return
         finally:
             conn.close()
-        log.info("%s %s -> %s [%s] -> %d", self.command, self.path, base, label, resp.status)
+        self.metrics.inc_request(label, resp.status)
+        self._record_outcome(instance_id, resp.status < 500)
+        log.info(
+            "%s %s -> %s [%s] -> %d trace=%s",
+            self.command, self.path, base, label, resp.status, self._trace_id_value,
+        )
         self.send_response(resp.status)
         for key, value in resp.getheaders():
             if key.lower() not in HOP_BY_HOP:
                 self.send_header(key, value)
         self.send_header("X-SCP5G-Route", label)
+        self.send_header("X-Trace-Id", self._trace_id_value)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         if self.command != "HEAD":
@@ -378,6 +609,7 @@ def make_server(
     nrf_client=None,
     nf_base_urls=None,
     prefix_to_nf_type=None,
+    metrics=None,
 ):
     handler = type("BoundSCP5GHandler", (SCP5GHandler,), {
         "routes": routes if routes is not None else load_routes(),
@@ -387,6 +619,8 @@ def make_server(
         "prefix_to_nf_type": prefix_to_nf_type
         if prefix_to_nf_type is not None
         else dict(DEFAULT_PREFIX_TO_NF_TYPE),
+        "metrics": metrics if metrics is not None else SCPMetrics(),
+        "started_at": time.time(),
     })
     return ThreadingHTTPServer((host, port), handler)
 
@@ -396,7 +630,11 @@ def main() -> None:
     port = int(os.getenv("SCP5G_PORT", "8080"))
     nrf_addr = os.getenv("SCP5G_NRF_ADDR", "custom-nrf")
     nrf_port = int(os.getenv("SCP5G_NRF_PORT", "8000"))
-    nrf_client = NRFClient(f"http://{nrf_addr}:{nrf_port}")
+    nrf_client = NRFClient(
+        f"http://{nrf_addr}:{nrf_port}",
+        failure_threshold=int(os.getenv("SCP5G_FAILURE_THRESHOLD", "3")),
+        eject_seconds=float(os.getenv("SCP5G_EJECT_SECONDS", "30")),
+    )
     server = make_server(host, port, nrf_client=nrf_client)
     log.info(
         "SCP5G listening on %s:%d nrf=%s routes=%s",

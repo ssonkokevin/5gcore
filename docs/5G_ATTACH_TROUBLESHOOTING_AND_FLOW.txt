@@ -956,6 +956,47 @@ Problem 28 — legacy SCP renamed camel_scp; true 5G SCP (scp5g) added.
   through the SCP works; a well-formed discovery call needs
   e.g. ?target-nf-type=AMF. SCP5G routing verified on VM.
 
+Problem 29 — SCP slice 2 + observability: weighted selection,
+  outlier ejection, trace-id, /metrics, /status. Commercial
+  roadmap adopted 2026-12-15 (private 4G/5G converged core,
+  Uganda/region enterprise/MVNO; Edge Core / Cloud Core / full
+  cloud placements, same codebase, config-driven addresses,
+  multi-instance-safe, multi-tenant-ready, offline-tolerant).
+  Audit of scp5g vs those rules: stateless + env-overridable
+  routes (good); process-local SWRR/caches (acceptable — NRF is
+  the source of truth, caches rebuild); hardcoded Docker service
+  names in DEFAULT_ROUTES/NF_BASE_URLS (env-overridable today,
+  config file + hot reload later); was missing metrics/trace/
+  topology and capacity/priority selection. Omnicore comparison
+  (read 2026-12-15, Omnicore 2.txt + OmniCore Configs.txt +
+  D:\Core dpi build template): Omnicore has NO 5G SCP (only
+  CAMEL gsmSCF + Diameter DRA) — our scp5g is ahead; Omnicore IS
+  ahead on OmniCHF + CGRateS (Nchf, CDRs), BSF/PCF (TS 29.521),
+  OAM/Prometheus per NF. Neither Omnicore nor this lab has DPI
+  (vendor template has a dpdkproc DPI sidecar). Decision:
+  Option A (SCP full-stack) first, then Option B (CHF/OCS).
+  Slice 2 implemented in scp5g/src/scp5g_server.py:
+    - Smooth weighted round-robin by nfCapacity within the
+      lowest nfPriority tier (TS 29.510 hints; missing capacity
+      defaults to 100, missing priority to 0).
+    - Outlier ejection: SCP5G_FAILURE_THRESHOLD (3) consecutive
+      upstream failures (connect error or status >= 500) eject
+      an instance for SCP5G_EJECT_SECONDS (30); success resets.
+      NRF heartbeat expiry remains the primary health signal.
+    - X-Trace-Id propagated on every hop (generated when absent,
+      echoed in responses, included in logs).
+    - GET /metrics: Prometheus counters scp5g_requests_total
+      {route,status}, scp5g_upstream_errors_total{route},
+      scp5g_nrf_discovery_requests_total/_failures_total.
+    - GET /status: uptime, routes, NRF base URL, cached discovery
+      topology (nfType->live instance count), ejection list.
+    - SCP remains stateless, 2+-replica safe, and optional (NFs
+      work direct via NRF when it is not in their path); SEPP
+      stays out of scope. OAuth2/mTLS/tenant routing/sticky are
+      later SCP slices. Tests: WeightedSelectionTests +
+      ObservabilityTests (tests/test_scp5g.py, 21 tests); full
+      suite 632 OK (7 skipped).
+
 ================================================================================
 SECTION 5 — WHAT IS STILL NOT IMPLEMENTED (FUTURE WORK)
 ================================================================================
@@ -981,11 +1022,13 @@ From KILOCODE_HANDOFF.md, the remaining gates in order:
    6. 5G SCP (Service Communication Proxy): indirect SBI routing
       gateway (NRF discovery, authorization, load balancing) —
       the HTTPS counterpart of DRA/STP. Initial proxy + NRF-backed
-      dynamic routing DONE 2026-12-14 (Problem 28: scp5g service,
-      NRF discovery client with cached TTL, round-robin, static
-      fallback, scaffold profile, tests). Remaining: OAuth2 token
-      handling, mTLS termination, load balancing across NF
-      instances, putting an NF's SBI calls through the SCP, and
+      dynamic routing + weighted selection/observability DONE
+      2026-12-14/15 (Problems 28-29: scp5g service, NRF discovery
+      client with cached TTL, capacity/priority smooth WRR,
+      outlier ejection, trace-id, /metrics, /status, scaffold
+      profile, tests). Remaining: OAuth2 token handling, mTLS
+      termination, tenant-aware routing (PLMN/S-NSSAI), sticky
+      routing, putting an NF's SBI calls through the SCP, and
       SEPP (inter-PLMN edge). NOT to be confused with the legacy
       CAMEL SCP, now renamed camel-scp (camel_scp/).
    7. Pre-existing test-suite hygiene: full-suite runs should now

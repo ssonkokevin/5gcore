@@ -3,6 +3,8 @@ scp5g:
   # Env overrides (merged over the built-in defaults in scp5g_server.py):
   #   SCP5G_ROUTES={"namf-comm":"http://custom-amf:8001"}
   #   SCP5G_NF_TARGETS={"amf-instance":"http://custom-amf:8001"}
+  #   SCP5G_FAILURE_THRESHOLD=3   (consecutive failures before ejection)
+  #   SCP5G_EJECT_SECONDS=30      (outlier ejection duration)
   routes:
     namf-comm: "http://custom-amf:8001"
     nsmf-pdusession: "http://custom-smf:7777"
