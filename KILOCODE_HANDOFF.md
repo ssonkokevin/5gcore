@@ -142,7 +142,7 @@ included in commits. Preserve that edit.
 After pulling `d0bae55`, the VM successfully rebuilt HSS, UDM, and PCF, but
 bootstrap timed out:
 
-- `core-custom-udm` exited because `udm/src/nhss_client.py` imports `httpx`,
+- `s3c-udm` exited because `udm/src/nhss_client.py` imports `httpx`,
   which was missing from the UDM image. Commit `c4a1a52` adds pinned
   `httpx==0.27.2` to `docker/udm/Dockerfile`.
 - `core-osmo-stp` exited because the installed Osmocom STP parser rejected
@@ -188,23 +188,23 @@ registration with HTTP 422. Their shared `NrfClient` serialized
 uses the same client.
 
 Commit `7c797a1` changes the shared client field to `nfInstanceId` and adds a
-regression test. On the VM, after pulling the fix and recreating `custom-amf`,
-`custom-lmf`, and `custom-udr`, all three initially reported `registered:
+regression test. On the VM, after pulling the fix and recreating `s3c-amf`,
+`s3c-lmf`, and `s3c-udr`, all three initially reported `registered:
 true`; NRF reported `registered: 3`.
 
 The first full VM suite ran 414 tests in about 87 seconds: 2 setup errors and 1
 skipped. Both errors were port conflicts because the live containers occupied
 the ports the in-process tests need:
 
-- `test_nodes.AMF`: address `38412` already in use (`core-custom-amf`).
-- `test_nodes.MME`: address `3875` already in use (`core-custom-mme`).
+- `test_nodes.AMF`: address `38412` already in use (`s3c-amf`).
+- `test_nodes.MME`: address `3875` already in use (`s3c-mme`).
 
 These are test-environment conflicts, not failing assertions. The subsequent
 `scripts/check_stack.py` passed with the known `gmlc/src missing` warning.
 Some `ERROR:wire` logs are expected from resilience tests that deliberately
 exercise handler exceptions; those tests report `ok`.
 
-After temporarily stopping `custom-amf` and `custom-mme`, the full suite passed:
+After temporarily stopping `s3c-amf` and `s3c-mme`, the full suite passed:
 431 tests in about 88 seconds, 1 skipped. `scripts/check_stack.py` passed with
 the same known GMLC warning. Both services were started afterward; the last
 `docker compose ps` was captured immediately and showed their health as

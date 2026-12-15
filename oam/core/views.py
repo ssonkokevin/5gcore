@@ -223,7 +223,7 @@ class SubscriberFullProfileView(APIView):
     def get(self, request, imsi):
         import requests
         try:
-            resp = requests.get(f"http://custom-udm:8080/subscribers/{imsi}/full-profile", timeout=10)
+            resp = requests.get(f"http://s3c-udm:8080/subscribers/{imsi}/full-profile", timeout=10)
             return Response(resp.json(), status=resp.status_code)
         except requests.RequestException as e:
             return Response({"error": f"UDM service unavailable: {e}"}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
@@ -235,7 +235,7 @@ class SubscriberAuthVectorView(APIView):
         rand = request.GET.get("rand")
         algorithm = request.GET.get("algorithm", "milenage")
         try:
-            url = f"http://custom-udm:8080/subscribers/{imsi}/auth-vector"
+            url = f"http://s3c-udm:8080/subscribers/{imsi}/auth-vector"
             params = {}
             if rand:
                 params["rand"] = rand
@@ -251,7 +251,7 @@ class SubscriberGenerateAuthVectorView(APIView):
     def post(self, request, imsi):
         import requests
         try:
-            resp = requests.post(f"http://custom-udm:8080/subscribers/{imsi}/auth-vector/generate", json=request.data, timeout=10)
+            resp = requests.post(f"http://s3c-udm:8080/subscribers/{imsi}/auth-vector/generate", json=request.data, timeout=10)
             return Response(resp.json(), status=resp.status_code)
         except requests.RequestException as e:
             return Response({"error": f"UDM service unavailable: {e}"}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
@@ -264,7 +264,7 @@ class EPSSubscriptionView(APIView):
     def get(self, request, imsi):
         import requests
         try:
-            resp = requests.get(f"http://custom-udm:8080/subscribers/{imsi}/eps-subscription", timeout=10)
+            resp = requests.get(f"http://s3c-udm:8080/subscribers/{imsi}/eps-subscription", timeout=10)
             return Response(resp.json(), status=resp.status_code)
         except requests.RequestException as e:
             return Response({"error": f"UDM service unavailable: {e}"}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
@@ -272,7 +272,7 @@ class EPSSubscriptionView(APIView):
     def put(self, request, imsi):
         import requests
         try:
-            resp = requests.put(f"http://custom-udm:8080/subscribers/{imsi}/eps-subscription", json=request.data, timeout=10)
+            resp = requests.put(f"http://s3c-udm:8080/subscribers/{imsi}/eps-subscription", json=request.data, timeout=10)
             return Response(resp.json(), status=resp.status_code)
         except requests.RequestException as e:
             return Response({"error": f"UDM service unavailable: {e}"}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
@@ -282,7 +282,7 @@ class FiveGSubscriptionView(APIView):
     def get(self, request, imsi):
         import requests
         try:
-            resp = requests.get(f"http://custom-udm:8080/subscribers/{imsi}/5g-subscription", timeout=10)
+            resp = requests.get(f"http://s3c-udm:8080/subscribers/{imsi}/5g-subscription", timeout=10)
             return Response(resp.json(), status=resp.status_code)
         except requests.RequestException as e:
             return Response({"error": f"UDM service unavailable: {e}"}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
@@ -290,7 +290,7 @@ class FiveGSubscriptionView(APIView):
     def put(self, request, imsi):
         import requests
         try:
-            resp = requests.put(f"http://custom-udm:8080/subscribers/{imsi}/5g-subscription", json=request.data, timeout=10)
+            resp = requests.put(f"http://s3c-udm:8080/subscribers/{imsi}/5g-subscription", json=request.data, timeout=10)
             return Response(resp.json(), status=resp.status_code)
         except requests.RequestException as e:
             return Response({"error": f"UDM service unavailable: {e}"}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
@@ -300,7 +300,7 @@ class IMSSubscriptionView(APIView):
     def get(self, request, imsi):
         import requests
         try:
-            resp = requests.get(f"http://custom-udm:8080/subscribers/{imsi}/ims-subscription", timeout=10)
+            resp = requests.get(f"http://s3c-udm:8080/subscribers/{imsi}/ims-subscription", timeout=10)
             return Response(resp.json(), status=resp.status_code)
         except requests.RequestException as e:
             return Response({"error": f"UDM service unavailable: {e}"}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
@@ -308,7 +308,7 @@ class IMSSubscriptionView(APIView):
     def put(self, request, imsi):
         import requests
         try:
-            resp = requests.put(f"http://custom-udm:8080/subscribers/{imsi}/ims-subscription", json=request.data, timeout=10)
+            resp = requests.put(f"http://s3c-udm:8080/subscribers/{imsi}/ims-subscription", json=request.data, timeout=10)
             return Response(resp.json(), status=resp.status_code)
         except requests.RequestException as e:
             return Response({"error": f"UDM service unavailable: {e}"}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
@@ -321,7 +321,7 @@ class APNProfileListView(APIView):
     def get(self, request, imsi):
         import requests
         try:
-            resp = requests.get(f"http://custom-udm:8080/subscribers/{imsi}/apn-profiles", timeout=10)
+            resp = requests.get(f"http://s3c-udm:8080/subscribers/{imsi}/apn-profiles", timeout=10)
             return Response(resp.json(), status=resp.status_code)
         except requests.RequestException as e:
             return Response({"error": f"UDM service unavailable: {e}"}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
@@ -329,7 +329,7 @@ class APNProfileListView(APIView):
     def post(self, request, imsi):
         import requests
         try:
-            resp = requests.post(f"http://custom-udm:8080/subscribers/{imsi}/apn-profiles", json=request.data, timeout=10)
+            resp = requests.post(f"http://s3c-udm:8080/subscribers/{imsi}/apn-profiles", json=request.data, timeout=10)
             return Response(resp.json(), status=resp.status_code)
         except requests.RequestException as e:
             return Response({"error": f"UDM service unavailable: {e}"}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
@@ -339,7 +339,7 @@ class APNProfileDetailView(APIView):
     def put(self, request, imsi, apn):
         import requests
         try:
-            resp = requests.put(f"http://custom-udm:8080/subscribers/{imsi}/apn-profiles/{apn}", json=request.data, timeout=10)
+            resp = requests.put(f"http://s3c-udm:8080/subscribers/{imsi}/apn-profiles/{apn}", json=request.data, timeout=10)
             return Response(resp.json(), status=resp.status_code)
         except requests.RequestException as e:
             return Response({"error": f"UDM service unavailable: {e}"}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
@@ -347,7 +347,7 @@ class APNProfileDetailView(APIView):
     def delete(self, request, imsi, apn):
         import requests
         try:
-            resp = requests.delete(f"http://custom-udm:8080/subscribers/{imsi}/apn-profiles/{apn}", timeout=10)
+            resp = requests.delete(f"http://s3c-udm:8080/subscribers/{imsi}/apn-profiles/{apn}", timeout=10)
             return Response(resp.json(), status=resp.status_code)
         except requests.RequestException as e:
             return Response({"error": f"UDM service unavailable: {e}"}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
@@ -360,7 +360,7 @@ class SupplementaryServiceListView(APIView):
     def get(self, request, imsi):
         import requests
         try:
-            resp = requests.get(f"http://custom-udm:8080/subscribers/{imsi}/supplementary-services", timeout=10)
+            resp = requests.get(f"http://s3c-udm:8080/subscribers/{imsi}/supplementary-services", timeout=10)
             return Response(resp.json(), status=resp.status_code)
         except requests.RequestException as e:
             return Response({"error": f"UDM service unavailable: {e}"}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
@@ -368,7 +368,7 @@ class SupplementaryServiceListView(APIView):
     def post(self, request, imsi):
         import requests
         try:
-            resp = requests.post(f"http://custom-udm:8080/subscribers/{imsi}/supplementary-services", json=request.data, timeout=10)
+            resp = requests.post(f"http://s3c-udm:8080/subscribers/{imsi}/supplementary-services", json=request.data, timeout=10)
             return Response(resp.json(), status=resp.status_code)
         except requests.RequestException as e:
             return Response({"error": f"UDM service unavailable: {e}"}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
@@ -378,7 +378,7 @@ class SupplementaryServiceDetailView(APIView):
     def put(self, request, imsi, service_code):
         import requests
         try:
-            resp = requests.put(f"http://custom-udm:8080/subscribers/{imsi}/supplementary-services/{service_code}", json=request.data, timeout=10)
+            resp = requests.put(f"http://s3c-udm:8080/subscribers/{imsi}/supplementary-services/{service_code}", json=request.data, timeout=10)
             return Response(resp.json(), status=resp.status_code)
         except requests.RequestException as e:
             return Response({"error": f"UDM service unavailable: {e}"}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
@@ -386,7 +386,7 @@ class SupplementaryServiceDetailView(APIView):
     def delete(self, request, imsi, service_code):
         import requests
         try:
-            resp = requests.delete(f"http://custom-udm:8080/subscribers/{imsi}/supplementary-services/{service_code}", timeout=10)
+            resp = requests.delete(f"http://s3c-udm:8080/subscribers/{imsi}/supplementary-services/{service_code}", timeout=10)
             return Response(resp.json(), status=resp.status_code)
         except requests.RequestException as e:
             return Response({"error": f"UDM service unavailable: {e}"}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
@@ -399,7 +399,7 @@ class RoamingProfileListView(APIView):
     def get(self, request, imsi):
         import requests
         try:
-            resp = requests.get(f"http://custom-udm:8080/subscribers/{imsi}/roaming-profiles", timeout=10)
+            resp = requests.get(f"http://s3c-udm:8080/subscribers/{imsi}/roaming-profiles", timeout=10)
             return Response(resp.json(), status=resp.status_code)
         except requests.RequestException as e:
             return Response({"error": f"UDM service unavailable: {e}"}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
@@ -407,7 +407,7 @@ class RoamingProfileListView(APIView):
     def post(self, request, imsi):
         import requests
         try:
-            resp = requests.post(f"http://custom-udm:8080/subscribers/{imsi}/roaming-profiles", json=request.data, timeout=10)
+            resp = requests.post(f"http://s3c-udm:8080/subscribers/{imsi}/roaming-profiles", json=request.data, timeout=10)
             return Response(resp.json(), status=resp.status_code)
         except requests.RequestException as e:
             return Response({"error": f"UDM service unavailable: {e}"}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
@@ -417,7 +417,7 @@ class RoamingProfileDetailView(APIView):
     def put(self, request, imsi, visited_plmn):
         import requests
         try:
-            resp = requests.put(f"http://custom-udm:8080/subscribers/{imsi}/roaming-profiles/{visited_plmn}", json=request.data, timeout=10)
+            resp = requests.put(f"http://s3c-udm:8080/subscribers/{imsi}/roaming-profiles/{visited_plmn}", json=request.data, timeout=10)
             return Response(resp.json(), status=resp.status_code)
         except requests.RequestException as e:
             return Response({"error": f"UDM service unavailable: {e}"}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
@@ -425,7 +425,7 @@ class RoamingProfileDetailView(APIView):
     def delete(self, request, imsi, visited_plmn):
         import requests
         try:
-            resp = requests.delete(f"http://custom-udm:8080/subscribers/{imsi}/roaming-profiles/{visited_plmn}", timeout=10)
+            resp = requests.delete(f"http://s3c-udm:8080/subscribers/{imsi}/roaming-profiles/{visited_plmn}", timeout=10)
             return Response(resp.json(), status=resp.status_code)
         except requests.RequestException as e:
             return Response({"error": f"UDM service unavailable: {e}"}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
@@ -438,7 +438,7 @@ class USSDRouteListView(APIView):
     def get(self, request):
         import requests
         try:
-            resp = requests.get("http://custom-udm:8080/ussd-routes", timeout=10)
+            resp = requests.get("http://s3c-udm:8080/ussd-routes", timeout=10)
             return Response(resp.json(), status=resp.status_code)
         except requests.RequestException as e:
             return Response({"error": f"UDM service unavailable: {e}"}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
@@ -446,7 +446,7 @@ class USSDRouteListView(APIView):
     def post(self, request):
         import requests
         try:
-            resp = requests.post("http://custom-udm:8080/ussd-routes", json=request.data, timeout=10)
+            resp = requests.post("http://s3c-udm:8080/ussd-routes", json=request.data, timeout=10)
             return Response(resp.json(), status=resp.status_code)
         except requests.RequestException as e:
             return Response({"error": f"UDM service unavailable: {e}"}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
@@ -459,7 +459,7 @@ class CamelServiceProfileListView(APIView):
     def get(self, request, imsi):
         import requests
         try:
-            resp = requests.get(f"http://custom-udm:8080/subscribers/{imsi}/camel-profiles", timeout=10)
+            resp = requests.get(f"http://s3c-udm:8080/subscribers/{imsi}/camel-profiles", timeout=10)
             return Response(resp.json(), status=resp.status_code)
         except requests.RequestException as e:
             return Response({"error": f"UDM service unavailable: {e}"}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
@@ -467,7 +467,7 @@ class CamelServiceProfileListView(APIView):
     def post(self, request, imsi):
         import requests
         try:
-            resp = requests.post(f"http://custom-udm:8080/subscribers/{imsi}/camel-profiles", json=request.data, timeout=10)
+            resp = requests.post(f"http://s3c-udm:8080/subscribers/{imsi}/camel-profiles", json=request.data, timeout=10)
             return Response(resp.json(), status=resp.status_code)
         except requests.RequestException as e:
             return Response({"error": f"UDM service unavailable: {e}"}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
@@ -485,7 +485,7 @@ class NetworkNodeListView(APIView):
                 params["node_type"] = request.GET.get("node_type")
             if request.GET.get("plmn_id"):
                 params["plmn_id"] = request.GET.get("plmn_id")
-            resp = requests.get("http://custom-udm:8080/network-nodes", params=params, timeout=10)
+            resp = requests.get("http://s3c-udm:8080/network-nodes", params=params, timeout=10)
             return Response(resp.json(), status=resp.status_code)
         except requests.RequestException as e:
             return Response({"error": f"UDM service unavailable: {e}"}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
@@ -493,7 +493,7 @@ class NetworkNodeListView(APIView):
     def post(self, request):
         import requests
         try:
-            resp = requests.post("http://custom-udm:8080/network-nodes", json=request.data, timeout=10)
+            resp = requests.post("http://s3c-udm:8080/network-nodes", json=request.data, timeout=10)
             return Response(resp.json(), status=resp.status_code)
         except requests.RequestException as e:
             return Response({"error": f"UDM service unavailable: {e}"}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
@@ -524,7 +524,7 @@ class BatchUploadView(APIView):
 
         import requests
         try:
-            udm_url = "http://custom-udm:8080/subscribers/batch"
+            udm_url = "http://s3c-udm:8080/subscribers/batch"
             files = {'file': (file_obj.name, file_obj.read(), file_obj.content_type)}
             data = {
                 'batch_id': request.data.get('batch_id', ''),
@@ -545,7 +545,7 @@ class BatchStatusView(APIView):
     def get(self, request, batch_id):
         import requests
         try:
-            resp = requests.get(f"http://custom-udm:8080/batches/{batch_id}", timeout=10)
+            resp = requests.get(f"http://s3c-udm:8080/batches/{batch_id}", timeout=10)
             return Response(resp.json(), status=resp.status_code)
         except requests.RequestException as e:
             return Response({"error": f"UDM service unavailable: {e}"}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
@@ -558,7 +558,7 @@ class IMSIRangeListView(APIView):
     def get(self, request):
         import requests
         try:
-            resp = requests.get("http://custom-udm:8080/imsi-ranges/", timeout=10)
+            resp = requests.get("http://s3c-udm:8080/imsi-ranges/", timeout=10)
             return Response(resp.json(), status=resp.status_code)
         except requests.RequestException as e:
             return Response({"error": f"UDM service unavailable: {e}"}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
@@ -566,7 +566,7 @@ class IMSIRangeListView(APIView):
     def post(self, request):
         import requests
         try:
-            resp = requests.post("http://custom-udm:8080/imsi-ranges/", json=request.data, timeout=10)
+            resp = requests.post("http://s3c-udm:8080/imsi-ranges/", json=request.data, timeout=10)
             return Response(resp.json(), status=resp.status_code)
         except requests.RequestException as e:
             return Response({"error": f"UDM service unavailable: {e}"}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
@@ -576,7 +576,7 @@ class IMSIAllocateView(APIView):
     def post(self, request):
         import requests
         try:
-            resp = requests.post("http://custom-udm:8080/imsi-ranges/allocate", json=request.data, timeout=30)
+            resp = requests.post("http://s3c-udm:8080/imsi-ranges/allocate", json=request.data, timeout=30)
             return Response(resp.json(), status=resp.status_code)
         except requests.RequestException as e:
             return Response({"error": f"UDM service unavailable: {e}"}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
@@ -592,7 +592,7 @@ class NudmAMDataView(APIView):
             params = {}
             if request.GET.get("supported_features"):
                 params["supported_features"] = request.GET.get("supported_features")
-            resp = requests.get(f"http://custom-udm:8080/nudm-sdm/v2/{imsi}/am-data", params=params, timeout=10)
+            resp = requests.get(f"http://s3c-udm:8080/nudm-sdm/v2/{imsi}/am-data", params=params, timeout=10)
             return Response(resp.json(), status=resp.status_code)
         except requests.RequestException as e:
             return Response({"error": f"UDM service unavailable: {e}"}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
@@ -605,7 +605,7 @@ class NudmSmfSelectDataView(APIView):
             params = {}
             if request.GET.get("supported_features"):
                 params["supported_features"] = request.GET.get("supported_features")
-            resp = requests.get(f"http://custom-udm:8080/nudm-sdm/v2/{imsi}/smf-select-data", params=params, timeout=10)
+            resp = requests.get(f"http://s3c-udm:8080/nudm-sdm/v2/{imsi}/smf-select-data", params=params, timeout=10)
             return Response(resp.json(), status=resp.status_code)
         except requests.RequestException as e:
             return Response({"error": f"UDM service unavailable: {e}"}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
@@ -618,7 +618,7 @@ class NudmUeCmDataView(APIView):
             params = {}
             if request.GET.get("supported_features"):
                 params["supported_features"] = request.GET.get("supported_features")
-            resp = requests.get(f"http://custom-udm:8080/nudm-sdm/v2/{imsi}/ue-cm-data", params=params, timeout=10)
+            resp = requests.get(f"http://s3c-udm:8080/nudm-sdm/v2/{imsi}/ue-cm-data", params=params, timeout=10)
             return Response(resp.json(), status=resp.status_code)
         except requests.RequestException as e:
             return Response({"error": f"UDM service unavailable: {e}"}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
@@ -633,7 +633,7 @@ class NudmSmDataView(APIView):
                 params["supported_features"] = request.GET.get("supported_features")
             if request.GET.get("dnn"):
                 params["dnn"] = request.GET.get("dnn")
-            resp = requests.get(f"http://custom-udm:8080/nudm-sdm/v2/{imsi}/sm-data", params=params, timeout=10)
+            resp = requests.get(f"http://s3c-udm:8080/nudm-sdm/v2/{imsi}/sm-data", params=params, timeout=10)
             return Response(resp.json(), status=resp.status_code)
         except requests.RequestException as e:
             return Response({"error": f"UDM service unavailable: {e}"}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
@@ -646,7 +646,7 @@ class NudmTraceDataView(APIView):
             params = {}
             if request.GET.get("supported_features"):
                 params["supported_features"] = request.GET.get("supported_features")
-            resp = requests.get(f"http://custom-udm:8080/nudm-sdm/v2/{imsi}/trace-data", params=params, timeout=10)
+            resp = requests.get(f"http://s3c-udm:8080/nudm-sdm/v2/{imsi}/trace-data", params=params, timeout=10)
             return Response(resp.json(), status=resp.status_code)
         except requests.RequestException as e:
             return Response({"error": f"UDM service unavailable: {e}"}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
@@ -659,7 +659,7 @@ class NudmSmsDataView(APIView):
             params = {}
             if request.GET.get("supported_features"):
                 params["supported_features"] = request.GET.get("supported_features")
-            resp = requests.get(f"http://custom-udm:8080/nudm-sdm/v2/{imsi}/sms-data", params=params, timeout=10)
+            resp = requests.get(f"http://s3c-udm:8080/nudm-sdm/v2/{imsi}/sms-data", params=params, timeout=10)
             return Response(resp.json(), status=resp.status_code)
         except requests.RequestException as e:
             return Response({"error": f"UDM service unavailable: {e}"}, status=status.HTTP_503_SERVICE_UNAVAILABLE)

@@ -8,14 +8,14 @@ smf:
     cert_file: "/app/certs/smf.crt"
     key_file: "/app/certs/smf.key"
   nrf:
-    endpoint: "http://custom-nrf:8000"
+    endpoint: "http://s3c-nrf:8000"
     registration_interval: 30
   udm:
-    endpoint: "http://custom-udm:8080"
+    endpoint: "http://s3c-udm:8080"
   chf:
     endpoint: "http://chf:8080"
   pcf:
-    endpoint: "http://custom-pcf:7777"
+    endpoint: "http://s3c-pcf:7777"
   upf:
     selection:
       strategy: "topology"  # topology, load, static

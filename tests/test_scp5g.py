@@ -120,7 +120,7 @@ class SCP5GProxyTests(unittest.TestCase):
     def test_health_is_local(self):
         resp, data = self._call("GET", "/health")
         self.assertEqual(resp.status, 200)
-        self.assertEqual(json.loads(data)["service"], "scp5g")
+        self.assertEqual(json.loads(data)["service"], "s3c-scp")
 
     def test_prefix_routing_forwards_path_query_and_headers(self):
         resp, data = self._call(
@@ -192,12 +192,12 @@ class ResolveTargetTests(unittest.TestCase):
         targets = {}
         nrf = scp5g.NRFClient("http://127.0.0.1:1")
         nrf._get = lambda path: {"nfInstanceId": "smf-2", "nfType": "SMF", "nfStatus": "REGISTERED"}
-        base_urls = {"SMF": "http://custom-smf:7777"}
+        base_urls = {"SMF": "http://s3c-smf:7777"}
         prefix_map = {}
         base, label = scp5g.resolve_target(
             "/anything/v1/x", "smf-2", routes, targets, nrf, base_urls, prefix_map
         )
-        self.assertEqual(base, "http://custom-smf:7777")
+        self.assertEqual(base, "http://s3c-smf:7777")
         self.assertEqual(label, "nf:smf-2(SMF)")
 
     def test_prefix_routing_via_nrf_discovery(self):
@@ -206,12 +206,12 @@ class ResolveTargetTests(unittest.TestCase):
         nrf = scp5g.NRFClient("http://127.0.0.1:1")
         nrf.discover = lambda nf_type, service_names=None: ["smf-a", "smf-b"]
         nrf.next_instance = lambda nf_type, service_names=None: "smf-a"
-        base_urls = {"SMF": "http://custom-smf:7777"}
+        base_urls = {"SMF": "http://s3c-smf:7777"}
         prefix_map = {"nsmf-pdusession": "SMF"}
         base, label = scp5g.resolve_target(
             "/nsmf-pdusession/v1/sm-contexts", None, routes, targets, nrf, base_urls, prefix_map
         )
-        self.assertEqual(base, "http://custom-smf:7777")
+        self.assertEqual(base, "http://s3c-smf:7777")
         self.assertEqual(label, "nrf:SMF:smf-a")
 
     def test_unroutable_without_nrf(self):
@@ -452,7 +452,7 @@ class ObservabilityTests(unittest.TestCase):
         resp, data = self._call("GET", "/status")
         self.assertEqual(resp.status, 200)
         payload = json.loads(data)
-        self.assertEqual(payload["service"], "scp5g")
+        self.assertEqual(payload["service"], "s3c-scp")
         self.assertIn("namf-comm", payload["routes"])
         self.assertIsNone(payload["nrf"])
         self.assertEqual(payload["oauth2"], {"enabled": False})
@@ -476,7 +476,7 @@ def _mint_jwt(claims, secret="test-secret", alg="HS256"):
 def _valid_claims(**overrides):
     claims = {
         "sub": "smf-instance-1",
-        "iss": "custom-nrf",
+        "iss": "s3c-nrf",
         "aud": "AMF",
         "exp": int(time.time()) + 300,
     }
@@ -487,7 +487,7 @@ def _valid_claims(**overrides):
 class OAuth2ValidatorTests(unittest.TestCase):
     def setUp(self):
         self.validator = scp5g.OAuth2Validator(
-            "test-secret", audience="AMF", issuer="custom-nrf"
+            "test-secret", audience="AMF", issuer="s3c-nrf"
         )
 
     def test_valid_token_returns_claims(self):
@@ -548,7 +548,7 @@ class OAuth2ProxyTests(unittest.TestCase):
         self.upstream = StubUpstream("amf").__enter__()
         self.addCleanup(self.upstream.server.shutdown)
         self.validator = scp5g.OAuth2Validator(
-            "test-secret", audience="AMF", issuer="custom-nrf"
+            "test-secret", audience="AMF", issuer="s3c-nrf"
         )
         self.server = scp5g.make_server(
             "127.0.0.1", 0,
@@ -1067,10 +1067,10 @@ class AusfViaScpTests(unittest.TestCase):
 
     def test_default_routes_cover_all_in_tree_prefixes(self):
         self.assertEqual(
-            scp5g.DEFAULT_ROUTES["nudm-ueid"], "http://custom-udm:8080"
+            scp5g.DEFAULT_ROUTES["nudm-ueid"], "http://s3c-udm:8080"
         )
         self.assertEqual(
-            scp5g.DEFAULT_ROUTES["namf-loc"], "http://custom-amf:8001"
+            scp5g.DEFAULT_ROUTES["namf-loc"], "http://s3c-amf:8001"
         )
         self.assertEqual(
             scp5g.DEFAULT_PREFIX_TO_NF_TYPE["nudm-ueid"], "UDM"
@@ -1080,7 +1080,7 @@ class AusfViaScpTests(unittest.TestCase):
         )
         self.assertEqual(
             scp5g.DEFAULT_ROUTES["npcf-smpolicycontrol"],
-            "http://custom-pcf:7777",
+            "http://s3c-pcf:7777",
         )
         self.assertEqual(
             scp5g.DEFAULT_PREFIX_TO_NF_TYPE["npcf-smpolicycontrol"], "PCF"
@@ -1088,7 +1088,7 @@ class AusfViaScpTests(unittest.TestCase):
         # SMF startup seed of static-IP reservations (Problem 39):
         # GET /subscribers/static-ips via an SCP-addressed SMF.
         self.assertEqual(
-            scp5g.DEFAULT_ROUTES["subscribers"], "http://custom-udm:8080"
+            scp5g.DEFAULT_ROUTES["subscribers"], "http://s3c-udm:8080"
         )
         self.assertEqual(
             scp5g.DEFAULT_PREFIX_TO_NF_TYPE["subscribers"], "UDM"

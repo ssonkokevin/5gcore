@@ -66,7 +66,7 @@ class UPFPFCPIntegrationTests(unittest.TestCase):
         with patch.dict(
             os.environ,
             {
-                "N4_SMF_UPF_ADDR": "custom-upf",
+                "N4_SMF_UPF_ADDR": "s3c-upf",
                 "PFCP_PORT": "8805",
                 "N3_UPF_ADDR": "192.0.2.21",
             },
@@ -74,7 +74,7 @@ class UPFPFCPIntegrationTests(unittest.TestCase):
             selector = UPFSelector(str(topology))
 
         selected = selector.select_upf("internet", {})
-        self.assertEqual(selected["ipv4"], "custom-upf")
+        self.assertEqual(selected["ipv4"], "s3c-upf")
         self.assertEqual(selected["n3_ipv4"], "192.0.2.21")
         self.assertEqual(selected["n4_port"], 8805)
         self.assertEqual(len(selector.topology["upfs"]), 1)

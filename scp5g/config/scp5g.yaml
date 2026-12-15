@@ -1,8 +1,8 @@
 scp5g:
   port: 8080
   # Env overrides (merged over the built-in defaults in scp5g_server.py):
-  #   SCP5G_ROUTES={"namf-comm":"http://custom-amf:8001"}
-  #   SCP5G_NF_TARGETS={"amf-instance":"http://custom-amf:8001"}
+  #   SCP5G_ROUTES={"namf-comm":"http://s3c-amf:8001"}
+  #   SCP5G_NF_TARGETS={"amf-instance":"http://s3c-amf:8001"}
   #   SCP5G_FAILURE_THRESHOLD=3   (consecutive failures before ejection)
   #   SCP5G_EJECT_SECONDS=30      (outlier ejection duration)
   #   SCP5G_OAUTH2_ENABLED=false  (true = require HS256 bearer JWT)
@@ -17,11 +17,11 @@ scp5g:
   #   SCP5G_TLS_CA=               (client-cert CA; unset = plain TLS)
   #   SCP5G_UPSTREAM_TLS_CA= / _CERT= / _KEY= (https producer client ctx)
   routes:
-    namf-comm: "http://custom-amf:8001"
-    nsmf-pdusession: "http://custom-smf:7777"
-    nnrf-nfm: "http://custom-nrf:8000"
-    nnrf-disc: "http://custom-nrf:8000"
-    nausf-auth: "http://custom-ausf:8085"
-    nudm-sdm: "http://custom-udm:8080"
-    npcf-policyauthorization: "http://custom-pcf:7777"
+    namf-comm: "http://s3c-amf:8001"
+    nsmf-pdusession: "http://s3c-smf:7777"
+    nnrf-nfm: "http://s3c-nrf:8000"
+    nnrf-disc: "http://s3c-nrf:8000"
+    nausf-auth: "http://s3c-ausf:8085"
+    nudm-sdm: "http://s3c-udm:8080"
+    npcf-policyauthorization: "http://s3c-pcf:7777"
   log_level: "info"

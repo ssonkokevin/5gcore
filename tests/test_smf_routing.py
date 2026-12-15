@@ -114,10 +114,10 @@ class SegmentRouteTests(unittest.TestCase):
 class EndpointUrlTests(unittest.TestCase):
     def test_env_wins_over_config(self):
         config = {"udm": {"endpoint": "http://udm:8080"}}
-        with mock.patch.dict(os.environ, {"UDM_ADDR": "custom-udm", "UDM_PORT": "8080"}):
+        with mock.patch.dict(os.environ, {"UDM_ADDR": "s3c-udm", "UDM_PORT": "8080"}):
             self.assertEqual(
-                _endpoint_url(config, "udm", "UDM_ADDR", "UDM_PORT", "custom-udm", 8080),
-                "http://custom-udm:8080",
+                _endpoint_url(config, "udm", "UDM_ADDR", "UDM_PORT", "s3c-udm", 8080),
+                "http://s3c-udm:8080",
             )
 
     def test_config_used_without_env(self):
@@ -125,7 +125,7 @@ class EndpointUrlTests(unittest.TestCase):
         env = {k: v for k, v in os.environ.items() if not k.startswith(("PCF_ADDR", "PCF_PORT"))}
         with mock.patch.dict(os.environ, env, clear=True):
             self.assertEqual(
-                _endpoint_url(config, "pcf", "PCF_ADDR", "PCF_PORT", "custom-pcf", 7777),
+                _endpoint_url(config, "pcf", "PCF_ADDR", "PCF_PORT", "s3c-pcf", 7777),
                 "http://pcf:7777",
             )
 
@@ -133,8 +133,8 @@ class EndpointUrlTests(unittest.TestCase):
         env = {k: v for k, v in os.environ.items() if not k.startswith(("UDM_ADDR", "UDM_PORT"))}
         with mock.patch.dict(os.environ, env, clear=True):
             self.assertEqual(
-                _endpoint_url({}, "udm", "UDM_ADDR", "UDM_PORT", "custom-udm", 8080),
-                "http://custom-udm:8080",
+                _endpoint_url({}, "udm", "UDM_ADDR", "UDM_PORT", "s3c-udm", 8080),
+                "http://s3c-udm:8080",
             )
 
 
@@ -344,7 +344,7 @@ class SMFSubscriptionDataTests(unittest.TestCase):
             return SimpleNamespace(status_code=200, json=lambda: self.UDM_PAYLOAD)
 
         fake_requests = SimpleNamespace(get=fake_get)
-        env = {"UDM_ADDR": "custom-udm", "UDM_PORT": "8080"}
+        env = {"UDM_ADDR": "s3c-udm", "UDM_PORT": "8080"}
         with mock.patch.dict(os.environ, env), \
                 mock.patch.object(smf_module, "requests", fake_requests):
             data = self._engine()._get_subscription_data(
@@ -358,7 +358,7 @@ class SMFSubscriptionDataTests(unittest.TestCase):
 
 
 class SMFNRFRegistrationTests(unittest.TestCase):
-    """NRF registration endpoint: NRF_ADDR/NRF_PORT env wins (custom-nrf)."""
+    """NRF registration endpoint: NRF_ADDR/NRF_PORT env wins (s3c-nrf)."""
 
     def _engine(self, config):
         engine = object.__new__(SMFEngine)
@@ -380,20 +380,20 @@ class SMFNRFRegistrationTests(unittest.TestCase):
 
     def test_env_endpoint_wins_over_stale_config_endpoint(self):
         engine = self._engine({"nrf": {"endpoint": "http://nrf:8080"}})
-        url = self._register_url(engine, {"NRF_ADDR": "custom-nrf", "NRF_PORT": "8000"})
+        url = self._register_url(engine, {"NRF_ADDR": "s3c-nrf", "NRF_PORT": "8000"})
         self.assertEqual(
-            url, "http://custom-nrf:8000/nnrf-nfm/v1/nf-instances/smf-instance"
+            url, "http://s3c-nrf:8000/nnrf-nfm/v1/nf-instances/smf-instance"
         )
 
     def test_default_endpoint_is_custom_nrf(self):
         url = self._register_url(self._engine({}), {})
         self.assertEqual(
-            url, "http://custom-nrf:8000/nnrf-nfm/v1/nf-instances/smf-instance"
+            url, "http://s3c-nrf:8000/nnrf-nfm/v1/nf-instances/smf-instance"
         )
 
     def test_smf_yaml_points_at_custom_nrf(self):
         text = (ROOT / "smf" / "config" / "smf.yaml").read_text(encoding="utf-8")
-        self.assertIn('endpoint: "http://custom-nrf:8000"', text)
+        self.assertIn('endpoint: "http://s3c-nrf:8000"', text)
         self.assertNotIn("http://nrf:8080", text)
 
 

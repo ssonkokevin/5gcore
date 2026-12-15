@@ -62,13 +62,13 @@ Docker bridge "core-net": 172.30.0.0/16, gateway 172.30.0.1
   (gateway IP matters: the gNB advertises it as its GTP address)
 
 Key containers (host publish in brackets):
-  core-custom-amf   172.30.0.x   [127.0.0.1:8001 API, 38412/SCTP N2]
-  core-custom-smf   172.30.0.4   [127.0.0.1:8002 -> 7777 SBI]
-  core-custom-upf   172.30.0.30  STATIC IP (see bug #13) [8805 PFCP, 42050 mgmt]
-  core-custom-udm   [127.0.0.1:8007 -> 8080]
-  core-custom-ausf, core-custom-udr, core-custom-lmf, core-nrf-custom,
+  s3c-amf   172.30.0.x   [127.0.0.1:8001 API, 38412/SCTP N2]
+  s3c-smf   172.30.0.4   [127.0.0.1:8002 -> 7777 SBI]
+  s3c-upf   172.30.0.30  STATIC IP (see bug #13) [8805 PFCP, 42050 mgmt]
+  s3c-udm   [127.0.0.1:8007 -> 8080]
+  s3c-ausf, s3c-udr, s3c-lmf, s3c-nrf,
   core-db (MySQL), core-hssdb (MySQL), core-redis
-  core-custom-pcf   DEFINED but not started yet (see section 8)
+  s3c-pcf   DEFINED but not started yet (see section 8)
 
 Lab subscriber (test SIM identity):
   PLMN (network ID): MCC 001 / MNC 010 everywhere
@@ -185,7 +185,7 @@ BUT traffic still could not flow. A read-only assessment found why:
       per-UE GTP context and rejected session setup ("UE context with
       ID[1] not found").
   F4. SMF looked for UDM/PCF at hostnames "udm"/"pcf" that don't exist
-      in compose (real names: custom-udm/custom-pcf); also used the
+      in compose (real names: s3c-udm/s3c-pcf); also used the
       old /v1/ UDM path while our UDM implements /v2/.
   F5. UE container lacked /dev/net/tun (TUN allocation failure).
   F6. UDP 2152 conflict: compose published 127.0.0.1:2152 on the host;
@@ -201,10 +201,10 @@ BUT traffic still could not flow. A read-only assessment found why:
   * /retrieve no longer returns HTTP 200 when the lookup fails.
   * GET returns the actual context summary instead of placeholders.
   * UDM/PCF endpoints resolved from environment (UDM_ADDR/UDM_PORT,
-    PCF_ADDR/PCF_PORT on custom-smf), defaulting to
-    custom-udm:8080 / custom-pcf:7777; smf.yaml corrected to match.
+    PCF_ADDR/PCF_PORT on s3c-smf), defaulting to
+    s3c-udm:8080 / s3c-pcf:7777; smf.yaml corrected to match.
   * SDM path changed to /nudm-sdm/v2/{imsi}/sm-data; PCF notification
-    URI host set to custom-smf. Fallbacks now log clearly.
+    URI host set to s3c-smf. Fallbacks now log clearly.
   * 25 new HTTP-level tests (tests/test_smf_routing.py).
 
 -- Fix 8: InitialContextSetup + honest "active" (commit 3e55230) --------
@@ -229,12 +229,12 @@ New module upf/src/gtpu_forward.py consults the live PFCP tables:
   * Echo requests answered. Deleting the PFCP session stops
     forwarding immediately (lookups hit the live table).
   * QER rate enforcement intentionally NOT implemented (lab).
-  * Compose: custom-upf gained NET_ADMIN + /dev/net/tun; the host
+  * Compose: s3c-upf gained NET_ADMIN + /dev/net/tun; the host
     127.0.0.1:2152 publish was REMOVED (fixes the bind conflict).
   * 12 new forwarding tests (tests/test_upf_forwarding.py).
 
 -- Fix 10: startup crashes found during VM bring-up (031579e) -----------
-Symptom: core-custom-upf crash-looped (Restarting (1)).
+Symptom: s3c-upf crash-looped (Restarting (1)).
 Cause: ensure_network() ran `sysctl`, which does not exist in the
 slim image -> FileNotFoundError killed the process.
 Fix: all setup commands are best-effort (warn, never crash);
@@ -286,7 +286,7 @@ Two benign residuals seen in the verified run:
      (3) Data: tbl_5g_subscription / tbl_apn_profile rows for this
          IMSI must exist. Provision via UDM REST (see section 7).
   b) PCF: service defined but never started on the VM (DNS fail for
-     custom-pcf). PCF implements POST /npcf-smpolicycontrol/v1/
+     s3c-pcf). PCF implements POST /npcf-smpolicycontrol/v1/
      sm-policies already — just start the container (section 7).
 
 
@@ -340,7 +340,7 @@ On the VM (user runs these; this dev host has no VM SSH access):
 
   cd /opt/net/5gcore
   git pull --ff-only
-  docker compose up -d --force-recreate custom-upf custom-smf custom-amf custom-pcf
+  docker compose up -d --force-recreate s3c-upf s3c-smf s3c-amf s3c-pcf
 
 Provision UDM subscription data for the lab SIM (host port 8007):
   curl -s http://127.0.0.1:8007/subscribers/001010000000191
@@ -374,9 +374,9 @@ Radio side (config dir /opt/net/free5gc-compose/config):
   docker exec ueransim-ue ping -c 3 8.8.8.8    # expect 3/3 replies
 
 Logs (one container per command — docker logs fails with 2 names):
-  docker logs --tail=100 core-custom-amf
-  docker logs --tail=100 core-custom-smf
-  docker logs --tail=100 core-custom-upf
+  docker logs --tail=100 s3c-amf
+  docker logs --tail=100 s3c-smf
+  docker logs --tail=100 s3c-upf
   docker logs --tail=100 ueransim-gnb
   docker logs --tail=100 ueransim-ue
 
@@ -384,7 +384,7 @@ Healthy log lines to look for:
   AMF: "fully registered", "received InitialContextSetupResponse",
        "PDU session PSI 1 active"
   SMF: "PFCP Session Modification successful", POST .../modify 200,
-       NO "UDM sm-data lookup ... 404", NO "Failed to resolve 'custom-pcf'"
+       NO "UDM sm-data lookup ... 404", NO "Failed to resolve 's3c-pcf'"
   UE:  "PDU Session establishment is successful", TUN up
 
 
@@ -394,10 +394,10 @@ Healthy log lines to look for:
   "SCTP association shutdown" ~10s        -> socket timeout regression
   "host udm/pcf did not resolve"          -> wrong names; use custom-*
   "UDM sm-data ... HTTP 404"              -> prefix format or missing rows
-  "Failed to resolve 'custom-pcf'"        -> PCF container not started
+  "Failed to resolve 's3c-pcf'"        -> PCF container not started
   "TUN allocation failure" (UE)           -> add --device + NET_ADMIN
   "Socket bind failed: 2152" (gNB)        -> something publishes 2152 on host
-  UPF container Restarting (1)            -> docker logs core-custom-upf
+  UPF container Restarting (1)            -> docker logs s3c-upf
   "-P requires a chain and a policy"      -> "-POSTROUTING" one-token bug
   Ping out, no replies                    -> check MASQUERADE rule + DL FAR
                                              (outer header = gNB gateway IP)
@@ -465,10 +465,10 @@ Documentation trail (this repo):
   20ca987            unwrap UL NAS Transport; outer EPD always 5GMM
   3e614a9            accept SM EPD 0x2E; SCTP socket no-timeout
   0a124fc            integrity-rate IE fixed Type-3 parsing
-  435ead9            SMF segment routing + custom-udm/custom-pcf + /v2/
+  435ead9            SMF segment routing + s3c-udm/s3c-pcf + /v2/
   3e55230            InitialContextSetup (p14); active only after modify
   e13552e            UPF GTP-U forwarding (TUN/NAT); drop 2152 publish
-  d0b9173            /dev/net/tun device to custom-upf
+  d0b9173            /dev/net/tun device to s3c-upf
   031579e            tolerate missing sysctl at UPF startup
   f3f2b80            ip_forward sysctl, static UPF IP 172.30.0.30
   5aac98c            iptables "-A POSTROUTING" tokenisation fix

@@ -26,7 +26,7 @@ class NhssConfig:
     HSS_PORT = int(os.getenv("HSS_PORT", "8090"))
     HSS_BASE_URL = f"http://{HSS_HOST}:{HSS_PORT}"
     UDM_NF_INSTANCE_ID = os.getenv("UDM_NF_INSTANCE_ID", "udm-01")
-    UDM_CALLBACK_BASE = os.getenv("UDM_CALLBACK_BASE", "http://custom-udm:8080")
+    UDM_CALLBACK_BASE = os.getenv("UDM_CALLBACK_BASE", "http://s3c-udm:8080")
     AUTH_OPTION = os.getenv("AUTH_OPTION", "2")  # 1=HSS, 2=UDM, 3=split
 
 

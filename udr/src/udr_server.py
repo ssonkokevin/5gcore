@@ -56,7 +56,7 @@ except ImportError:
 logger = logging.getLogger("udr")
 
 PORT = int(os.getenv("UDR_PORT", "8006"))
-NRF_URL = f"http://{os.getenv('NRF_ADDR', 'custom-nrf')}:{os.getenv('NRF_PORT', '8000')}"
+NRF_URL = f"http://{os.getenv('NRF_ADDR', 's3c-nrf')}:{os.getenv('NRF_PORT', '8000')}"
 DB_CONFIG = {
     "host": os.getenv("DB_HOST", "hssdb"),
     "port": int(os.getenv("DB_PORT", "3306")),

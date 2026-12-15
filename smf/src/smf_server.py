@@ -1393,7 +1393,7 @@ class SMFEngine:
 
     def _register_with_nrf(self):
         nrf_endpoint = _endpoint_url(
-            self.config, "nrf", "NRF_ADDR", "NRF_PORT", "custom-nrf", 8000
+            self.config, "nrf", "NRF_ADDR", "NRF_PORT", "s3c-nrf", 8000
         )
         try:
             resp = requests.put(
@@ -1636,7 +1636,7 @@ class SMFEngine:
     def seed_ip_reservations(self) -> int:
         """Reserve every static IP in UDM so dynamic allocation can
         never hand out an address promised to a subscriber."""
-        udm_endpoint = _endpoint_url(self.config, "udm", "UDM_ADDR", "UDM_PORT", "custom-udm", 8080)
+        udm_endpoint = _endpoint_url(self.config, "udm", "UDM_ADDR", "UDM_PORT", "s3c-udm", 8080)
         try:
             resp = requests.get(f"{udm_endpoint}/subscribers/static-ips", timeout=5)
             if resp.status_code != 200:
@@ -1660,7 +1660,7 @@ class SMFEngine:
         return seeded
 
     def _get_subscription_data(self, supi: str, dnn: str, s_nssai: Dict) -> Optional[Dict]:
-        udm_endpoint = _endpoint_url(self.config, "udm", "UDM_ADDR", "UDM_PORT", "custom-udm", 8080)
+        udm_endpoint = _endpoint_url(self.config, "udm", "UDM_ADDR", "UDM_PORT", "s3c-udm", 8080)
         # The UDM SDM API is keyed by bare IMSI digits; the SUPI carries
         # an "imsi-" scheme prefix that would miss the database row.
         imsi = supi[len("imsi-"):] if supi.startswith("imsi-") else supi
@@ -1681,8 +1681,8 @@ class SMFEngine:
         return None
     
     def _create_pcf_policy(self, ctx: SmContext) -> Optional[Dict]:
-        pcf_endpoint = _endpoint_url(self.config, "pcf", "PCF_ADDR", "PCF_PORT", "custom-pcf", 7777)
-        smf_addr = os.getenv("SMF_ADDR", "custom-smf")
+        pcf_endpoint = _endpoint_url(self.config, "pcf", "PCF_ADDR", "PCF_PORT", "s3c-pcf", 7777)
+        smf_addr = os.getenv("SMF_ADDR", "s3c-smf")
         smf_port = os.getenv("SMF_PORT", "7777")
         try:
             resp = requests.post(
@@ -1860,7 +1860,7 @@ class SMFEngine:
         
         # Delete PCF policy
         if ctx.pcf_smpolicy_id:
-            pcf_endpoint = _endpoint_url(self.config, "pcf", "PCF_ADDR", "PCF_PORT", "custom-pcf", 7777)
+            pcf_endpoint = _endpoint_url(self.config, "pcf", "PCF_ADDR", "PCF_PORT", "s3c-pcf", 7777)
             try:
                 requests.delete(
                     f"{pcf_endpoint}/npcf-smpolicycontrol/v1/sm-policies/{ctx.pcf_smpolicy_id}",

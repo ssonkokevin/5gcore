@@ -39,9 +39,9 @@ logger = logging.getLogger("ausf")
 
 HOST = os.getenv("AUSF_HOST", "0.0.0.0")
 PORT = int(os.getenv("AUSF_PORT", "8085"))
-PUBLIC_HOST = os.getenv("AUSF_PUBLIC_HOST", "custom-ausf")
-NRF_URL = f"http://{os.getenv('NRF_ADDR', 'custom-nrf')}:{os.getenv('NRF_PORT', '8000')}"
-UDM_URL = f"http://{os.getenv('UDM_ADDR', 'custom-udm')}:{os.getenv('UDM_PORT', '8080')}"
+PUBLIC_HOST = os.getenv("AUSF_PUBLIC_HOST", "s3c-ausf")
+NRF_URL = f"http://{os.getenv('NRF_ADDR', 's3c-nrf')}:{os.getenv('NRF_PORT', '8000')}"
+UDM_URL = f"http://{os.getenv('UDM_ADDR', 's3c-udm')}:{os.getenv('UDM_PORT', '8080')}"
 AUTH_TIMEOUT = float(os.getenv("AUSF_UDM_TIMEOUT", "5"))
 AUTH_CONTEXT_TTL_SECONDS = 300
 MAX_AUTH_CONTEXTS = 2048

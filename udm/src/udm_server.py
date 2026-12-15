@@ -127,7 +127,7 @@ def serving_network_name() -> str:
 
 # Authentication subscriptions and SQN live behind the UDR (TS 29.504).
 UDR_URL = os.getenv("UDR_URL") or (
-    f"http://{os.getenv('UDR_ADDR', 'custom-udr')}:{os.getenv('UDR_PORT', '8006')}"
+    f"http://{os.getenv('UDR_ADDR', 's3c-udr')}:{os.getenv('UDR_PORT', '8006')}"
 )
 udr = UdrClient(UDR_URL, timeout=float(os.getenv("UDR_TIMEOUT", "3")))
 

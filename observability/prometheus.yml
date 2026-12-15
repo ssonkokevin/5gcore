@@ -24,19 +24,19 @@ scrape_configs:
       - targets: ["open5gs-dra:41100"]
     metrics_path: "/metrics"
 
-  - job_name: "custom-pcf"
+  - job_name: "s3c-pcf"
     static_configs:
-      - targets: ["custom-pcf:7777"]
+      - targets: ["s3c-pcf:7777"]
     metrics_path: "/metrics"
 
-  - job_name: "custom-smf"
+  - job_name: "s3c-smf"
     static_configs:
-      - targets: ["custom-smf:7778"]
+      - targets: ["s3c-smf:7778"]
     metrics_path: "/metrics"
 
-  - job_name: "custom-upf"
+  - job_name: "s3c-upf"
     static_configs:
-      - targets: ["custom-upf:42050"]
+      - targets: ["s3c-upf:42050"]
     metrics_path: "/metrics"
 
   - job_name: "gmlc"
@@ -49,9 +49,9 @@ scrape_configs:
       - targets: ["scp:3869"]
     metrics_path: "/metrics"
 
-  - job_name: "custom-udm"
+  - job_name: "s3c-udm"
     static_configs:
-      - targets: ["custom-udm:8080"]
+      - targets: ["s3c-udm:8080"]
     metrics_path: "/metrics"
 
   - job_name: "hssdb"

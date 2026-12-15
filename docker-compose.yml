@@ -16,20 +16,20 @@
 #   3868  dra tcp+sctp ${DRA_HOST_PORT}
 #   3880  diameter-s6a-cx ${DIAMETER_HOST_PORT}
 #   3873  pcf Gx ${PCF_GX_HOST_PORT}          3874  pcf Gy ${PCF_GY_HOST_PORT}
-#   8000  custom-nrf ${NRF_HOST_PORT}         8002  custom-smf http ${SMF_HOST_PORT}
-#   8004  custom-pcf http ${PCF_HOST_PORT}    8007  custom-udm ${CUSTOM_UDM_HOST_PORT}
-#   8006  custom-udr ${UDR_HOST_PORT}
-#   8081  oam ${OAM_HOST_PORT}                8001  custom-amf http ${AMF_HOST_PORT}
-#   8003  custom-lmf ${LMF_HOST_PORT}         8075  custom-mme http ${MME_HTTP_HOST_PORT}
-#   38412 custom-amf N2/sctp ${AMF_N2_HOST_PORT}
-#   3875  custom-mme SLg ${MME_SLG_HOST_PORT} 8090  hss ${HSS_HOST_PORT}
+#   8000  s3c-nrf ${NRF_HOST_PORT}         8002  s3c-smf http ${SMF_HOST_PORT}
+#   8004  s3c-pcf http ${PCF_HOST_PORT}    8007  s3c-udm ${CUSTOM_UDM_HOST_PORT}
+#   8006  s3c-udr ${UDR_HOST_PORT}
+#   8081  oam ${OAM_HOST_PORT}                8001  s3c-amf http ${AMF_HOST_PORT}
+#   8003  s3c-lmf ${LMF_HOST_PORT}         8075  s3c-mme http ${MME_HTTP_HOST_PORT}
+#   38412 s3c-amf N2/sctp ${AMF_N2_HOST_PORT}
+#   3875  s3c-mme SLg ${MME_SLG_HOST_PORT} 8090  hss ${HSS_HOST_PORT}
 #   9082  esmlc-sim SLs ${ESMLC_SLS_HOST_PORT}
 #   3001  oam-frontend ${OAM_FRONTEND_PORT}
 #   (the GMLC is a separate service: github.com/ssonkokevin/gmlc)
-#   8805  custom-upf PFCP ${UPF_PFCP_HOST_PORT}
-#   8806  custom-smf PFCP ${SMF_PFCP_HOST_PORT}
-#   2152  custom-upf GTP-U ${UPF_GTPU_HOST_PORT}
-#   42050 custom-upf mgmt ${UPF_MGMT_HOST_PORT}
+#   8805  s3c-upf PFCP ${UPF_PFCP_HOST_PORT}
+#   8806  s3c-smf PFCP ${SMF_PFCP_HOST_PORT}
+#   2152  s3c-upf GTP-U ${UPF_GTPU_HOST_PORT}
+#   42050 s3c-upf mgmt ${UPF_MGMT_HOST_PORT}
 #   9090  prometheus ${PROMETHEUS_HOST_PORT}  3000  grafana ${GRAFANA_HOST_PORT}
 #
 # free5gc profile host ports are moved to the 18xxx range so custom AMF N2 can
@@ -39,6 +39,8 @@
 #
 # Rule: a host port may appear twice only with different protocols (tcp/sctp/udp).
 # scripts/check_stack.py enforces this.
+
+name: s3c-core
 
 services:
   # ========================================================================
@@ -111,11 +113,12 @@ services:
   # ========================================================================
   # Registration and discovery
   # ========================================================================
-  custom-nrf:
+  s3c-nrf:
     build:
       context: .
       dockerfile: docker/nrf/Dockerfile
-    container_name: core-nrf-custom
+    container_name: s3c-nrf
+    image: s3c-nrf:latest
     restart: unless-stopped
     depends_on:
       redis:
@@ -367,24 +370,25 @@ services:
   # gateway. Scaffold profile: reached on core-net as scp5g:8080, not
   # published on the host and not started by default. NOT the legacy
   # CAMEL SCP above (camel-scp).
-  scp5g:
+  s3c-scp:
     profiles: ["scaffold"]
     build:
       context: .
       dockerfile: docker/scp5g/Dockerfile
-    container_name: core-scp5g
+    container_name: s3c-scp
+    image: s3c-scp:latest
     restart: unless-stopped
     depends_on:
-      custom-amf:
+      s3c-amf:
         condition: service_started
-      custom-smf:
+      s3c-smf:
         condition: service_started
-      custom-nrf:
+      s3c-nrf:
         condition: service_started
     environment:
       - SCP5G_HOST=0.0.0.0
       - SCP5G_PORT=8080
-      - SCP5G_NRF_ADDR=custom-nrf
+      - SCP5G_NRF_ADDR=s3c-nrf
       - SCP5G_NRF_PORT=8000
       - SCP5G_ROUTES=${SCP5G_ROUTES:-}
       - SCP5G_NF_TARGETS=${SCP5G_NF_TARGETS:-}
@@ -438,9 +442,9 @@ services:
       - AUTH_OPTION=${AUTH_OPTION:-2}
       - HSS_HOST=hss
       - HSS_PORT=8090
-      - CUSTOM_UDM_HOST=custom-udm
+      - CUSTOM_UDM_HOST=s3c-udm
       - CUSTOM_UDM_PORT=8080
-      - NRF_ADDR=custom-nrf
+      - NRF_ADDR=s3c-nrf
       - NRF_PORT=8000
       - DIAMETER_ORIGIN_HOST=${DIAMETER_ORIGIN_HOST:-hss.core.local}
       - DIAMETER_ORIGIN_REALM=${DIAMETER_ORIGIN_REALM:-core.local}
@@ -465,16 +469,17 @@ services:
     networks:
       - core-net
 
-  custom-udr:
+  s3c-udr:
     build:
       context: .
       dockerfile: docker/udr/Dockerfile
-    container_name: core-custom-udr
+    container_name: s3c-udr
+    image: s3c-udr:latest
     restart: unless-stopped
     depends_on:
       hssdb:
         condition: service_healthy
-      custom-nrf:
+      s3c-nrf:
         condition: service_healthy
     environment:
       - UDR_PORT=8006
@@ -483,7 +488,7 @@ services:
       - DB_USER=hss
       - DB_PASSWORD=${HSS_DB_PASSWORD:-change-me}
       - DB_NAME=hssdb
-      - NRF_ADDR=custom-nrf
+      - NRF_ADDR=s3c-nrf
       - NRF_PORT=${CUSTOM_NRF_PORT:-8000}
       - NRF_HEARTBEAT_TIMER=${NRF_HEARTBEAT_TIMER:-30}
       - UDR_NF_INSTANCE_ID=${UDR_NF_INSTANCE_ID:-udr-01}
@@ -504,20 +509,21 @@ services:
     networks:
       - core-net
 
-  custom-udm:
+  s3c-udm:
     build:
       context: .
       dockerfile: docker/udm/Dockerfile
-    container_name: core-custom-udm
+    container_name: s3c-udm
+    image: s3c-udm:latest
     restart: unless-stopped
     depends_on:
       hssdb:
         condition: service_healthy
       redis:
         condition: service_healthy
-      custom-nrf:
+      s3c-nrf:
         condition: service_healthy
-      custom-udr:
+      s3c-udr:
         condition: service_healthy
     environment:
       - UDM_PORT=8080
@@ -533,10 +539,10 @@ services:
       - OPERATOR_KEY=${OPERATOR_KEY:-00000000000000000000000000000000}
       - PLMN_MCC=${PLMN_MCC:-001}
       - PLMN_MNC=${PLMN_MNC:-010}
-      - NRF_ADDR=custom-nrf
+      - NRF_ADDR=s3c-nrf
       - NRF_PORT=8000
       # Authentication subscriptions and SQN are owned by the UDR.
-      - UDR_ADDR=custom-udr
+      - UDR_ADDR=s3c-udr
       - UDR_PORT=8006
       # SUCI de-concealment keys stay in this container; never log them.
       - SUCI_PROFILES=${SUCI_PROFILES:-}
@@ -559,26 +565,27 @@ services:
     networks:
       - core-net
 
-  custom-ausf:
+  s3c-ausf:
     build:
       context: .
       dockerfile: docker/ausf/Dockerfile
-    container_name: core-custom-ausf
+    container_name: s3c-ausf
+    image: s3c-ausf:latest
     restart: unless-stopped
     depends_on:
-      custom-nrf:
+      s3c-nrf:
         condition: service_healthy
-      custom-udm:
+      s3c-udm:
         condition: service_healthy
     environment:
       - AUSF_HOST=0.0.0.0
       - AUSF_PORT=8085
-      - AUSF_PUBLIC_HOST=custom-ausf
+      - AUSF_PUBLIC_HOST=s3c-ausf
       - AUSF_UDM_TIMEOUT=5
-      - NRF_ADDR=custom-nrf
+      - NRF_ADDR=s3c-nrf
       - NRF_PORT=8000
       - NRF_HEARTBEAT_TIMER=${NRF_HEARTBEAT_TIMER:-30}
-      - UDM_ADDR=${AUSF_UDM_ADDR:-custom-udm}
+      - UDM_ADDR=${AUSF_UDM_ADDR:-s3c-udm}
       - UDM_PORT=${AUSF_UDM_PORT:-8080}
       - PLMN_MCC=${PLMN_MCC:-001}
       - PLMN_MNC=${PLMN_MNC:-010}
@@ -601,18 +608,19 @@ services:
   # ========================================================================
   # Policy and session management (custom)
   # ========================================================================
-  custom-pcf:
+  s3c-pcf:
     build:
       context: .
       dockerfile: docker/pcf/Dockerfile
-    container_name: core-custom-pcf
+    container_name: s3c-pcf
+    image: s3c-pcf:latest
     restart: unless-stopped
     depends_on:
       db:
         condition: service_healthy
       redis:
         condition: service_healthy
-      custom-nrf:
+      s3c-nrf:
         condition: service_healthy
     environment:
       - PCF_HOST=0.0.0.0
@@ -622,7 +630,7 @@ services:
       - GX_PORT=3870
       - GY_PORT=3871
       - PCRFDB_URI=${PCRFDB_URI:-sqlite:///app/pcrf.db}
-      - NRF_ADDR=custom-nrf
+      - NRF_ADDR=s3c-nrf
       - NRF_PORT=8000
       - REDIS_HOST=redis
       - REDIS_PORT=6379
@@ -645,16 +653,17 @@ services:
     networks:
       - core-net
 
-  custom-smf:
+  s3c-smf:
     build:
       context: .
       dockerfile: docker/smf/Dockerfile
-    container_name: core-custom-smf
+    container_name: s3c-smf
+    image: s3c-smf:latest
     restart: unless-stopped
     depends_on:
-      custom-upf:
+      s3c-upf:
         condition: service_started
-      custom-nrf:
+      s3c-nrf:
         condition: service_healthy
     environment:
       - SMF_HOST=0.0.0.0
@@ -665,14 +674,14 @@ services:
       - SMF_PFCP_NODE_ID=${SMF_PFCP_NODE_ID:-smf.core.local}
       - URR_VOLUME_THRESHOLD_BYTES=${URR_VOLUME_THRESHOLD_BYTES:-1048576}
       - URR_TIME_THRESHOLD_SEC=${URR_TIME_THRESHOLD_SEC:-60}
-      - N4_SMF_UPF_ADDR=custom-upf
+      - N4_SMF_UPF_ADDR=s3c-upf
       - N3_UPF_ADDR=${N3_UPF_ADDR:-}
       - PFCP_PORT=8805
-      - NRF_ADDR=custom-nrf
+      - NRF_ADDR=s3c-nrf
       - NRF_PORT=8000
-      - UDM_ADDR=${SMF_UDM_ADDR:-custom-udm}
+      - UDM_ADDR=${SMF_UDM_ADDR:-s3c-udm}
       - UDM_PORT=${SMF_UDM_PORT:-8080}
-      - PCF_ADDR=${SMF_PCF_ADDR:-custom-pcf}
+      - PCF_ADDR=${SMF_PCF_ADDR:-s3c-pcf}
       - PCF_PORT=${SMF_PCF_PORT:-7777}
       - LOG_LEVEL=${LOG_LEVEL:-info}
     volumes:
@@ -691,11 +700,12 @@ services:
     networks:
       - core-net
 
-  custom-upf:
+  s3c-upf:
     build:
       context: .
       dockerfile: docker/upf/Dockerfile
-    container_name: core-custom-upf
+    container_name: s3c-upf
+    image: s3c-upf:latest
     restart: unless-stopped
     environment:
       - UPF_CONFIG_DIR=/app/config
@@ -1048,20 +1058,21 @@ services:
   # ========================================================================
   # Custom AMF / LMF / MME (service-based side only, see /scope on each)
   # ========================================================================
-  custom-amf:
+  s3c-amf:
     build:
       context: .
       dockerfile: docker/amf/Dockerfile
-    container_name: core-custom-amf
+    container_name: s3c-amf
+    image: s3c-amf:latest
     restart: unless-stopped
     depends_on:
-      custom-nrf:
+      s3c-nrf:
         condition: service_healthy
-      custom-lmf:
+      s3c-lmf:
         condition: service_healthy
-      custom-ausf:
+      s3c-ausf:
         condition: service_healthy
-      custom-smf:
+      s3c-smf:
         condition: service_healthy
     environment:
       - AMF_HOST=0.0.0.0
@@ -1073,10 +1084,10 @@ services:
       - AMF_IPV4=${AMF_IPV4:-}
       - AMF_LMF_TIMEOUT=${AMF_LMF_TIMEOUT:-5}
       - AMF_DISCOVERY_TTL=${AMF_DISCOVERY_TTL:-10}
-      - SMF_ADDR=custom-smf
+      - SMF_ADDR=s3c-smf
       - SMF_PORT=${CUSTOM_SMF_PORT:-7777}
       - PDU_DNN=${PDU_DNN:-internet}
-      - NRF_ADDR=custom-nrf
+      - NRF_ADDR=s3c-nrf
       - NRF_PORT=${CUSTOM_NRF_PORT:-8000}
       - NRF_HEARTBEAT_TIMER=${NRF_HEARTBEAT_TIMER:-30}
       - PLMN_MCC=${PLMN_MCC:-001}
@@ -1105,14 +1116,15 @@ services:
     networks:
       - core-net
 
-  custom-lmf:
+  s3c-lmf:
     build:
       context: .
       dockerfile: docker/lmf/Dockerfile
-    container_name: core-custom-lmf
+    container_name: s3c-lmf
+    image: s3c-lmf:latest
     restart: unless-stopped
     depends_on:
-      custom-nrf:
+      s3c-nrf:
         condition: service_healthy
     environment:
       - LMF_HOST=0.0.0.0
@@ -1122,7 +1134,7 @@ services:
       - LMF_PROVIDER_URL=${LMF_PROVIDER_URL:-}
       - LMF_PROVIDER_TOKEN=${LMF_PROVIDER_TOKEN:-}
       - LMF_PROVIDER_TIMEOUT=${LMF_PROVIDER_TIMEOUT:-8}
-      - NRF_ADDR=custom-nrf
+      - NRF_ADDR=s3c-nrf
       - NRF_PORT=${CUSTOM_NRF_PORT:-8000}
       - NRF_HEARTBEAT_TIMER=${NRF_HEARTBEAT_TIMER:-30}
       - LOG_LEVEL=${LOG_LEVEL:-info}
@@ -1141,11 +1153,12 @@ services:
     networks:
       - core-net
 
-  custom-mme:
+  s3c-mme:
     build:
       context: .
       dockerfile: docker/mme/Dockerfile
-    container_name: core-custom-mme
+    container_name: s3c-mme
+    image: s3c-mme:latest
     restart: unless-stopped
     environment:
       - MME_HOST=0.0.0.0

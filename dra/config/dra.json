@@ -52,7 +52,7 @@
       "ip": "",
       "peer_id": 2,
       "peer_set": "core_peers",
-      "name": "custom-pcf",
+      "name": "s3c-pcf",
       "AppID": [
         4,
         16777238
@@ -60,7 +60,7 @@
       "group": "",
       "local_ip": "0.0.0.0",
       "local_port": 3868,
-      "remote_ip": "custom-pcf",
+      "remote_ip": "s3c-pcf",
       "remote_port": 3870,
       "remote_type": "server",
       "local_host": "dra.core.local",

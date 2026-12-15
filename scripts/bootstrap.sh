@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Hamiltel custom core — bootstrap.
+# Hamilton custom core — bootstrap.
 #
 #   ./scripts/bootstrap.sh                 build and start the custom stack
 #   ./scripts/bootstrap.sh --no-build      start without rebuilding images
-#   ./scripts/bootstrap.sh --reference     build and start the free5GC
+#   ./scripts/bootstrap.sh --reference      build and start the free5GC
 #                                          reference profile instead
 #
 # The two stacks are mutually exclusive on one host. The custom stack is the
@@ -21,7 +21,8 @@ for arg in "$@"; do
   case "$arg" in
     --reference) MODE=reference ;;
     --no-build)  BUILD=0 ;;
-    -h|--help)   sed -n '2,10p' "$0"; exit 0 ;;
+    -h|--help)
+      sed -n '2,10p' "$0"; exit 0 ;;
     *) echo "unknown argument: $arg" >&2; exit 2 ;;
   esac
 done
@@ -40,7 +41,7 @@ fi
 # shellcheck disable=SC1091
 set -a; . ./.env; set +a
 
-# --- static contract checks ------------------------------------------------
+# --- static contract checks -------------------------------------------------
 PYTHON_BIN="${PYTHON:-}"
 if [ -z "$PYTHON_BIN" ]; then
   if command -v python3 >/dev/null 2>&1; then PYTHON_BIN=python3
@@ -49,8 +50,8 @@ if [ -z "$PYTHON_BIN" ]; then
 fi
 if [ -n "$PYTHON_BIN" ]; then
   "$PYTHON_BIN" scripts/check_stack.py || {
-    echo "[bootstrap] stack contract checks failed; fix docker-compose.yml first" >&2
-    exit 1
+     echo "[bootstrap] stack contract checks failed; fix docker-compose.yml first" >&2
+     exit 1
   }
 else
   echo "[bootstrap] python not found; skipping static checks (install PyYAML to enable)"
@@ -96,12 +97,12 @@ if [ "$BUILD" -eq 1 ]; then
   compose build
 fi
 
-# --- data layer first ------------------------------------------------------
+# --- data layer first -------------------------------------------------------
 echo "[bootstrap] starting data layer"
 compose up -d db hssdb redis
 wait_healthy core-db core-hssdb core-redis
 
-# --- application layer -----------------------------------------------------
+# --- application layer ------------------------------------------------------
 if [ "$MODE" = "reference" ]; then
   echo "[bootstrap] starting free5GC reference profile"
   compose up -d
@@ -109,8 +110,8 @@ if [ "$MODE" = "reference" ]; then
 else
   echo "[bootstrap] starting custom core"
   compose up -d
-  wait_healthy core-nrf-custom core-hss core-custom-udm core-custom-pcf core-custom-smf \
-    core-custom-lmf core-custom-amf core-custom-mme
+  wait_healthy s3c-nrf core-hss s3c-udm s3c-pcf s3c-smf \
+    s3c-lmf s3c-amf s3c-mme
 fi
 
 compose ps
@@ -119,21 +120,21 @@ cat <<EOF
 
 Custom-core host ports (values from .env; change them there, not in compose)
   ${DB_HOST_PORT:-3306} db            ${HSSDB_HOST_PORT:-3307} hssdb         ${REDIS_HOST_PORT:-6379} redis
-  ${NRF_HOST_PORT:-8000} custom-nrf   ${SMF_HOST_PORT:-8002} custom-smf    ${PCF_HOST_PORT:-8004} custom-pcf     ${CUSTOM_UDM_HOST_PORT:-8007} custom-udm
+  ${NRF_HOST_PORT:-8000} s3c-nrf   ${SMF_HOST_PORT:-8002} s3c-smf    ${PCF_HOST_PORT:-8004} s3c-pcf     ${CUSTOM_UDM_HOST_PORT:-8007} s3c-udm
   ${OAM_HOST_PORT:-8081} oam          ${HSS_HOST_PORT:-8090} hss
-  ${AMF_HOST_PORT:-8001} custom-amf   ${LMF_HOST_PORT:-8003} custom-lmf    ${MME_HTTP_HOST_PORT:-8075} custom-mme http
-  ${MME_SLG_HOST_PORT:-3875} custom-mme SLg Diameter (tcp)
-  ${UPF_PFCP_HOST_PORT:-8805} upf PFCP  ${SMF_PFCP_HOST_PORT:-8806} smf PFCP  ${UPF_GTPU_HOST_PORT:-2152} upf GTP-U
+  ${AMF_HOST_PORT:-8001} s3c-amf    ${LMF_HOST_PORT:-8003} s3c-lmf    ${MME_HTTP_HOST_PORT:-8075} s3c-mme http
+  ${MME_SLG_HOST_PORT:-3875} s3c-mme SLg Diameter (tcp)
+  ${UPF_PFCP_HOST_PORT:-8805} upf PFCP  ${SMF_PFCP_HOST_PORT:-8806} smf PFCP ${UPF_GTPU_HOST_PORT:-2152} upf GTP-U
   ${DRA_HOST_PORT:-3868} dra          ${DIAMETER_HOST_PORT:-3880} diameter-s6a-cx
   ${STP_HOST_PORT:-2905} osmo-stp     ${MAP_HOST_PORT:-2906} map-sccp      ${SCP_SCTP_HOST_PORT:-2908} scp
-  ${SCP_HOST_PORT:-3871} scp           ${PCF_GX_HOST_PORT:-3873} pcf Gx     ${PCF_GY_HOST_PORT:-3874} pcf Gy
-  ${OAM_FRONTEND_PORT:-3001} oam-frontend  ${GRAFANA_HOST_PORT:-3000} grafana  ${PROMETHEUS_HOST_PORT:-9090} prometheus
+  ${SCP_HOST_PORT:-3871} scp           ${PCF_GX_HOST_PORT:-3873} pcf Gx      ${PCF_GY_HOST_PORT:-3874} pcf Gy
+  ${OAM_FRONTEND_PORT:-3001} oam-frontend  ${GRAFANA_HOST_PORT:-3000} grafana   ${PROMETHEUS_HOST_PORT:-9090} prometheus
 
 Smoke test:
   curl -sf http://localhost:${NRF_HOST_PORT:-8000}/health   # nrf
   curl -sf http://localhost:${CUSTOM_UDM_HOST_PORT:-8007}/health   # udm
   curl -sf http://localhost:${LMF_HOST_PORT:-8003}/health   # lmf  (provider=none until configured)
   curl -sf http://localhost:${AMF_HOST_PORT:-8001}/health   # amf  (n2_ngap=not implemented)
-  curl -sf http://localhost:${MME_HTTP_HOST_PORT:-8075}/scope    # mme  (SLg only)
+  curl -sf http://localhost:${MME_HTTP_PORT:-8075}/scope    # mme  (SLg only)
   # The GMLC is a separate service: github.com/ssonkokevin/gmlc
 EOF

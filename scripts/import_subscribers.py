@@ -45,8 +45,8 @@ Examples:
     # dynamic UE from taking a reserved static address before its
     # owner first attaches). In-container example:
     python3 scripts/import_subscribers.py --mode static-ips \
-        --csv my_static.csv --url http://custom-udm:8080 \
-        --smf-url http://custom-smf:7777
+        --csv my_static.csv --url http://s3c-udm:8080 \
+        --smf-url http://s3c-smf:7777
 
     # against the compose UDM from the VM host (published host port)
     python3 scripts/import_subscribers.py --mode auc \
@@ -233,7 +233,7 @@ def main(argv=None):
                              "UDM upload, push each static assignment to "
                              "POST /admin/ip-reservations so the SMF reserves "
                              "it against dynamic allocation "
-                             "(http://custom-smf:7777 in-container)")
+                             "(http://s3c-smf:7777 in-container)")
     parser.add_argument("--default-ki", default=None, help="auc mode only")
     parser.add_argument("--default-op", default=None,
                         help="auc mode only; OP; UDM derives OPc from OP+K when OPc is absent")

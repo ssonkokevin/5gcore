@@ -79,7 +79,7 @@ N2_ENABLED = _env_bool("AMF_N2_ENABLED", True)
 NGAP_PPID = 60
 PUBLIC_HOST = os.getenv("AMF_PUBLIC_HOST", "amf.core.local")
 IPV4 = os.getenv("AMF_IPV4", "")
-NRF_URL = f"http://{os.getenv('NRF_ADDR', 'custom-nrf')}:{os.getenv('NRF_PORT', '8000')}"
+NRF_URL = f"http://{os.getenv('NRF_ADDR', 's3c-nrf')}:{os.getenv('NRF_PORT', '8000')}"
 PLMN = {
     "mcc": os.getenv("PLMN_MCC", "001"),
     "mnc": os.getenv("PLMN_MNC", "010"),
@@ -98,7 +98,7 @@ DISCOVERY_TTL = float(os.getenv("AMF_DISCOVERY_TTL", "10"))
 AUSF_TIMEOUT = float(os.getenv("AMF_AUSF_TIMEOUT", "5"))
 SMF_URL = os.getenv(
     "SMF_URL",
-    f"http://{os.getenv('SMF_ADDR', 'custom-smf')}:{os.getenv('SMF_PORT', '7777')}",
+    f"http://{os.getenv('SMF_ADDR', 's3c-smf')}:{os.getenv('SMF_PORT', '7777')}",
 ).rstrip("/")
 SMF_TIMEOUT = float(os.getenv("AMF_SMF_TIMEOUT", "10"))
 PDU_DNN = os.getenv("PDU_DNN", "internet")

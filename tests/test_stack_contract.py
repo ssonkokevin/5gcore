@@ -36,32 +36,32 @@ class TestStaticContracts(unittest.TestCase):
 
     def test_every_custom_session_peer_is_the_custom_upf(self):
         services = load_compose()["services"]
-        self.assertIn("N4_SMF_UPF_ADDR=custom-upf", services["custom-smf"]["environment"])
-        self.assertIn("custom-upf", services["custom-smf"]["depends_on"])
+        self.assertIn("N4_SMF_UPF_ADDR=s3c-upf", services["s3c-smf"]["environment"])
+        self.assertIn("s3c-upf", services["s3c-smf"]["depends_on"])
 
     def test_custom_nfs_discover_via_the_custom_nrf(self):
         services = load_compose()["services"]
-        for name in ("custom-pcf", "custom-smf", "hss", "custom-ausf"):
+        for name in ("s3c-pcf", "s3c-smf", "hss", "s3c-ausf"):
             env = services[name]["environment"]
-            self.assertIn("NRF_ADDR=custom-nrf", env, f"{name} points at the wrong NRF")
+            self.assertIn("NRF_ADDR=s3c-nrf", env, f"{name} points at the wrong NRF")
 
     def test_custom_amf_waits_for_the_custom_ausf(self):
         services = load_compose()["services"]
-        amf = services["custom-amf"]
-        ausf = services["custom-ausf"]
+        amf = services["s3c-amf"]
+        ausf = services["s3c-ausf"]
 
-        self.assertIn("custom-ausf", amf["depends_on"])
+        self.assertIn("s3c-ausf", amf["depends_on"])
         self.assertEqual(
-            amf["depends_on"]["custom-ausf"]["condition"],
+            amf["depends_on"]["s3c-ausf"]["condition"],
             "service_healthy",
         )
-        self.assertIn("custom-udm", ausf["depends_on"])
+        self.assertIn("s3c-udm", ausf["depends_on"])
         self.assertIn("nausf-auth", (ROOT / "ausf" / "src" / "ausf_server.py").read_text(
             encoding="utf-8"
         ))
 
     def test_pcf_dockerfile_sources_match_repository_build_context(self):
-        build = load_compose()["services"]["custom-pcf"]["build"]
+        build = load_compose()["services"]["s3c-pcf"]["build"]
         context = (ROOT / build["context"]).resolve()
         dockerfile = context / build["dockerfile"]
         source_paths = ("pcf/requirements.txt", "pcf/src", "pcf/config")
@@ -138,10 +138,10 @@ class TestStaticContracts(unittest.TestCase):
 
     def test_host_port_override_does_not_move_the_container_listener(self):
         services = load_compose()["services"]
-        self.assertIn("AMF_PORT=8001", services["custom-amf"]["environment"])
-        self.assertIn("LMF_PORT=8003", services["custom-lmf"]["environment"])
-        self.assertIn("MME_SLG_PORT=3875", services["custom-mme"]["environment"])
-        self.assertIn("MME_HTTP_PORT=8075", services["custom-mme"]["environment"])
+        self.assertIn("AMF_PORT=8001", services["s3c-amf"]["environment"])
+        self.assertIn("LMF_PORT=8003", services["s3c-lmf"]["environment"])
+        self.assertIn("MME_SLG_PORT=3875", services["s3c-mme"]["environment"])
+        self.assertIn("MME_HTTP_PORT=8075", services["s3c-mme"]["environment"])
 
     def test_env_override_is_honoured_in_collision_checks(self):
         checker = load_checker()
@@ -194,9 +194,9 @@ class TestStaticContracts(unittest.TestCase):
 
     def test_location_chain_registers_with_the_custom_nrf(self):
         services = load_compose()["services"]
-        for name in ("custom-amf", "custom-lmf"):
-            self.assertIn("NRF_ADDR=custom-nrf", services[name]["environment"])
-            self.assertIn("custom-nrf", services[name]["depends_on"])
+        for name in ("s3c-amf", "s3c-lmf"):
+            self.assertIn("NRF_ADDR=s3c-nrf", services[name]["environment"])
+            self.assertIn("s3c-nrf", services[name]["depends_on"])
 
     def test_nrf_client_uses_the_expected_instance_id_field(self):
         from corelib.nrf_client import NrfClient
@@ -232,7 +232,7 @@ class TestStaticContracts(unittest.TestCase):
 
     def test_custom_amf_publishes_the_n2_sctp_port(self):
         services = load_compose()["services"]
-        ports = [str(p) for p in services["custom-amf"].get("ports", [])]
+        ports = [str(p) for p in services["s3c-amf"].get("ports", [])]
         self.assertIn(
             "${LAB_BIND_IP:-127.0.0.1}:${AMF_N2_HOST_PORT:-38412}:38412/sctp",
             ports,
@@ -240,7 +240,7 @@ class TestStaticContracts(unittest.TestCase):
 
     def test_mme_is_slg_only(self):
         services = load_compose()["services"]
-        ports = " ".join(str(p) for p in services["custom-mme"].get("ports", []))
+        ports = " ".join(str(p) for p in services["s3c-mme"].get("ports", []))
         self.assertIn("3875", ports)
         self.assertNotIn("36412", ports)
         self.assertNotIn("2123", ports)
@@ -268,19 +268,19 @@ class TestStaticContracts(unittest.TestCase):
 
     def test_udr_fronts_the_authentication_subscription(self):
         services = load_compose()["services"]
-        udr = services["custom-udr"]
+        udr = services["s3c-udr"]
         self.assertIn("UDR_PORT=8006", udr["environment"])
         self.assertEqual(
             udr["ports"],
             ["${LAB_BIND_IP:-127.0.0.1}:${UDR_HOST_PORT:-8006}:8006/tcp"],
         )
         self.assertIn("healthcheck", udr)
-        self.assertIn("NRF_ADDR=custom-nrf", udr["environment"])
+        self.assertIn("NRF_ADDR=s3c-nrf", udr["environment"])
         self.assertTrue((ROOT / "docker" / "udr" / "Dockerfile").exists())
 
-        udm = services["custom-udm"]
-        self.assertIn("UDR_ADDR=custom-udr", udm["environment"])
-        self.assertIn("custom-udr", udm["depends_on"])
+        udm = services["s3c-udm"]
+        self.assertIn("UDR_ADDR=s3c-udr", udm["environment"])
+        self.assertIn("s3c-udr", udm["depends_on"])
 
     def test_udm_does_not_advance_sqn_in_sql(self):
         source = (ROOT / "udm" / "src" / "udm_server.py").read_text(encoding="utf-8")

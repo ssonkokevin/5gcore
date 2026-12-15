@@ -46,7 +46,7 @@ nrf:
 
 # UDM endpoint for bidirectional sync (Nudm_UECM_Update)
 udm:
-  host: "${CUSTOM_UDM_HOST:-custom-udm}"
+  host: "${CUSTOM_UDM_HOST:-s3c-udm}"
   port: ${CUSTOM_UDM_PORT:-8080}
 
 # Diameter peers (S6a/S6d, Cx, Sh, SWx, SGd) - populated from tbl_network_node

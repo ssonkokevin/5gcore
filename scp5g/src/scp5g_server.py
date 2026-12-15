@@ -69,8 +69,8 @@ Slice 5 — TLS/mTLS termination (stdlib ssl, optional):
 Slice 6 — NF-through-SCP opt-in (config only, no NF changes):
   * AUSF and SMF already build producer URLs from env
     (UDM_ADDR/UDM_PORT, PCF_ADDR/PCF_PORT); compose now wires
-    those through ${AUSF_UDM_ADDR:-custom-udm} etc. Setting
-    AUSF_UDM_ADDR=scp5g / SMF_UDM_ADDR=scp5g / SMF_PCF_ADDR=scp5g
+    those through ${AUSF_UDM_ADDR:-s3c-udm} etc. Setting
+    AUSF_UDM_ADDR=s3c-scp / SMF_UDM_ADDR=s3c-scp / SMF_PCF_ADDR=s3c-scp
     (port 8080) with the scaffold scp5g running puts those SBI
     calls on the indirect (via-SCP) path. Defaults stay direct.
   * DEFAULT_ROUTES/PREFIX map gained nudm-ueid (AUSF SUCI
@@ -128,27 +128,27 @@ try:
     apply_dual_time()
 except ImportError:
     pass
-log = logging.getLogger("scp5g")
+log = logging.getLogger("s3c-scp")
 
 DEFAULT_ROUTES: Dict[str, str] = {
-    "namf-comm": "http://custom-amf:8001",
-    "namf-loc": "http://custom-amf:8001",
-    "nsmf-pdusession": "http://custom-smf:7777",
-    "nsmf-event-exposure": "http://custom-smf:7777",
-    "nnrf-nfm": "http://custom-nrf:8000",
-    "nnrf-disc": "http://custom-nrf:8000",
-    "nausf-auth": "http://custom-ausf:8085",
-    "nudm-sdm": "http://custom-udm:8080",
-    "nudm-uecm": "http://custom-udm:8080",
-    "nudm-ueau": "http://custom-udm:8080",
-    "nudm-ueid": "http://custom-udm:8080",
-    "nudr-dr": "http://custom-udr:8006",
-    "npcf-policyauthorization": "http://custom-pcf:7777",
-    "npcf-smpolicycontrol": "http://custom-pcf:7777",
+    "namf-comm": "http://s3c-amf:8001",
+    "namf-loc": "http://s3c-amf:8001",
+    "nsmf-pdusession": "http://s3c-smf:7777",
+    "nsmf-event-exposure": "http://s3c-smf:7777",
+    "nnrf-nfm": "http://s3c-nrf:8000",
+    "nnrf-disc": "http://s3c-nrf:8000",
+    "nausf-auth": "http://s3c-ausf:8085",
+    "nudm-sdm": "http://s3c-udm:8080",
+    "nudm-uecm": "http://s3c-udm:8080",
+    "nudm-ueau": "http://s3c-udm:8080",
+    "nudm-ueid": "http://s3c-udm:8080",
+    "nudr-dr": "http://s3c-udr:8006",
+    "npcf-policyauthorization": "http://s3c-pcf:7777",
+    "npcf-smpolicycontrol": "http://s3c-pcf:7777",
     # Non-3GPP UDM provisioning API, routed only so an SMF whose
     # UDM address is the SCP (slice-6 opt-in) can seed its static-IP
     # reservations from GET /subscribers/static-ips at startup.
-    "subscribers": "http://custom-udm:8080",
+    "subscribers": "http://s3c-udm:8080",
 }
 
 # Path prefix -> NF type used when no static route matches and NRF
@@ -173,13 +173,13 @@ DEFAULT_PREFIX_TO_NF_TYPE: Dict[str, str] = {
 
 # NF type -> default base URL (Docker service names on core-net).
 DEFAULT_NF_BASE_URLS: Dict[str, str] = {
-    "AMF": "http://custom-amf:8001",
-    "SMF": "http://custom-smf:7777",
-    "NRF": "http://custom-nrf:8000",
-    "AUSF": "http://custom-ausf:8085",
-    "UDM": "http://custom-udm:8080",
-    "UDR": "http://custom-udr:8006",
-    "PCF": "http://custom-pcf:7777",
+    "AMF": "http://s3c-amf:8001",
+    "SMF": "http://s3c-smf:7777",
+    "NRF": "http://s3c-nrf:8000",
+    "AUSF": "http://s3c-ausf:8085",
+    "UDM": "http://s3c-udm:8080",
+    "UDR": "http://s3c-udr:8006",
+    "PCF": "http://s3c-pcf:7777",
 }
 
 HOP_BY_HOP = {
@@ -873,7 +873,7 @@ class SCP5GHandler(BaseHTTPRequestHandler):
     def _status_payload(self) -> Dict:
         client = self.nrf_client
         return {
-            "service": "scp5g",
+            "service": "s3c-scp",
             "uptime_seconds": round(time.time() - self.started_at, 3),
             "routes": sorted(self.routes),
             "tenants": sorted(self.tenant_base_urls),
@@ -906,7 +906,7 @@ class SCP5GHandler(BaseHTTPRequestHandler):
         self._trace_id_value = self._trace_id()
         if self.path == "/health":
             self._drain_body()
-            self._send_json(200, {"status": "ok", "service": "scp5g"})
+            self._send_json(200, {"status": "ok", "service": "s3c-scp"})
             return
         if self.path == "/metrics":
             self._drain_body()
@@ -1104,7 +1104,7 @@ def make_server(
 def main() -> None:
     host = os.getenv("SCP5G_HOST", "0.0.0.0")
     port = int(os.getenv("SCP5G_PORT", "8080"))
-    nrf_addr = os.getenv("SCP5G_NRF_ADDR", "custom-nrf")
+    nrf_addr = os.getenv("SCP5G_NRF_ADDR", "s3c-nrf")
     nrf_port = int(os.getenv("SCP5G_NRF_PORT", "8000"))
     nrf_client = NRFClient(
         f"http://{nrf_addr}:{nrf_port}",
