@@ -1142,6 +1142,19 @@ Problem 33 — SCP slice 6: NF-through-SCP end-to-end (opt-in,
   routed nnrf-disc call, and the slice-6 attach-through-SCP
   opt-in below (env + recreate ausf/smf + UE attach + log grep).
 
+  VM SMOKE 2 2026-12-15 (user-pasted logs): /health re-run OK
+  ({"status": "ok", "service": "scp5g"} — startup race closed).
+  Routed discovery via SCP verified: GET
+  /nnrf-disc/v1/nf-instances?target-nf-type=AMF through
+  core-scp5g returned the REGISTERED AMF instance
+  amf-9e33fec8-768f-445c-9890-75a9a463e43a (namf-loc-1 +
+  namf-comm-1 services, validityPeriod 30). Slice-6 opt-in then
+  applied on VM: six AUSF_UDM_*/SMF_UDM_*/SMF_PCF_* vars set to
+  scp5g:8080 in .env, scp5g already running, custom-ausf and
+  custom-smf recreated Healthy. Remaining: UE restart ->
+  registration + PDU session + source-bound ping with
+  nudm/npcf lines in core-scp5g logs.
+
 ================================================================================
 SECTION 5 — WHAT IS STILL NOT IMPLEMENTED (FUTURE WORK)
 ================================================================================
