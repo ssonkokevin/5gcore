@@ -6,12 +6,142 @@ Written for someone who wants to understand how a phone (UE) joins a private
 
 Written in plain language. No assumption you already know 5G.
 
-Last updated: 2026-12-11 (VM run at 18:45:29, commit a39ddb3).
-UE registration now completes end to end on the custom core: 5G-AKA,
-Security Mode Command accepted by UERANSIM, protected Security Mode
-Complete, ciphered Registration Accept, Registration Complete, and the
-AMF UE context reaches state "registered". PDU-session / user-plane work
-(N11, UPF N3/N6) is the next gate and has not been started here.
+Last updated: 2026-12-15. The full attach + data path works end to end on
+the custom core (registration, PDU session, UPF forwarding, QoS/charging
+metering, 5G SCP routing; see Problems 1-39 below). New readers: start with
+the BEGINNER'S GUIDE section right below, then Section 1.
+
+================================================================================
+BEGINNER'S GUIDE — HOW A PHONE GETS ITS IP ADDRESS (AND HOW WE PROVISION SIMs)
+================================================================================
+
+Read this first if you are new. Everything below is explained with a hotel
+analogy. Technical details are in Problems 37, 38 and 39; this section is
+the plain-language version of what we built there.
+
+THE ONE-SENTENCE VERSION
+  Every phone that joins the network needs its own "house number" inside
+  the network (an IP address) before it can use data. Provisioning SIMs is
+  deciding in advance who gets which house number — most phones just get
+  any free number when they arrive; a few special devices always get the
+  same pre-assigned number.
+
+WORDS YOU NEED (no exam, just labels)
+  * SIM identity (IMSI): the SIM card's passport number, e.g.
+    001010000000192. The network uses it to recognise the card.
+  * APN / DNN: the name of the "service door" the phone connects through,
+    e.g. "internet". Think of the hotel wings: the internet wing, the
+    staff wing, the billing wing. Each APN has its own pool of house
+    numbers (IP addresses) and its own rules (speed, billing).
+  * IP pool: the box of house numbers belonging to one APN. Our lab pool
+    is 10.60.0.0/16 — that is 10.60.0.2, 10.60.0.3, ... up to 10.60.255.254.
+  * Gateway (10.60.0.1): the building's own front-desk number. It belongs
+    to the network itself, so it is NEVER handed to a phone.
+  * UDM: the employee database. It stores each SIM's secret key (so the
+    network can check the card is genuine) and, for fixed-IP devices,
+    which house number belongs to them.
+  * SMF: the front-desk manager who hands out house numbers when a phone
+    arrives and takes them back when it leaves.
+  * PCF: the bouncer-rule book. When a phone connects through an APN, the
+    PCF automatically applies that APN's speed/policy rules. Nobody sets
+    rules per SIM by hand.
+  * UPF: the building's plumbing. Once the phone has its number, the UPF
+    carries its traffic in and out. (Billing — the CHF/OCS — is the next
+    feature being added; see Section 5.)
+
+THE TWO WAYS A PHONE GETS ITS NUMBER
+
+  1. DYNAMIC (the default — most phones).
+     Like a hotel handing any free room key to a walk-in guest: the phone
+     arrives, the SMF gives it the lowest free number in that APN's pool,
+     and when the phone leaves the number goes back into the box.
+     NOTHING needs to be configured per SIM. Upload the SIM's secret key
+     once, and the phone can attach and browse immediately.
+     One safety delay: after a phone leaves, its number sits in a
+     60-second "cooling-off" quarantine (blackout) before it can be
+     handed to someone else. This stops quick re-attachments from
+     colliding with leftovers of the old session. (Our lab set this to
+     60 seconds because real commercial cores do the same.)
+
+  2. STATIC (fixed number — special devices only).
+     Some devices must ALWAYS have the same number — for example a fixed
+     router, camera or company APN device that other systems connect to,
+     or that firewall rules expect at a known address. Like a hotel
+     permanently reserving room 99 for a named guest: the number is
+     written in the UDM database against that SIM's identity, and the
+     SMF must give exactly that number every time the device attaches.
+     This is done with a separate batch upload (a simple CSV file with
+     columns: imsi, static_ipv4, dnn) — kept separate from the secret-key
+     upload on purpose, so uploading keys can never accidentally erase a
+     fixed assignment, and vice versa.
+
+THE BUG WE FOUND AND FIXED (Problem 39)
+  Imagine the static guest above: room 99 is written in the database as
+  "theirs", but the front desk (SMF) only checked rooms already occupied
+  — it did not know about reservations for guests who had not arrived
+  yet. A walk-in guest could be handed room 99 first. When the rightful
+  guest arrived, their room was taken and the network rejected them
+  ("IP address unavailable").
+  In the small lab this almost never happened (walk-ins get the lowest
+  free numbers first, so 99 was safe by luck). In a real per-APN pool it
+  would happen regularly.
+  The fix is a RESERVATION LIST in the SMF:
+    * When a static assignment is uploaded, the address is immediately
+      put on the SMF's reservation list (the importer pushes it, and the
+      SMF also rebuilds the list from the UDM database every time it
+      starts).
+    * The dynamic hand-out always skips reserved numbers — before the
+      owner's first arrival, while they are connected, and after they
+      leave. The reservation stays until someone explicitly cancels it.
+    * The rightful owner can always claim their reserved number.
+  There is also a "can I use this number?" check endpoint, so the
+  future GUI upload page can warn the operator BEFORE committing a
+  batch (wrong pool, gateway address, already taken, ...) instead of
+  finding out when a customer attaches.
+
+HOW PROVISIONING WORKS TODAY, STEP BY STEP (operator view)
+  Step 1 — Upload SIM secrets (once per batch of new cards):
+    CSV of identities + secret keys -> UDM. From this moment every card
+    in the file can authenticate and attach with a dynamic address.
+    No further per-card work is needed for normal phones.
+  Step 2 — Only if a device needs a fixed address:
+    CSV of imsi + fixed IP + APN -> UDM, and the same upload reserves
+    the address in the SMF. (A dry-run mode shows exactly what will
+    happen before anything is committed.)
+  Step 3 — The phone attaches (this part is automatic):
+    phone arrives -> network checks the SIM -> SMF hands out its
+    dynamic number, or its reserved static number if it has one ->
+    a data tunnel is built on that number -> PCF applies the APN's
+    policy automatically -> the phone can browse.
+  Lab example you can verify: SIM ...191 has no fixed address and gets
+  10.60.0.2; SIM ...192 always gets 10.60.0.99 even if it attaches
+  last; SIM ...193 gets the next free dynamic number. All three ping
+  the internet at the same time (verified on the VM).
+
+WHY WE BUILT IT THIS WAY (the homework, Problems 37-38)
+  Before building, we checked how a commercial core (IPLOOK, whose live
+  configuration dumps we have) and the 3GPP standards do this:
+    * IPLOOK keeps one address pool per APN inside the SMF, a 60-second
+      cooling-off on every pool, alarm thresholds when a pool fills up,
+      and static addresses stored in the UDM with a dedicated batch
+      upload page in its GUI. Its UPF-side address pools exist in the
+      software but are switched off (empty) — the SMF is the owner.
+    * The 3GPP standard allows three owners (SMF, UPF, or an external
+      DHCP server). We kept the SMF as owner: simplest, matches IPLOOK,
+      and already working. The UPF/external options remain possible
+      later; nothing in the design blocks them.
+  So our design is deliberately the boring, proven one: pools owned by
+  the SMF per APN, static assignments in the UDM, reservations enforced
+  by the SMF, policy attached automatically by APN.
+
+WHAT IS STILL MISSING (so you know what to expect next)
+  * A browser GUI page for the uploads (the APIs and CSV importer it
+    will call already exist and are tested).
+  * Billing: today the network meters usage (counts bytes per SIM) but
+    does not yet ask a charging system for credit. That is "Option B"
+    (CHF/OCS) — the next build. Once it lands, a correctly provisioned
+    SIM will attach, get its address, use data, and be billed with no
+    manual core touches at all.
 
 ================================================================================
 SECTION 1 — THE BIG PICTURE: WHAT IS "ATTACH"?
