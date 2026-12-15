@@ -7,6 +7,9 @@ must forward method/path/query/headers/body faithfully, route by SBI
 prefix and by 3gpp-Sbi-Target-Nf-Id, and report 404/502 locally.
 """
 
+import base64
+import hashlib
+import hmac
 import http.client
 import importlib.util
 import json
@@ -448,6 +451,151 @@ class ObservabilityTests(unittest.TestCase):
         self.assertEqual(payload["service"], "scp5g")
         self.assertIn("namf-comm", payload["routes"])
         self.assertIsNone(payload["nrf"])
+        self.assertEqual(payload["oauth2"], {"enabled": False})
+
+
+def _mint_jwt(claims, secret="test-secret", alg="HS256"):
+    def enc(obj):
+        raw = json.dumps(obj, separators=(",", ":")).encode()
+        return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+    header = {"alg": alg, "typ": "JWT"}
+    signing_input = f"{enc(header)}.{enc(claims)}"
+    if alg == "HS256":
+        sig = hmac.new(
+            secret.encode(), signing_input.encode(), hashlib.sha256
+        ).digest()
+    else:
+        sig = b""
+    return signing_input + "." + base64.urlsafe_b64encode(sig).rstrip(b"=").decode()
+
+
+def _valid_claims(**overrides):
+    claims = {
+        "sub": "smf-instance-1",
+        "iss": "custom-nrf",
+        "aud": "AMF",
+        "exp": int(time.time()) + 300,
+    }
+    claims.update(overrides)
+    return claims
+
+
+class OAuth2ValidatorTests(unittest.TestCase):
+    def setUp(self):
+        self.validator = scp5g.OAuth2Validator(
+            "test-secret", audience="AMF", issuer="custom-nrf"
+        )
+
+    def test_valid_token_returns_claims(self):
+        token = _mint_jwt(_valid_claims())
+        claims = self.validator.validate(f"Bearer {token}")
+        self.assertEqual(claims["sub"], "smf-instance-1")
+
+    def test_missing_and_malformed_rejected(self):
+        for header in (None, "", "Basic abc", "Bearer only.two"):
+            with self.assertRaises(scp5g.AuthError):
+                self.validator.validate(header)
+
+    def test_expired_and_bad_signature_rejected(self):
+        expired = _mint_jwt(_valid_claims(exp=int(time.time()) - 10))
+        with self.assertRaises(scp5g.AuthError):
+            self.validator.validate(f"Bearer {expired}")
+        forged = _mint_jwt(_valid_claims(), secret="wrong-secret")
+        with self.assertRaises(scp5g.AuthError):
+            self.validator.validate(f"Bearer {forged}")
+
+    def test_alg_none_rejected(self):
+        token = _mint_jwt(_valid_claims(), alg="none")
+        with self.assertRaises(scp5g.AuthError):
+            self.validator.validate(f"Bearer {token}")
+
+    def test_audience_and_issuer_mismatch_rejected(self):
+        wrong_aud = _mint_jwt(_valid_claims(aud="SMF"))
+        with self.assertRaises(scp5g.AuthError):
+            self.validator.validate(f"Bearer {wrong_aud}")
+        wrong_iss = _mint_jwt(_valid_claims(iss="evil-nrf"))
+        with self.assertRaises(scp5g.AuthError):
+            self.validator.validate(f"Bearer {wrong_iss}")
+
+    def test_unconfigured_validator_fails_closed(self):
+        validator = scp5g.OAuth2Validator(None)
+        self.assertFalse(validator.configured)
+        with self.assertRaises(scp5g.AuthError):
+            validator.validate(f"Bearer {_mint_jwt(_valid_claims())}")
+
+    def test_loader_disabled_by_default_and_fail_closed_when_enabled(self):
+        self.assertIsNone(scp5g.load_oauth2_validator({}))
+        validator = scp5g.load_oauth2_validator(
+            {"SCP5G_OAUTH2_ENABLED": "true"}
+        )
+        self.assertIsNotNone(validator)
+        self.assertFalse(validator.configured)
+        validator = scp5g.load_oauth2_validator({
+            "SCP5G_OAUTH2_ENABLED": "true",
+            "SCP5G_OAUTH2_HMAC_SECRET": "test-secret",
+            "SCP5G_OAUTH2_AUDIENCE": "AMF",
+        })
+        self.assertTrue(validator.configured)
+        self.assertEqual(validator.audience, "AMF")
+
+
+class OAuth2ProxyTests(unittest.TestCase):
+    def setUp(self):
+        self.upstream = StubUpstream("amf").__enter__()
+        self.addCleanup(self.upstream.server.shutdown)
+        self.validator = scp5g.OAuth2Validator(
+            "test-secret", audience="AMF", issuer="custom-nrf"
+        )
+        self.server = scp5g.make_server(
+            "127.0.0.1", 0,
+            routes={"namf-comm": self.upstream.base},
+            nf_targets={},
+            oauth2_validator=self.validator,
+        )
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(
+            target=self.server.serve_forever, daemon=True
+        )
+        self.thread.start()
+        self.addCleanup(self.server.shutdown)
+
+    def _call(self, method, path, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request(method, path, headers=headers or {})
+        resp = conn.getresponse()
+        data = resp.read()
+        conn.close()
+        return resp, data
+
+    def test_no_token_401_and_upstream_not_called(self):
+        resp, data = self._call("GET", "/namf-comm/v1/x")
+        self.assertEqual(resp.status, 401)
+        self.assertIn("Bearer", resp.getheader("WWW-Authenticate") or "")
+        self.assertEqual(json.loads(data)["status"], 401)
+        self.assertEqual(self.upstream.requests, [])
+
+    def test_valid_token_proxied_and_consumer_forwarded(self):
+        token = _mint_jwt(_valid_claims())
+        resp, _data = self._call(
+            "GET", "/namf-comm/v1/x",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        self.assertEqual(resp.status, 200)
+        seen = {
+            k.lower(): v
+            for k, v in self.upstream.requests[-1]["headers"].items()
+        }
+        self.assertEqual(seen.get("x-consumer-nf-id"), "smf-instance-1")
+        self.assertEqual(seen.get("authorization"), f"Bearer {token}")
+
+    def test_health_and_status_stay_open_when_auth_enabled(self):
+        resp, _data = self._call("GET", "/health")
+        self.assertEqual(resp.status, 200)
+        resp, data = self._call("GET", "/status")
+        self.assertEqual(resp.status, 200)
+        payload = json.loads(data)
+        self.assertTrue(payload["oauth2"]["enabled"])
+        self.assertTrue(payload["oauth2"]["configured"])
 
 
 if __name__ == "__main__":

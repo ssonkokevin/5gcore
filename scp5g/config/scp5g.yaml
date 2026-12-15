@@ -5,6 +5,10 @@ scp5g:
   #   SCP5G_NF_TARGETS={"amf-instance":"http://custom-amf:8001"}
   #   SCP5G_FAILURE_THRESHOLD=3   (consecutive failures before ejection)
   #   SCP5G_EJECT_SECONDS=30      (outlier ejection duration)
+  #   SCP5G_OAUTH2_ENABLED=false  (true = require HS256 bearer JWT)
+  #   SCP5G_OAUTH2_HMAC_SECRET=   (shared secret; unset+enabled = fail-closed)
+  #   SCP5G_OAUTH2_AUDIENCE=      (optional required aud claim)
+  #   SCP5G_OAUTH2_ISSUER=        (optional required iss claim)
   routes:
     namf-comm: "http://custom-amf:8001"
     nsmf-pdusession: "http://custom-smf:7777"

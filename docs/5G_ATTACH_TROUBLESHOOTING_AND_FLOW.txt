@@ -997,6 +997,33 @@ Problem 29 — SCP slice 2 + observability: weighted selection,
       ObservabilityTests (tests/test_scp5g.py, 21 tests); full
       suite 632 OK (7 skipped).
 
+Problem 30 — SCP slice 3: OAuth2 bearer validation (optional,
+  fail-closed). Implemented in scp5g/src/scp5g_server.py
+  (OAuth2Validator, stdlib HS256 JWT): when
+  SCP5G_OAUTH2_ENABLED=true, proxied requests require
+  Authorization: Bearer <HS256 JWT> signed with
+  SCP5G_OAUTH2_HMAC_SECRET; exp required, nbf honoured,
+  SCP5G_OAUTH2_ISSUER / SCP5G_OAUTH2_AUDIENCE enforced when set;
+  alg != HS256 rejected (none/RS256 confusion-safe). Enabled
+  without secret = fail-closed (every proxied request 401,
+  server log warns). Disabled by default -> existing lab/direct
+  flows unchanged. Rejections: 401 + WWW-Authenticate: Bearer,
+  metric scp5g_auth_failures_total and
+  scp5g_requests_total{route="unauthenticated",status="401"}.
+  /health, /metrics, /status remain open for probes/scraping;
+  /status oauth2 section shows enabled/configured/fail_closed/
+  audience/issuer (never the secret). On success the JWT sub is
+  forwarded as X-Consumer-Nf-Id (unless caller set it) and logged
+  as consumer=...; the Authorization header is forwarded to the
+  producer unchanged for downstream validation. Lab scope note:
+  shared-secret HS256 stands in for the TS 29.510 NRF-token /
+  RS256-JWKS flow until the NRF OAuth2 token endpoint exists;
+  validation point and failure behaviour are the production
+  shape. Compose passes SCP5G_OAUTH2_* (defaults disabled/empty
+  in .env.example). Tests: OAuth2ValidatorTests +
+  OAuth2ProxyTests (31 tests in tests/test_scp5g.py); full suite
+  642 OK (7 skipped), stack contract OK.
+
 ================================================================================
 SECTION 5 — WHAT IS STILL NOT IMPLEMENTED (FUTURE WORK)
 ================================================================================
@@ -1022,13 +1049,16 @@ From KILOCODE_HANDOFF.md, the remaining gates in order:
    6. 5G SCP (Service Communication Proxy): indirect SBI routing
       gateway (NRF discovery, authorization, load balancing) —
       the HTTPS counterpart of DRA/STP. Initial proxy + NRF-backed
-      dynamic routing + weighted selection/observability DONE
-      2026-12-14/15 (Problems 28-29: scp5g service, NRF discovery
-      client with cached TTL, capacity/priority smooth WRR,
-      outlier ejection, trace-id, /metrics, /status, scaffold
-      profile, tests). Remaining: OAuth2 token handling, mTLS
+       dynamic routing + weighted selection/observability +
+       OAuth2 validation DONE
+       2026-12-14/15 (Problems 28-30: scp5g service, NRF discovery
+       client with cached TTL, capacity/priority smooth WRR,
+       outlier ejection, trace-id, /metrics, /status, optional
+       fail-closed HS256 OAuth2, scaffold
+       profile, tests). Remaining: mTLS
       termination, tenant-aware routing (PLMN/S-NSSAI), sticky
-      routing, putting an NF's SBI calls through the SCP, and
+      routing, putting an NF's SBI calls through the SCP, NRF
+      OAuth2 token endpoint + RS256/JWKS, and
       SEPP (inter-PLMN edge). NOT to be confused with the legacy
       CAMEL SCP, now renamed camel-scp (camel_scp/).
    7. Pre-existing test-suite hygiene: full-suite runs should now

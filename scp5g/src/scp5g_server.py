@@ -25,6 +25,20 @@ Slice 2 — weighted selection + observability (Omnicore-aligned):
     stays stateless and optional: NFs still work direct via NRF
     when it is not in their path.
 
+Slice 3 — OAuth2 bearer validation (optional, TS 29.510 / 33.501):
+  * When SCP5G_OAUTH2_ENABLED=true, proxied requests must carry a
+    valid HS256 JWT (Authorization: Bearer ...) verified locally
+    with SCP5G_OAUTH2_HMAC_SECRET; optional iss/aud enforcement
+    via SCP5G_OAUTH2_ISSUER / SCP5G_OAUTH2_AUDIENCE.
+  * Fail-closed: enabled-but-unconfigured rejects every proxied
+    request with 401 (never silently open). Disabled by default
+    so existing lab flows are unchanged. /health, /metrics and
+    /status stay reachable for probes/scraping.
+  * Consumer identity (JWT sub) is forwarded as X-Consumer-Nf-Id
+    and logged; the Authorization header itself is forwarded to
+    the producer NF unchanged. RS256/JWKS (NRF token endpoint)
+    is a later slice.
+
 Lab scope (deliberately minimal, stdlib only):
   * HTTP/1.1 reverse proxy; method, path+query, headers and body are
     forwarded verbatim (hop-by-hop headers stripped, response reframed
@@ -33,8 +47,9 @@ Lab scope (deliberately minimal, stdlib only):
     prefix -> base URL) merged over DEFAULT_ROUTES.
   * NF base URLs: SCP5G_NF_BASE_URLS (JSON object nfType -> base URL).
   * NRF targets: SCP5G_NF_TARGETS (JSON object nfInstanceId -> base URL).
-  * No OAuth2 (TS 29.510 / 33.501) or TLS termination yet. SEPP is
-    the inter-PLMN variant and is out of scope.
+  * Optional OAuth2 validation (HS256, slice 3); no TLS
+    termination yet. SEPP is the inter-PLMN variant and is out
+    of scope.
 
 This is NOT the legacy CAMEL/INAP SCP (see camel_scp/); the name
 collision is historical.
@@ -42,6 +57,9 @@ collision is historical.
 Run:  python scp5g_server.py   (SCP5G_HOST/SCP5G_PORT, default 0.0.0.0:8080)
 """
 
+import base64
+import hashlib
+import hmac
 import http.client
 import json
 import logging
@@ -146,6 +164,108 @@ def load_nf_base_urls() -> Dict[str, str]:
     return urls
 
 
+class AuthError(ValueError):
+    """Bearer token missing/invalid — proxied request is rejected 401."""
+
+
+def _b64url_decode(segment: str) -> bytes:
+    return base64.urlsafe_b64decode(segment + "=" * (-len(segment) % 4))
+
+
+class OAuth2Validator:
+    """Local HS256 JWT bearer validation (stdlib only).
+
+    Lab-grade slice of TS 29.510 OAuth2: the SCP verifies the
+    consumer NF's access token before routing. Enabled-but-
+    unconfigured (no secret) fails closed. exp is required;
+    iss/aud are enforced only when configured on the validator.
+    """
+
+    def __init__(self, secret=None, audience=None, issuer=None, leeway=0.0):
+        self._secret = secret.encode() if isinstance(secret, str) else secret
+        self.audience = audience or None
+        self.issuer = issuer or None
+        self.leeway = float(leeway)
+
+    @property
+    def configured(self) -> bool:
+        return bool(self._secret)
+
+    def validate(self, authorization: Optional[str]) -> Dict:
+        if not self._secret:
+            raise AuthError("oauth2 validator not configured")
+        if not authorization:
+            raise AuthError("missing Authorization header")
+        scheme, _, token = authorization.partition(" ")
+        if scheme.lower() != "bearer" or not token.strip():
+            raise AuthError("expected Bearer token")
+        parts = token.strip().split(".")
+        if len(parts) != 3:
+            raise AuthError("malformed JWT")
+        try:
+            header = json.loads(_b64url_decode(parts[0]))
+            claims = json.loads(_b64url_decode(parts[1]))
+            signature = _b64url_decode(parts[2])
+        except ValueError as exc:
+            raise AuthError(f"malformed JWT: {exc}") from exc
+        if not isinstance(header, dict) or header.get("alg") != "HS256":
+            raise AuthError("unsupported JWT alg (HS256 only)")
+        expected = hmac.new(
+            self._secret,
+            f"{parts[0]}.{parts[1]}".encode(),
+            hashlib.sha256,
+        ).digest()
+        if not hmac.compare_digest(expected, signature):
+            raise AuthError("bad JWT signature")
+        if not isinstance(claims, dict):
+            raise AuthError("JWT claims must be an object")
+        now = time.time()
+        exp = claims.get("exp")
+        if exp is None:
+            raise AuthError("JWT missing exp")
+        try:
+            exp = float(exp)
+        except (TypeError, ValueError) as exc:
+            raise AuthError("JWT exp is not numeric") from exc
+        if now > exp + self.leeway:
+            raise AuthError("JWT expired")
+        nbf = claims.get("nbf")
+        if nbf is not None:
+            try:
+                if now < float(nbf) - self.leeway:
+                    raise AuthError("JWT not yet valid")
+            except (TypeError, ValueError) as exc:
+                raise AuthError("JWT nbf is not numeric") from exc
+        if self.issuer and claims.get("iss") != self.issuer:
+            raise AuthError("JWT issuer mismatch")
+        if self.audience:
+            aud = claims.get("aud")
+            audiences = [aud] if isinstance(aud, str) else list(aud or [])
+            if self.audience not in audiences:
+                raise AuthError("JWT audience mismatch")
+        return claims
+
+
+def load_oauth2_validator(environ=None) -> Optional[OAuth2Validator]:
+    env = os.environ if environ is None else environ
+    if env.get("SCP5G_OAUTH2_ENABLED", "").strip().lower() not in (
+        "1", "true", "yes", "on",
+    ):
+        return None
+    secret = env.get("SCP5G_OAUTH2_HMAC_SECRET", "") or None
+    validator = OAuth2Validator(
+        secret,
+        audience=env.get("SCP5G_OAUTH2_AUDIENCE") or None,
+        issuer=env.get("SCP5G_OAUTH2_ISSUER") or None,
+    )
+    if not secret:
+        log.warning(
+            "SCP5G_OAUTH2_ENABLED but SCP5G_OAUTH2_HMAC_SECRET unset; "
+            "failing closed (all proxied requests 401)"
+        )
+    return validator
+
+
 class SCPMetrics:
     """Thread-safe in-process counters rendered as Prometheus text."""
 
@@ -153,6 +273,7 @@ class SCPMetrics:
         self._lock = threading.Lock()
         self._requests: Dict[Tuple[str, int], int] = {}
         self._upstream_errors: Dict[str, int] = {}
+        self._auth_failures = 0
 
     @staticmethod
     def _label(value: str) -> str:
@@ -167,6 +288,10 @@ class SCPMetrics:
         with self._lock:
             self._upstream_errors[route] = self._upstream_errors.get(route, 0) + 1
 
+    def inc_auth_failure(self) -> None:
+        with self._lock:
+            self._auth_failures += 1
+
     def render(self, nrf_client: Optional["NRFClient"] = None) -> str:
         lines = [
             "# HELP scp5g_requests_total Proxied requests by route and upstream status.",
@@ -175,6 +300,7 @@ class SCPMetrics:
         with self._lock:
             requests = dict(self._requests)
             errors = dict(self._upstream_errors)
+            auth_failures = self._auth_failures
         for (route, status), count in sorted(requests.items()):
             lines.append(
                 'scp5g_requests_total{route="%s",status="%d"} %d'
@@ -198,6 +324,9 @@ class SCPMetrics:
             "scp5g_nrf_discovery_failures_total %d"
             % (nrf_client.discovery_failures if nrf_client else 0)
         )
+        lines.append("# HELP scp5g_auth_failures_total Rejected unauthenticated proxied requests.")
+        lines.append("# TYPE scp5g_auth_failures_total counter")
+        lines.append("scp5g_auth_failures_total %d" % auth_failures)
         return "\n".join(lines) + "\n"
 
 
@@ -447,6 +576,7 @@ class SCP5GHandler(BaseHTTPRequestHandler):
     nf_base_urls: Dict[str, str] = {}
     prefix_to_nf_type: Dict[str, str] = {}
     metrics: SCPMetrics = SCPMetrics()
+    oauth2_validator: Optional[OAuth2Validator] = None
     started_at: float = time.time()
     upstream_timeout = 10.0
 
@@ -460,11 +590,13 @@ class SCP5GHandler(BaseHTTPRequestHandler):
             or uuid.uuid4().hex
         )
 
-    def _send_json(self, status: int, payload: Dict) -> None:
+    def _send_json(self, status: int, payload: Dict, extra_headers=None) -> None:
         body = json.dumps(payload).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/problem+json")
         self.send_header("X-Trace-Id", getattr(self, "_trace_id_value", ""))
+        for key, value in (extra_headers or {}).items():
+            self.send_header(key, value)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         if self.command != "HEAD":
@@ -491,6 +623,17 @@ class SCP5GHandler(BaseHTTPRequestHandler):
                 if client is not None
                 else None
             ),
+            "oauth2": (
+                {
+                    "enabled": True,
+                    "configured": self.oauth2_validator.configured,
+                    "fail_closed": not self.oauth2_validator.configured,
+                    "audience": self.oauth2_validator.audience,
+                    "issuer": self.oauth2_validator.issuer,
+                }
+                if self.oauth2_validator is not None
+                else {"enabled": False}
+            ),
         }
 
     def _proxy(self) -> None:
@@ -511,6 +654,31 @@ class SCP5GHandler(BaseHTTPRequestHandler):
         if self.path == "/status":
             self._send_json(200, self._status_payload())
             return
+        self._consumer_id = None
+        if self.oauth2_validator is not None:
+            try:
+                claims = self.oauth2_validator.validate(
+                    self.headers.get("Authorization")
+                )
+            except AuthError as exc:
+                self.metrics.inc_auth_failure()
+                self.metrics.inc_request("unauthenticated", 401)
+                log.info(
+                    "auth rejected %s %s trace=%s: %s",
+                    self.command, self.path, self._trace_id_value, exc,
+                )
+                self._send_json(
+                    401,
+                    {
+                        "title": "unauthenticated",
+                        "status": 401,
+                        "detail": str(exc),
+                    },
+                    {"WWW-Authenticate": "Bearer"},
+                )
+                return
+            consumer = claims.get("sub") or claims.get("nfInstanceId")
+            self._consumer_id = str(consumer) if consumer else None
         resolved = resolve_target_full(
             self.path,
             self.headers.get("3gpp-Sbi-Target-Nf-Id"),
@@ -547,6 +715,10 @@ class SCP5GHandler(BaseHTTPRequestHandler):
         }
         headers["X-Forwarded-For"] = self.client_address[0]
         headers["X-Trace-Id"] = self._trace_id_value
+        if self._consumer_id and "x-consumer-nf-id" not in {
+            k.lower() for k in headers
+        }:
+            headers["X-Consumer-Nf-Id"] = self._consumer_id
         conn_cls = (
             http.client.HTTPSConnection
             if parts.scheme == "https"
@@ -579,8 +751,9 @@ class SCP5GHandler(BaseHTTPRequestHandler):
         self.metrics.inc_request(label, resp.status)
         self._record_outcome(instance_id, resp.status < 500)
         log.info(
-            "%s %s -> %s [%s] -> %d trace=%s",
-            self.command, self.path, base, label, resp.status, self._trace_id_value,
+            "%s %s -> %s [%s] -> %d trace=%s consumer=%s",
+            self.command, self.path, base, label, resp.status,
+            self._trace_id_value, self._consumer_id,
         )
         self.send_response(resp.status)
         for key, value in resp.getheaders():
@@ -610,6 +783,7 @@ def make_server(
     nf_base_urls=None,
     prefix_to_nf_type=None,
     metrics=None,
+    oauth2_validator=None,
 ):
     handler = type("BoundSCP5GHandler", (SCP5GHandler,), {
         "routes": routes if routes is not None else load_routes(),
@@ -620,6 +794,7 @@ def make_server(
         if prefix_to_nf_type is not None
         else dict(DEFAULT_PREFIX_TO_NF_TYPE),
         "metrics": metrics if metrics is not None else SCPMetrics(),
+        "oauth2_validator": oauth2_validator,
         "started_at": time.time(),
     })
     return ThreadingHTTPServer((host, port), handler)
@@ -635,10 +810,15 @@ def main() -> None:
         failure_threshold=int(os.getenv("SCP5G_FAILURE_THRESHOLD", "3")),
         eject_seconds=float(os.getenv("SCP5G_EJECT_SECONDS", "30")),
     )
-    server = make_server(host, port, nrf_client=nrf_client)
+    oauth2_validator = load_oauth2_validator()
+    server = make_server(
+        host, port, nrf_client=nrf_client, oauth2_validator=oauth2_validator
+    )
     log.info(
-        "SCP5G listening on %s:%d nrf=%s routes=%s",
-        host, port, nrf_client.base_url, sorted(server.RequestHandlerClass.routes),
+        "SCP5G listening on %s:%d nrf=%s oauth2=%s routes=%s",
+        host, port, nrf_client.base_url,
+        "enabled" if oauth2_validator is not None else "disabled",
+        sorted(server.RequestHandlerClass.routes),
     )
     try:
         server.serve_forever()
