@@ -48,6 +48,7 @@ class FakeCHFHandler(BaseHTTPRequestHandler):
     create_count = 0
     update_count = 0
     release_count = 0
+    last_create_body = None
 
     def _send_json(self, code, body=None):
         data = (json.dumps(body) if body is not None else "").encode()
@@ -64,6 +65,7 @@ class FakeCHFHandler(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(length).decode()) if length else {}
         if path == "/nchf-convergedcharging/v3/chargingdata":
             FakeCHFHandler.create_count += 1
+            FakeCHFHandler.last_create_body = body
             ref = f"ch-{FakeCHFHandler.create_count:04d}"
             FakeCHFHandler.sessions[ref] = body
             self._send_json(201, {
@@ -215,6 +217,62 @@ class NchfIntegrationTests(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(FakeCHFHandler.release_count, 1)
 
+    def test_pcf_rating_group_passed_to_chf(self):
+        """PCF provisions charging profile (ratingGroup) per APN; SMF
+        extracts it from chgDecs and passes to CHF Create."""
+        engine = self._make_engine()
+        ctx = SmContext(
+            sm_context_ref="ref-3", supi="imsi-001010000000193",
+            pdu_session_id=1, dnn="internet", s_nssai={"sst": 1},
+            serving_nf_id="amf-1", guami={},
+            request_type=RequestType.INITIAL_REQUEST,
+            access_type=AccessType.ACCESS_3GPP,
+            rat_type=RatType.NR,
+        )
+        ctx.upf_ipv4 = "127.0.0.1"
+        ctx.upf_n4_port = 8805
+        ctx.up_f_seid = 1
+        ctx.urr_id = 7
+        ctx.cp_f_seid = 100
+        engine.pfcp_client = SimpleNamespace(
+            associations={},
+            session_establishment=lambda *a, **k: (True, {}),
+            association_setup=lambda *a, **k: True,
+        )
+        # PCF returns a charging profile with ratingGroup=20 for this APN
+        engine._create_pcf_policy = lambda c: {
+            "smPolicyId": "pol-1",
+            "pccRules": {},
+            "chgDecs": {
+                "chg-1": {
+                    "chgId": "chg-1",
+                    "meteringMethod": "VOLUME",
+                    "ratingGroup": 20,
+                    "online": True,
+                    "offline": False,
+                },
+            },
+        }
 
-if __name__ == "__main__":
-    unittest.main()
+        original = engine._program_volume_quota
+        engine._program_volume_quota = lambda c, v: None
+        try:
+            resp, code, headers = engine.create_sm_context({
+                "supi": "imsi-001010000000193",
+                "pduSessionId": 1,
+                "dnn": "internet",
+                "sNssai": {"sst": 1},
+                "requestType": "INITIAL_REQUEST",
+            })
+        finally:
+            engine._program_volume_quota = original
+
+        self.assertEqual(code, 201)
+        sm_ref = resp["smContextRef"]
+        ctx = engine.sm_contexts[sm_ref]
+        # SMF extracted ratingGroup=20 from PCF chgDecs
+        self.assertEqual(ctx.rating_group, 20)
+        # SMF passed ratingGroup=20 to CHF Create
+        self.assertEqual(FakeCHFHandler.last_create_body.get("ratingGroup"), 20)
+        # CHF used ratingGroup=20 in its response grant
+        self.assertEqual(FakeCHFHandler.sessions["ch-0002"]["ratingGroup"], 20)

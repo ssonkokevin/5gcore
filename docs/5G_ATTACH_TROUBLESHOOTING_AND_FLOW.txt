@@ -1759,9 +1759,30 @@ Problem 41 — B2: SMF->CHF converged charging integration — DONE 2026-12-15.
   http://s3c-chf:8080/health -> {"status":"ok"...}; POST
   /chargingdata -> 201 with chargingDataRef + grant; POST
   /chargingdata/{ref}/release -> 204; GET /status shows sessions: [].
-  Still TODO (B3): SMF rating-group provisioning from PCF/UDM profiles,
-  Gy/Ro via ocs_client.py, CGRateS production flip (CGRATES_ENABLED=true),
-  per-subscriber balance, CDR search API, session abort OAM endpoint.
+  Still TODO (B3): Gy/Ro via ocs_client.py, CGRateS production flip
+  (CGRATES_ENABLED=true), per-subscriber balance, session abort OAM endpoint.
+
+Problem 42 — B3: PCF per-APN charging profile + CHF CDR search API — DONE 2026-12-15.
+  PCF now provisions per-APN charging profiles with ratingGroup (chgDecs in
+  Npcf_SMPolicyControl). SMF extracts the ratingGroup from PCF chgDecs and
+  passes it to CHF Create, so "PCF creates policy for an APN -> CHF bills
+  that APN's traffic" works end to end. CHF uses the PCF-provisioned
+  ratingGroup for CGRateS and CDR instead of the DNN hardcoded default.
+  CHF gained a CDR search API for GUI console billing monitoring:
+    GET /cdr?ref=...  -> search by chargingDataRef
+    GET /cdr?supi=... -> search by subscriber
+    GET /cdr?dnn=...  -> search by APN/DNN
+    GET /cdr/session-count -> total CDR count
+  CDRs are stored in memory (last 10000) and optionally to
+  cdr_YYYYMMDD.jsonl when OFFLINE_CHARGING_ENABLED=true.
+  Files: pcf/src/pcf_server.py (charging profiles already existed with
+  ratingGroup; no change needed), smf/src/smf_server.py (_apply_policy_charging,
+  rating_group on SmContext, pass to NchfClient.create), chf/src/chf_server.py
+  (ratingGroup override from request body, CDR storage, GET /cdr endpoints),
+  tests/test_smf_charging.py (PCF ratingGroup test), tests/test_chf.py (CDR
+  search tests). Full suite 702 OK (7 skipped), contract 37 services.
+  VM smoke: POST /chargingdata with ratingGroup in body -> CHF uses it in
+  grant response; GET /cdr?ref=... returns the emitted CDR.
 
 ================================================================================
 SECTION 5 — WHAT IS STILL NOT IMPLEMENTED (FUTURE WORK)

@@ -175,6 +175,11 @@ class ChargingSession:
 SESSIONS: Dict[str, ChargingSession] = {}
 SESSIONS_LOCK = threading.Lock()
 
+# In-memory CDR store for GUI console billing monitoring (Appendix B).
+# CDRs are appended on session release and can be queried by ref/supi/dnn.
+CDRS: List[Dict[str, Any]] = []
+CDRS_LOCK = threading.Lock()
+
 # Charging ID sequence per TS 32.251 clause 5.2.1.6 (24 bits per node_id)
 charging_id_seq = 0
 charging_id_lock = threading.Lock()
@@ -305,6 +310,11 @@ def emit_cdr(session: ChargingSession, success: bool, cause: str = "") -> None:
                 f.write(json.dumps(cdr) + "\n")
         except Exception as exc:
             log.warning("Failed to write offline CDR file: %s", exc)
+    with CDRS_LOCK:
+        CDRS.append(cdr)
+        # Keep only the last 10000 CDRs in memory
+        if len(CDRS) > 10000:
+            del CDRS[:-10000]
 
 
 # ---------------------------------------------------------------------------
@@ -427,6 +437,17 @@ class CHFHandler(BaseHTTPRequestHandler):
 
         charging_data_ref = f"ch-{uuid.uuid4().hex[:16]}"
         session = ChargingSession(charging_data_ref, body)
+
+        # PCF-provisioned ratingGroup overrides the DNN-based default.
+        # This is how "PCF creates policy for an APN -> CHF bills that APN's
+        # traffic" works: PCF provisions a charging profile with a ratingGroup
+        # per DNN, SMF passes it here, and CHF uses it for CGRateS and CDR.
+        rg_override = body.get("ratingGroup")
+        if rg_override is not None:
+            try:
+                session.rating_group = int(rg_override)
+            except (TypeError, ValueError):
+                pass
 
         quota = CG.initiate(charging_data_ref, session.supi, session.dnn, session.rating_group)
         session.grant_units(quota, CONFIG["time_limit_sec"])
@@ -559,7 +580,10 @@ class CHFHandler(BaseHTTPRequestHandler):
 
     # ---- observability -----------------------------------------------------
     def do_GET(self) -> None:
-        path = self.path.rstrip("/")
+        from urllib.parse import urlparse, parse_qs
+        parsed = urlparse(self.path)
+        path = parsed.path.rstrip("/")
+        query = parse_qs(parsed.query)
         if path == "/health":
             self._send_json(200, {
                 "status": "ok",
@@ -593,6 +617,32 @@ class CHFHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/plain; version=0.0.4")
             self.end_headers()
             self.wfile.write("\n".join(lines).encode("utf-8") + b"\n")
+            return
+        if path == "/cdr":
+            # CDR search for GUI console billing monitoring.
+            # Query params: ref (chargingDataRef), supi, dnn, limit
+            ref = (query.get("ref") or [None])[0]
+            supi = (query.get("supi") or [None])[0]
+            dnn = (query.get("dnn") or [None])[0]
+            try:
+                limit = int((query.get("limit") or ["100"])[0])
+            except ValueError:
+                limit = 100
+            with CDRS_LOCK:
+                results = list(CDRS)
+            if ref:
+                results = [c for c in results if c["chargingDataRef"] == ref]
+            if supi:
+                results = [c for c in results if c["supi"] == supi]
+            if dnn:
+                results = [c for c in results if c["dnn"] == dnn]
+            results = results[-limit:]
+            self._send_json(200, {"cdrs": results, "count": len(results), "returned": len(results)})
+            return
+        if path == "/cdr/session-count":
+            with CDRS_LOCK:
+                count = len(CDRS)
+            self._send_json(200, {"totalCdrCount": count})
             return
         self._send_json(404, {"cause": "NOT_FOUND", "path": self.path})
 

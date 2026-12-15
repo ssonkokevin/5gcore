@@ -303,5 +303,130 @@ class NchfClientTests(unittest.TestCase):
         self.assertTrue(client.release(ref, 500, 300))
 
 
+class CdrSearchTests(unittest.TestCase):
+    """CDR search API for GUI console billing monitoring."""
+
+    @classmethod
+    def setUpClass(cls):
+        from chf.src.chf_server import SESSIONS, CDRS, CHFHandler
+        SESSIONS.clear()
+        CDRS.clear()
+        cls.server = HTTPServer(("127.0.0.1", 0), CHFHandler)
+        cls.port = cls.server.server_address[1]
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def _post(self, path, body):
+        import urllib.request, urllib.error
+        data = json.dumps(body).encode()
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}",
+                                     data=data, method="POST",
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                raw = r.read().decode()
+                return r.status, (json.loads(raw) if raw.strip() else {})
+        except urllib.error.HTTPError as e:
+            raw = e.read().decode()
+            return e.code, (json.loads(raw) if raw.strip() else {})
+
+    def _get(self, path):
+        import urllib.request
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}{path}", timeout=5) as r:
+            return json.loads(r.read().decode())
+
+    def test_cdr_search_by_ref(self):
+        ref = self._post("/nchf-convergedcharging/v3/chargingdata", {
+            "nfConsumerIdentification": {"supi": "imsi-001010000000191"},
+            "invocationTimeStamp": "2026-01-01T00:00:00Z",
+            "invocationSequenceNumber": 1,
+            "notifyUri": "http://smf:7777/notify",
+            "pDUSessionChargingInformation": {
+                "pduSessionInformation": {
+                    "dnnId": "internet", "pduSessionID": 1,
+                    "sNSSAI": {"sst": 1, "sd": "010203"},
+                }
+            },
+        })[1]["chargingDataRef"]
+
+        self._post(f"/nchf-convergedcharging/v3/chargingdata/{ref}/release", {
+            "nfConsumerIdentification": {"supi": "imsi-001010000000191"},
+            "invocationTimeStamp": "2026-01-01T00:00:02Z",
+            "invocationSequenceNumber": 2,
+            "multipleUnitUsage": [],
+        })[1]
+
+        result = self._get(f"/cdr?ref={ref}")
+        self.assertEqual(result["count"], 1)
+        self.assertEqual(result["returned"], 1)
+        self.assertEqual(result["cdrs"][0]["chargingDataRef"], ref)
+        self.assertEqual(result["cdrs"][0]["supi"], "imsi-001010000000191")
+        self.assertEqual(result["cdrs"][0]["dnn"], "internet")
+
+    def test_cdr_search_by_supi(self):
+        for dnn in ("internet", "ims"):
+            ref = self._post("/nchf-convergedcharging/v3/chargingdata", {
+                "nfConsumerIdentification": {"supi": "imsi-001010000000192"},
+                "invocationTimeStamp": "2026-01-01T00:00:00Z",
+                "invocationSequenceNumber": 1,
+                "notifyUri": "http://smf:7777/notify",
+                "pDUSessionChargingInformation": {
+                    "pduSessionInformation": {
+                        "dnnId": dnn, "pduSessionID": 1,
+                        "sNSSAI": {"sst": 1},
+                    }
+                },
+            })[1]["chargingDataRef"]
+            self._post(f"/nchf-convergedcharging/v3/chargingdata/{ref}/release", {
+                "nfConsumerIdentification": {"supi": "imsi-001010000000192"},
+                "invocationTimeStamp": "2026-01-01T00:00:02Z",
+                "invocationSequenceNumber": 2,
+                "multipleUnitUsage": [],
+            })[1]
+
+        result = self._get("/cdr?supi=imsi-001010000000192")
+        self.assertEqual(result["count"], 2)
+        self.assertEqual(result["returned"], 2)
+
+    def test_cdr_search_by_dnn(self):
+        refs = []
+        for dnn in ("internet", "iot"):
+            ref = self._post("/nchf-convergedcharging/v3/chargingdata", {
+                "nfConsumerIdentification": {"supi": "imsi-001010000000193"},
+                "invocationTimeStamp": "2026-01-01T00:00:00Z",
+                "invocationSequenceNumber": 1,
+                "notifyUri": "http://smf:7777/notify",
+                "pDUSessionChargingInformation": {
+                    "pduSessionInformation": {
+                        "dnnId": dnn, "pduSessionID": 1,
+                        "sNSSAI": {"sst": 1},
+                    }
+                },
+            })[1]["chargingDataRef"]
+            refs.append((dnn, ref))
+
+        for dnn, ref in refs:
+            self._post(f"/nchf-convergedcharging/v3/chargingdata/{ref}/release", {
+                "nfConsumerIdentification": {"supi": "imsi-001010000000193"},
+                "invocationTimeStamp": "2026-01-01T00:00:02Z",
+                "invocationSequenceNumber": 2,
+                "multipleUnitUsage": [],
+            })[1]
+
+        result = self._get("/cdr?dnn=iot")
+        self.assertEqual(result["count"], 1)
+        self.assertEqual(result["cdrs"][0]["dnn"], "iot")
+
+    def test_cdr_session_count(self):
+        result = self._get("/cdr/session-count")
+        self.assertIn("totalCdrCount", result)
+        self.assertIsInstance(result["totalCdrCount"], int)
+
+
 if __name__ == "__main__":
     unittest.main()

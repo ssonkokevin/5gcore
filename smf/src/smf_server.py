@@ -331,6 +331,7 @@ class SmContext:
     granted_volume_bytes: int = 0
     granted_time_sec: int = 0
     gpsi: Optional[str] = None
+    rating_group: int = 1
     
     # Policy
     session_ambr: Dict[str, str] = field(default_factory=dict)
@@ -1169,6 +1170,7 @@ class NchfClient:
         s_nssai: Dict,
         notify_uri: str,
         charging_characteristics: Optional[str],
+        rating_group: int = 1,
     ) -> Optional[Dict]:
         """INITIAL: create a charging session and return granted quota."""
         body = {
@@ -1189,6 +1191,7 @@ class NchfClient:
             },
             "requestType": "INITIAL_REQUEST",
             "chargingCharacteristics": charging_characteristics or "",
+            "ratingGroup": rating_group,
         }
         code, resp = self._post("/chargingdata", body)
         if code == 201 and resp:
@@ -1735,6 +1738,23 @@ class SMFEngine:
             self.upf_selector.release_upf(ctx.upf_node_id)
             return {"cause": "PFCP_SESSION_ESTABLISHMENT_FAILED"}, 500, {}
 
+        # Create policy association with PCF — must run before CHF so the
+        # PCF-provisioned ratingGroup (per-APN charging profile) can be
+        # passed to the CHF charging session.
+        pcf_resp = self._create_pcf_policy(ctx)
+        if pcf_resp:
+            ctx.pcf_smpolicy_id = pcf_resp.get("smPolicyId")
+            ctx.pcc_rules = pcf_resp.get("pccRules", {})
+            # Apply QoS from policy
+            self._apply_policy_qos(ctx, pcf_resp)
+            # Extract charging profile (ratingGroup) from PCF chgDecs
+            self._apply_policy_charging(ctx, pcf_resp)
+        else:
+            log.warning(
+                "SM context %s: no PCF policy created, using default QoS flows",
+                sm_context_ref,
+            )
+
         # Converged charging (Option B): create charging session at CHF.
         # On failure the session still comes up without charging (graceful
         # degradation) so a momentarily-down CHF never blocks attach.
@@ -1743,13 +1763,14 @@ class SMFEngine:
         if nchf_client:
             notify_uri = f"http://{self.config.get('smf', {}).get('host', 's3c-smf')}:{self.config.get('smf', {}).get('sbi_port', 7777)}/nchf-notify"
             charging_result = nchf_client.create(
-            supi=ctx.supi,
-            dnn=ctx.dnn,
-            pdu_session_id=ctx.pdu_session_id,
-            s_nssai=ctx.s_nssai,
-            notify_uri=notify_uri,
-            charging_characteristics=ctx.charging_characteristics,
-        )
+                supi=ctx.supi,
+                dnn=ctx.dnn,
+                pdu_session_id=ctx.pdu_session_id,
+                s_nssai=ctx.s_nssai,
+                notify_uri=notify_uri,
+                charging_characteristics=ctx.charging_characteristics,
+                rating_group=ctx.rating_group,
+            )
         if charging_result:
             ctx.charging_data_ref = charging_result["charging_data_ref"]
             ctx.granted_volume_bytes = charging_result["granted_volume_bytes"]
@@ -1767,19 +1788,6 @@ class SMFEngine:
             log.warning(
                 "CHF create failed for %s; session continues without charging",
                 ctx.supi,
-            )
-        
-        # Create policy association with PCF
-        pcf_resp = self._create_pcf_policy(ctx)
-        if pcf_resp:
-            ctx.pcf_smpolicy_id = pcf_resp.get("smPolicyId")
-            ctx.pcc_rules = pcf_resp.get("pccRules", {})
-            # Apply QoS from policy
-            self._apply_policy_qos(ctx, pcf_resp)
-        else:
-            log.warning(
-                "SM context %s: no PCF policy created, using default QoS flows",
-                sm_context_ref,
             )
         
         # Create QoS flows
@@ -1980,7 +1988,25 @@ class SMFEngine:
                     reflective_qos=qos.get("reflectiveQos", False),
                 )
                 break
-    
+
+    def _apply_policy_charging(self, ctx: SmContext, policy: Dict):
+        """Extract charging profile (ratingGroup) from PCF chgDecs.
+
+        PCF provisions per-APN charging profiles via chgDecs. The first
+        ratingGroup found is applied to the charging session so that the
+        CHF knows which APN traffic is being billed under which rating
+        group (PCF -> APN policy -> CHF rating group).
+        """
+        chg_decs = policy.get("chgDecs", {}) or {}
+        for chg_id, chg in chg_decs.items():
+            rg = chg.get("ratingGroup")
+            if rg is not None:
+                try:
+                    ctx.rating_group = int(rg)
+                except (TypeError, ValueError):
+                    pass
+                break
+
     def _create_qos_flows(self, ctx: SmContext):
         # Default QoS flow
         qfi = 9
