@@ -1,0 +1,227 @@
+================================================================================
+5G SCP IN PRODUCTION — REALMS, PORTS, SCTP, AND HOW IT COMPARES TO STP/DRA
+================================================================================
+Written 2026-12-15. Companion to docs/5G_ATTACH_TROUBLESHOOTING_AND_FLOW.txt
+(Problems 28-34 for the build history, Problem 39 for provisioning APIs).
+Audience: whoever will configure the production deployment the way we
+configure an STP/DRA today.
+
+--------------------------------------------------------------------------------
+1. THE SHORT ANSWER
+--------------------------------------------------------------------------------
+  * The 5G SCP (Service Communication Proxy, our `scp5g`) is an HTTP
+    routing proxy for 5G service-based interfaces (SBI). It is the HTTPS
+    counterpart of a Diameter Routing Agent (DRA), NOT a replacement for
+    SCTP and NOT a Diameter node.
+  * Realms: Diameter routes by realm (DNS-like domain, e.g. "halm.com").
+    The SCP has no realm header. Its routing domains are:
+      - the PLMN (MCC+MNC, e.g. 001/001) — "which operator's network",
+      - the tenant (optional: X-Tenant-Id header, or PLMN + S-NSSAI) —
+        "which customer / MVNO / slice inside the PLMN",
+      - the NF type + instance identity (from the NRF profile).
+    One SCP serves one site's realm. Multi-site = one SCP per site,
+    each serving its own PLMN/tenants, discovering NFs site-locally.
+  * Ports: SCP listens on TCP 8080 (plain HTTP, lab) or TCP 8443 (TLS,
+    production slicewise — see slice 5 in the troubleshooting doc).
+    It never listens on SCTP. SCTP associations (N2 AMF<->gNB, port
+    38412) are completely untouched by the SCP and must stay direct.
+  * "SCTP association like Diameter": Diameter (Gy/Ro/Gx) can run over
+    TCP or SCTP on port 3868 with per-peer associations, watchdogs and
+    realms. The SCP analogue is: per-NF-type routes, NRF heartbeat as
+    the watchdog, ejection as peer-down handling, and TLS+OAuth2 as the
+    security layer. There is no SCP "association" to establish — each
+    HTTP request is routed independently (stateless proxy).
+
+--------------------------------------------------------------------------------
+2. STP/DRA -> 5G SCP CONCEPT MAP
+--------------------------------------------------------------------------------
+  Diameter world (today, 4G)        5G SCP world (our scp5g)
+  ------------------------------    ------------------------------------------
+  STP/DRA node (peer table)         SCP process (route table + NRF client)
+  Origin-Host / Origin-Realm        NF instance ID + PLMN in NRF profile
+  Destination-Host                  3gpp-Sbi-Target-Nf-Id header (explicit)
+  Destination-Realm routing         Path prefix -> NF type -> NRF discovery
+  Peer connection (CER/DWR)         NRF registration + heartbeat (10-30 s)
+  Peer down -> reroute              Instance ejection after N failures
+  Load balancing by peer priority/  Weighted selection by nfCapacity within
+    weight + session affinity         lowest nfPriority tier; sticky by
+                                      SUPI hash or 3gpp-Sbi-Binding pin
+  DRL/DRA realm config in OAM GUI   Env config: SCP5G_ROUTES (static prefix
+                                      routes), SCP5G_NF_BASE_URLS (fallback),
+                                      SCP5G_TENANT_NF_BASE_URLS (tenant),
+                                      SCP5G_DISCOVERY_FIRST (prefix list)
+  Diameter over TCP/SCTP 3868       HTTP/1.1 over TCP 8080, TLS 8443 in prod
+  Application IDs (Gy=16777238...)  SBI service names in the path
+                                      (/nudm-sdm/..., /npcf-..., /nchf-...)
+  AVP-level routing                 Path-prefix routing + binding header
+  Charging via DRA to OCS/CHF       Nchf via SCP to CHF (Option B); Gy/Ro
+                                      Diameter stays direct to OCS/DRA
+
+  Rule of thumb for operators: if you used to configure "which peer
+  serves realm X for application Y", you now configure "which NF type /
+  instance serves prefix Z at this site", and the NRF + SCP do the rest.
+
+--------------------------------------------------------------------------------
+3. SCTP — WHAT IT IS FOR, AND WHAT IT IS NOT FOR
+--------------------------------------------------------------------------------
+  * SCTP is used ONLY for control-plane radio associations:
+      - N2: AMF <-> gNB, port 38412 (NGAP). In the lab the gNB uses
+        host networking and connects to 127.0.0.1:38412.
+      - S1-MME (4G, future): MME <-> eNB, also SCTP.
+    These associations are long-lived, stream-based, and must NEVER go
+    through the SCP (the SCP speaks HTTP). Keep them inside the site,
+    never exposed outside the management/VLAN boundary.
+  * Diameter associations (Gy/Ro/Gx/S6a...) are TCP or SCTP on 3868,
+    established per peer with CER/DWR watchdogs. Example from our
+    IPLOOK reference capture (Hamilton MVNO, kept as the template for
+    our future Gy client):
+        Origin-Host:  gy02.system.com      Origin-Realm: system.com
+        Peer: dra.ocs.halm.com  10.1.12.111:3868  realm halm.com
+              weight 82, localPort 20003, watchdog 10 s, timeout 5 s
+        Peer: dra.ocs.halm.com  10.1.32.112:3868  realm halm.com
+              weight 20, localPort 20004, watchdog 10 s, timeout 5 s
+    i.e. per-peer local ports are ephemeral allocations per association;
+    the fixed well-known port is the peer's 3868. Our ocs_client.py
+    (Option B, Gy/Ro) will take the same fields: origin host/realm,
+    peer host/realm/IP/port, weight, watchdog.
+  * The SCP has none of this because HTTP requests are independent.
+    Its "watchdog" is the NRF heartbeat; its "peer down" is the
+    ejection timer (SCP5G_EJECT_SECONDS, default 30 s after
+    SCP5G_FAILURE_THRESHOLD=3 consecutive failures).
+
+--------------------------------------------------------------------------------
+4. PORT PLAN (LAB DEFAULTS; PRODUCTION KEEPS THE SAME NUMBERS INTERNALLY)
+--------------------------------------------------------------------------------
+  Listener                 Proto   Port    Published on host?  Notes
+  -----------------------  ------  ------  ------------------  ----------------
+  AMF N2 (NGAP)            SCTP    38412   lab only            never via SCP
+  AMF SBI                  TCP     8001    127.0.0.1 only      via SCP opt-in
+  AUSF SBI                 TCP     8085    core-net only       via SCP opt-in
+  SMF SBI (+admin APIs)    TCP     7777    127.0.0.1:8002      via SCP opt-in
+  PCF SBI                  TCP     7777    core-net only       via SCP opt-in
+  UDM SBI + provisioning   TCP     8080    127.0.0.1:8007      via SCP opt-in
+  UDR                    TCP     8006    core-net only
+  NRF                      TCP     8000    core-net only       discovery source
+  CHF SBI (Option B)     TCP     8080    core-net only       via SCP (B2)
+  SCP5G                    TCP     8080    core-net only       prod: 8443 TLS
+  UPF PFCP (N4)            UDP     8805    127.0.0.1:8806      never via SCP
+  UPF GTP-U (N3)           UDP     2152    container netns     never via SCP
+  SMF GTPv2-C (S5/S11)     UDP     2123    container only      4G converged
+  Diameter Gy/Ro/Gx        TCP     3868    site LAN only       per-peer assoc.
+  Prometheus (future)      TCP     9090    127.0.0.1 only
+
+  Hard rules (unchanged from the Claude production constraints):
+  never expose N2/N4/SBI/Diameter listeners to the internet; lab host
+  ports bind 127.0.0.1 only (${LAB_BIND_IP}); SCTP/UDP/TUN need host-
+  level placement (plain VM), not managed load balancers.
+
+--------------------------------------------------------------------------------
+5. PRODUCTION SCP SETUP (STEP BY STEP, STP/DRA-STYLE)
+--------------------------------------------------------------------------------
+  Step 1 — Place it. One SCP per site, TWO replicas for HA behind one
+    name (e.g. scp.site1.core.local), both stateless (all state is in
+    the NRF). No SCP in the data path (UPF/N3/N6 never touch it).
+  Step 2 — Give it core-net reachability to every NF and to the NRF.
+    Consumer NFs point at the SCP instead of the producer:
+        AUSF_UDM_ADDR=scp5g   SMF_UDM_ADDR=scp5g
+        SMF_PCF_ADDR=scp5g    SMF_CHF_ADDR=scp5g   (Option B)
+    (defaults remain direct; the SCP is fully optional — remove the
+    env and NFs fall back to direct NRF/static addressing.)
+  Step 3 — Routes. Defaults cover every in-tree SBI prefix. Override
+    per deployment with SCP5G_ROUTES='{"nudm-sdm":"http://udm:8080"}'
+    only when an NF lives at a non-default address. Prefer discovery:
+    SCP5G_DISCOVERY_FIRST='nudm-sdm,npcf-smpolicycontrol,
+    nchf-convergedcharging' once producers register with NRF profiles
+    carrying real addresses + nfCapacity.
+  Step 4 — Tenants/realms. For MVNO-style separation set
+    SCP5G_TENANT_NF_BASE_URLS='{"<tenant>":{"UDM":"http://udm-tenant:8080"}}'
+    and have callers send X-Tenant-Id (or rely on X-Plmn + X-S-Nssai).
+    Without tenant config, one PLMN = one routing realm.
+  Step 5 — Security. Production: enable TLS termination
+    (SCP5G_TLS_ENABLED/CERT/KEY/CA -> mTLS listener) and, once the NRF
+    OAuth2 token endpoint + RS256/JWKS validation lands, set
+    SCP5G_OAUTH2_ENABLED with the NRF issuer keys. (Today: optional
+    HS256 lab validation, fail-closed when enabled without a secret.)
+  Step 6 — Observe. Scrape GET /metrics (prometheus text), poll
+    GET /status (routes, tenants, ejected instances, oauth2 state),
+    and follow X-Trace-Id in structured logs. Benchmark direct vs
+    via-SCP latency (p50/p99) on the VM before claiming overhead.
+  Step 7 — Failure behaviour to expect (no operator action): a dead
+    producer instance is ejected after 3 consecutive >=500/connect
+    failures for 30 s, then retried; sticky SUPI hashing keeps a
+    subscriber on the same instance where the producer requires it;
+    the SCP itself is stateless, so killing one replica only shifts
+    traffic to the other.
+
+  Indirect-mode note (TS 23.501 Annex E): our SCP implements the
+  "delegated" style — it picks the producer and returns
+  3gpp-Sbi-Binding so follow-ups stay pinned. The "redirect" style
+  (303 + Location to the producer) is a possible later addition.
+
+--------------------------------------------------------------------------------
+6. APPENDIX A — PROVISIONING API INVENTORY (FOR THE GUI FRONTEND)
+--------------------------------------------------------------------------------
+  These backend endpoints EXIST today (built in the AuC/static split
+  uploads and Problem 39). The browser GUI being built separately only
+  needs to call them; nothing here is a stub.
+
+  UDM (base http://127.0.0.1:8007 on the VM host, http://custom-udm:8080
+  in-container, or via SCP when SMF_UDM_ADDR=scp5g):
+    POST /subscribers/batch            AuC upload (CSV: imsi,msisdn,k,ki,
+                                       op,opc,dnn,ambr_ul,ambr_dl) ->
+                                       BatchUploadResponse per-row errors
+    POST /subscribers/batch-static-ips Static-IP upload (CSV: imsi,
+                                       static_ipv4,dnn[,ipv4_addr_alloc,
+                                       ambr_ul,ambr_dl]; form fields
+                                       default_dnn, assign_static_from)
+    GET  /subscribers/static-ips       All static assignments
+                                       {imsi,dnn,static_ipv4} (GUI lookup
+                                       page + SMF seed source)
+    GET  /subscribers/{imsi}           One subscriber record
+    GET  /subscribers/{imsi}/full-profile
+    POST /subscribers                  Create one subscriber (JSON)
+    PUT  /subscribers/{imsi}           Update one subscriber
+    DELETE /subscribers/{imsi}         (use with care: recovery = VM restart
+                                       for auth sessions in this lab)
+
+  SMF admin (base http://127.0.0.1:8002 on the VM host,
+  http://custom-smf:7777 in-container):
+    GET  /admin/ip-pools               Pool snapshot: cidr, gateway,
+                                       allocated/reserved counts+lists,
+                                       blackout, usable/free estimates
+    GET  /admin/ip-reservations/check?dnn=internet&static_ipv4=10.60.0.9
+                                       Pre-flight: {valid,reason,pool,
+                                       allocated,reserved}
+    POST /admin/ip-reservations        {imsi,dnn,static_ipv4} -> 201
+    POST /admin/ip-reservations/release {dnn,static_ipv4}
+    POST /admin/ip-reservations/seed   Rebuild reservations from UDM
+    GET  /health                       NF health + context count
+
+  CLI equivalents on the VM host (plain python3, no deps):
+    python3 scripts/import_subscribers.py --mode auc \
+        --csv subs.csv --url http://127.0.0.1:8007
+    python3 scripts/import_subscribers.py --mode static-ips \
+        --csv static.csv --url http://127.0.0.1:8007 \
+        --smf-url http://127.0.0.1:8002        # also reserves in SMF
+    Add --dry-run to both to validate + preview without committing.
+
+  Not built yet (frontend should not assume these): a generic GUI
+  backend/OAM server, runtime APN-profile CRUD on the SMF (today APN
+  pools live in smf.yaml), per-subscriber "readiness" endpoint, and
+  CHF credit/balance read APIs (Option B). The frontend work tracks
+  these as plug-in points; backend slices will add them incrementally.
+
+================================================================================
+7. APPENDIX B — DIAMETER (GY/RO) REALM TEMPLATE FOR OPTION B
+================================================================================
+  When SMF->OCS Gy/Ro is wired (Option B2, via ocs_client.py), configure
+  it exactly like the IPLOOK Gy profile above:
+    originHostId / originRealm     (this SMF/DRA identity)
+    peers[]: {peerHostId, peerRealm, peerIpAddr, peerPort=3868,
+              protocol=tcp|sctp, weight, watchdogTimer=10,
+              timeout=5, maxRetransmits=3, defaultHandling=TERMINATE,
+              localPort=<ephemeral per peer>}
+  Routing stays realm-based through the site DRA; the SCP is not in
+  the Diameter path. Nchf (HTTP) and Gy (Diameter) are two faces of
+  the same converged charging backend — CHF first (B1/B2), Gy/Ro
+  interop second.
