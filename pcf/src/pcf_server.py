@@ -13,7 +13,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from enum import Enum
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any, Dict, List, Optional, Tuple
@@ -552,14 +552,22 @@ class PCFEngine:
         return True
 
     def _evaluate_condition(self, cond: ConditionData, context: SmPolicyContextData) -> bool:
-        now = datetime.utcnow()
+        # Aware UTC throughout: activation/deactivation times are
+        # parsed from ISO strings with offsets, and comparing the
+        # naive utcnow() against them raises TypeError, which used
+        # to kill the handler thread (client saw a dropped
+        # connection; via SCP that surfaced as 502).
+        now = datetime.now(timezone.utc)
+
+        def _as_utc(value: str) -> datetime:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
         if cond.activation_time:
-            act_time = datetime.fromisoformat(cond.activation_time.replace("Z", "+00:00"))
-            if now < act_time:
+            if now < _as_utc(cond.activation_time):
                 return False
         if cond.deactivation_time:
-            deact_time = datetime.fromisoformat(cond.deactivation_time.replace("Z", "+00:00"))
-            if now > deact_time:
+            if now > _as_utc(cond.deactivation_time):
                 return False
         if cond.access_type and context.access_type:
             if context.access_type not in cond.access_type:
