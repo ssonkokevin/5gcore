@@ -772,6 +772,45 @@ def health():
 # ============================================================================
 # Subscriber CRUD
 # ============================================================================
+def _static_ip_assignments(rows) -> List[Dict]:
+    """Normalize tbl_apn_profile rows to the static-IP assignment list
+    the SMF seeds its reservations from (and a GUI static-IP lookup
+    page would display)."""
+    assignments = []
+    for row in rows or []:
+        static_ipv4 = (row.get("static_ipv4") or "").strip() or None
+        if not static_ipv4:
+            continue
+        assignments.append({
+            "imsi": row.get("imsi"),
+            "dnn": row.get("dnn") or row.get("apn"),
+            "static_ipv4": static_ipv4,
+            "ipv4_addr_alloc": row.get("ipv4_addr_alloc"),
+        })
+    return assignments
+
+
+@app.get("/subscribers/static-ips")
+def list_static_ip_assignments():
+    """Every static UE IPv4 assignment (imsi, dnn, static_ipv4).
+
+    Registered before /subscribers/{imsi} so 'static-ips' is not
+    captured as an IMSI. The SMF consumes this at startup to reserve
+    the addresses against dynamic allocation.
+    """
+    conn = get_db()
+    try:
+        cur = conn.cursor(dictionary=True)
+        cur.execute(
+            "SELECT imsi, apn, static_ipv4, ipv4_addr_alloc FROM tbl_apn_profile "
+            "WHERE static_ipv4 IS NOT NULL AND static_ipv4 <> '' ORDER BY imsi, apn"
+        )
+        assignments = _static_ip_assignments(cur.fetchall())
+        return {"assignments": assignments, "count": len(assignments)}
+    finally:
+        conn.close()
+
+
 @app.get("/subscribers/{imsi}", response_model=SubscriberResponse)
 def get_subscriber(imsi: str):
     r = get_redis()

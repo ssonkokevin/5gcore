@@ -28,7 +28,7 @@ smf:
       gateway: "10.60.0.1"
       dns_primary: "8.8.8.8"
       dns_secondary: "8.8.4.4"
-      blackout_seconds: 0  # quarantine after release before dynamic reuse (vendor pools use 60)
+      blackout_seconds: 60  # quarantine after release before dynamic reuse (IPLOOK pool standard)
     - name: "default-ipv6"
       cidr: "2001:db8:60::/48"
       gateway: "2001:db8:60::1"

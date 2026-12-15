@@ -34,6 +34,7 @@ from udm.src.udm_server import (  # noqa: E402
     _ipv4_to_int,
     _int_to_ipv4,
     _resync_vector_sqn,
+    _static_ip_assignments,
     resolve_batch_apn,
 )
 
@@ -220,6 +221,71 @@ class ImporterScriptTests(unittest.TestCase):
     def test_main_rejects_invalid_csv(self):
         path = self._csv_path("imsi\n123\n")
         self.assertEqual(importer.main(["--csv", path, "--dry-run"]), 2)
+
+
+class StaticIpAssignmentListTests(unittest.TestCase):
+    """_static_ip_assignments: the rows behind GET /subscribers/static-ips
+    (SMF reservation seed source)."""
+
+    def test_filters_empty_and_normalizes_apn_to_dnn(self):
+        rows = [
+            {"imsi": "001010000000192", "apn": "internet",
+             "static_ipv4": "10.60.0.99", "ipv4_addr_alloc": "static"},
+            {"imsi": "001010000000191", "apn": "internet",
+             "static_ipv4": "", "ipv4_addr_alloc": "dynamic"},
+            {"imsi": "001010000000193", "dnn": "ims",
+             "static_ipv4": " 10.60.0.50 ", "ipv4_addr_alloc": "static"},
+            {"imsi": "001010000000194", "apn": "internet",
+             "static_ipv4": None, "ipv4_addr_alloc": "dynamic"},
+        ]
+        assignments = _static_ip_assignments(rows)
+        self.assertEqual(assignments, [
+            {"imsi": "001010000000192", "dnn": "internet",
+             "static_ipv4": "10.60.0.99", "ipv4_addr_alloc": "static"},
+            {"imsi": "001010000000193", "dnn": "ims",
+             "static_ipv4": "10.60.0.50", "ipv4_addr_alloc": "static"},
+        ])
+
+    def test_empty_input(self):
+        self.assertEqual(_static_ip_assignments([]), [])
+        self.assertEqual(_static_ip_assignments(None), [])
+
+
+class PushReservationsTests(unittest.TestCase):
+    """Importer --smf-url push: static rows are POSTed to the SMF
+    reservation endpoint; dynamic rows are skipped; failures surface."""
+
+    PLAN = [
+        {"imsi": "001010000000191", "dnn": "internet",
+         "ipv4_addr_alloc": "dynamic", "static_ipv4": None},
+        {"imsi": "001010000000192", "dnn": "internet",
+         "ipv4_addr_alloc": "static", "static_ipv4": "10.60.0.99"},
+    ]
+
+    def test_pushes_only_static_rows(self):
+        calls = []
+
+        def fake_post(url, payload):
+            calls.append((url, payload))
+            return {"reserved": True, **payload}
+
+        failures = importer.push_reservations(
+            self.PLAN, "http://smf:7777/", post_json_fn=fake_post)
+        self.assertEqual(failures, [])
+        self.assertEqual(calls, [(
+            "http://smf:7777/admin/ip-reservations",
+            {"imsi": "001010000000192", "dnn": "internet",
+             "static_ipv4": "10.60.0.99"})])
+
+    def test_push_failure_is_reported_not_swallowed(self):
+        def failing_post(url, payload):
+            raise OSError("connection refused")
+
+        failures = importer.push_reservations(
+            self.PLAN, "http://smf:7777", post_json_fn=failing_post)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("10.60.0.99", failures[0])
+        self.assertIn("connection refused", failures[0])
 
 
 if __name__ == "__main__":

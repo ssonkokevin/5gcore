@@ -355,6 +355,11 @@ class IPPoolManager:
                 "dns_primary": pool.get("dns_primary"),
                 "dns_secondary": pool.get("dns_secondary"),
                 "allocated": set(),
+                # Statically assigned UE IPs (from UDM). Sticky: the
+                # dynamic scan always skips them, including while the
+                # owner is attached and after its session ends, until
+                # the reservation is explicitly released.
+                "reserved": set(),
                 "blackout_seconds": float(blackout),
                 "blackout_until": {},
                 "network": self._parse_cidr(pool["cidr"]),
@@ -417,6 +422,8 @@ class IPPoolManager:
                 ip_int = network | i
                 if ip_int in pool["allocated"]:
                     continue
+                if ip_int in pool["reserved"]:
+                    continue
                 blackout_until = pool["blackout_until"].get(ip_int)
                 if blackout_until is not None:
                     if blackout_until > now:
@@ -428,6 +435,61 @@ class IPPoolManager:
                 pool["allocated"].add(ip_int)
                 return ip_str
             return None
+
+    def validate_static_ip(self, pool_name: str, ip: str) -> Tuple[bool, str]:
+        """Pre-flight check for a static assignment (GUI batch validation).
+
+        Returns (ok, reason). ``reserved_by_other`` is reported as ok=False
+        only when the address is currently allocated to a live session:
+        re-reserving an already reserved address is idempotent.
+        """
+        pool = self.pools.get(pool_name)
+        if not pool:
+            return False, "unknown_pool"
+        ip_int = self._ip_to_int(ip)
+        if ip_int is None:
+            return False, "invalid_ipv4"
+        ip_str = self._int_to_ip(ip_int)
+        if ip_str == pool["gateway"]:
+            return False, "gateway_address"
+        if not self._ip_in_pool(ip_str, pool):
+            return False, "outside_pool"
+        if ip_int in pool["allocated"]:
+            return False, "already_allocated"
+        return True, "ok"
+
+    def reserve(self, pool_name: str, ip: str) -> bool:
+        pool = self.pools.get(pool_name)
+        if not pool:
+            return False
+        ok, _reason = self.validate_static_ip(pool_name, ip)
+        if not ok:
+            return False
+        ip_int = self._ip_to_int(ip)
+        with self._lock:
+            pool["reserved"].add(ip_int)
+            pool["blackout_until"].pop(ip_int, None)
+        return True
+
+    def release_reservation(self, pool_name: str, ip: str) -> bool:
+        pool = self.pools.get(pool_name)
+        if not pool:
+            return False
+        ip_int = self._ip_to_int(ip)
+        if ip_int is None:
+            return False
+        with self._lock:
+            if ip_int not in pool["reserved"]:
+                return False
+            pool["reserved"].discard(ip_int)
+        return True
+
+    def is_reserved(self, pool_name: str, ip: str) -> bool:
+        pool = self.pools.get(pool_name)
+        if not pool:
+            return False
+        ip_int = self._ip_to_int(ip)
+        return ip_int is not None and ip_int in pool["reserved"]
 
     def release(self, pool_name: str, ip: str):
         pool = self.pools.get(pool_name)
@@ -455,15 +517,40 @@ class IPPoolManager:
         pool = self.pools.get(pool_name)
         if not pool:
             return {}
+        network, prefix = pool["network"]
+        reserved_ips = sorted(self._int_to_ip(v) for v in pool["reserved"]
+                               if self._ip_in_pool(self._int_to_ip(v), pool)) \
+            if prefix else []
+        now = time.time()
+        active_blackout = {
+            v for v, until in pool["blackout_until"].items() if until > now
+        }
+        if prefix and prefix < 31:
+            usable = (1 << (32 - prefix)) - 2
+            used = len(pool["allocated"] | pool["reserved"] | active_blackout)
+            if pool.get("gateway") and self._ip_in_pool(pool["gateway"], pool):
+                usable -= 1
+            free = max(usable - used, 0)
+        else:
+            usable = None
+            free = None
         return {
             "cidr": pool["cidr"],
             "gateway": pool["gateway"],
             "dns_primary": pool.get("dns_primary"),
             "dns_secondary": pool.get("dns_secondary"),
             "allocated_count": len(pool["allocated"]),
+            "reserved_count": len(pool["reserved"]),
+            "reserved_ips": reserved_ips[:1000],
+            "reserved_truncated": len(reserved_ips) > 1000,
             "blackout_seconds": pool.get("blackout_seconds", 0),
-            "blackout_count": len(pool.get("blackout_until", {})),
+            "blackout_count": len(active_blackout),
+            "usable_addresses": usable,
+            "free_addresses": free,
         }
+
+    def snapshot(self) -> Dict:
+        return {name: self.get_pool_info(name) for name in self.pools}
 
 
 class UPFSelector:
@@ -1486,6 +1573,88 @@ class SMFEngine:
         headers = {"Location": f"/nsmf-pdusession/v1/sm-contexts/{sm_context_ref}"}
         return response, 201, headers
     
+    def _pool_for_dnn(self, dnn: Optional[str] = None, pool: Optional[str] = None) -> Optional[str]:
+        # Strict on purpose (admin/seed paths): an unknown DNN must not
+        # silently reserve in the default pool. Session creation keeps
+        # its own lenient ip_pools[0] fallback.
+        if pool:
+            return pool if pool in self.ip_pools.pools else None
+        dnn_config = self.config.get("dnn_configs", {}).get(dnn or "")
+        if dnn_config is None:
+            return None
+        pools = dnn_config.get("ip_pools") or []
+        return pools[0] if pools else None
+
+    def check_static_ip(self, dnn: Optional[str], pool: Optional[str], ip: str) -> Dict:
+        pool_name = self._pool_for_dnn(dnn, pool)
+        if pool_name is None:
+            return {"valid": False, "reason": "unknown_dnn_or_pool", "dnn": dnn}
+        ok, reason = self.ip_pools.validate_static_ip(pool_name, ip)
+        return {
+            "valid": ok,
+            "reason": reason,
+            "dnn": dnn,
+            "pool": pool_name,
+            "static_ipv4": ip,
+            "allocated": not ok and reason == "already_allocated",
+            "reserved": self.ip_pools.is_reserved(pool_name, ip),
+        }
+
+    def reserve_static_ip(self, body: Dict) -> Tuple[Dict, int]:
+        dnn = body.get("dnn") or body.get("apn")
+        pool_name = self._pool_for_dnn(dnn, body.get("pool"))
+        ip = body.get("static_ipv4") or body.get("staticIpv4")
+        if pool_name is None:
+            return {"cause": "UNKNOWN_DNN_OR_POOL", "dnn": dnn}, 400
+        if not ip:
+            return {"cause": "MISSING_STATIC_IPV4"}, 400
+        if self.ip_pools.reserve(pool_name, ip):
+            log.info("SMF reserved static UE IP %s in pool %s (dnn=%s imsi=%s)",
+                     ip, pool_name, dnn, body.get("imsi"))
+            return {"reserved": True, "pool": pool_name, "static_ipv4": ip,
+                    "dnn": dnn, "imsi": body.get("imsi")}, 201
+        _ok, reason = self.ip_pools.validate_static_ip(pool_name, ip)
+        return {"cause": "STATIC_IP_NOT_RESERVABLE", "reason": reason,
+                "pool": pool_name, "static_ipv4": ip}, 409
+
+    def release_static_reservation(self, body: Dict) -> Tuple[Dict, int]:
+        dnn = body.get("dnn") or body.get("apn")
+        pool_name = self._pool_for_dnn(dnn, body.get("pool"))
+        ip = body.get("static_ipv4") or body.get("staticIpv4")
+        if pool_name is None:
+            return {"cause": "UNKNOWN_DNN_OR_POOL", "dnn": dnn}, 400
+        if not ip:
+            return {"cause": "MISSING_STATIC_IPV4"}, 400
+        released = self.ip_pools.release_reservation(pool_name, ip)
+        return {"released": released, "pool": pool_name, "static_ipv4": ip,
+                "dnn": dnn}, 200
+
+    def seed_ip_reservations(self) -> int:
+        """Reserve every static IP in UDM so dynamic allocation can
+        never hand out an address promised to a subscriber."""
+        udm_endpoint = _endpoint_url(self.config, "udm", "UDM_ADDR", "UDM_PORT", "custom-udm", 8080)
+        try:
+            resp = requests.get(f"{udm_endpoint}/subscribers/static-ips", timeout=5)
+            if resp.status_code != 200:
+                log.warning("Static-IP seed from UDM at %s returned HTTP %s",
+                            udm_endpoint, resp.status_code)
+                return 0
+            assignments = resp.json().get("assignments", [])
+        except Exception as e:
+            log.warning("Static-IP seed from UDM at %s failed: %s", udm_endpoint, e)
+            return 0
+        seeded = 0
+        for entry in assignments:
+            pool_name = self._pool_for_dnn(entry.get("dnn"), entry.get("pool"))
+            ip = entry.get("static_ipv4")
+            if pool_name and ip and self.ip_pools.reserve(pool_name, ip):
+                seeded += 1
+            elif pool_name and ip:
+                log.warning("Static-IP seed: %s (imsi=%s) not reservable in pool %s",
+                            ip, entry.get("imsi"), pool_name)
+        log.info("Seeded %d/%d static IP reservations from UDM", seeded, len(assignments))
+        return seeded
+
     def _get_subscription_data(self, supi: str, dnn: str, s_nssai: Dict) -> Optional[Dict]:
         udm_endpoint = _endpoint_url(self.config, "udm", "UDM_ADDR", "UDM_PORT", "custom-udm", 8080)
         # The UDM SDM API is keyed by bare IMSI digits; the SUPI carries
@@ -1781,6 +1950,21 @@ class SMFHandler(BaseHTTPRequestHandler):
         }
 
     def do_GET(self):
+        admin_path = urlparse(self.path).path
+        if admin_path in ("/admin/ip-pools", "/admin/ip-reservations/check"):
+            if admin_path == "/admin/ip-pools":
+                self._send(200, {"pools": self.engine.ip_pools.snapshot()})
+            else:
+                query = parse_qs(urlparse(self.path).query)
+                ip = (query.get("static_ipv4") or query.get("ip") or [None])[0]
+                if not ip:
+                    self._send(400, {"cause": "MISSING_STATIC_IPV4"})
+                    return
+                self._send(200, self.engine.check_static_ip(
+                    (query.get("dnn") or query.get("apn") or [None])[0],
+                    (query.get("pool") or [None])[0], ip))
+            return
+
         if self.path in ("/health", "/healthz"):
             self._send(200, {"status": "ok", "nf": "smf", "contexts": len(self.engine.sm_contexts)})
             return
@@ -1802,6 +1986,21 @@ class SMFHandler(BaseHTTPRequestHandler):
         self._send(404, {"cause": "NOT_FOUND"})
 
     def do_POST(self):
+        admin_path = urlparse(self.path).path
+        if admin_path in ("/admin/ip-reservations", "/admin/ip-reservations/release",
+                          "/admin/ip-reservations/seed"):
+            if admin_path == "/admin/ip-reservations/seed":
+                seeded = self.engine.seed_ip_reservations()
+                self._send(200, {"seeded": seeded})
+                return
+            body = self._parse_json_body()
+            if admin_path == "/admin/ip-reservations/release":
+                response, code = self.engine.release_static_reservation(body)
+            else:
+                response, code = self.engine.reserve_static_ip(body)
+            self._send(code, response)
+            return
+
         ref, action = _segment_route(self.path, "sm-contexts")
         if ref is None and action is None:
             body = self._parse_json_body()
@@ -1874,7 +2073,13 @@ def main():
     smf_config = config.get("smf", config)
     
     SMFHandler.engine = SMFEngine(smf_config)
-    
+
+    # Protect statically assigned UE IPs from UDM before the first
+    # dynamic allocation can hand one out (best-effort at boot; the
+    # provisioning importer pushes later assignments, and
+    # POST /admin/ip-reservations/seed re-runs this).
+    SMFHandler.engine.seed_ip_reservations()
+
     host = smf_config.get("host", "0.0.0.0")
     sbi_port = smf_config.get("sbi_port", 7777)
     

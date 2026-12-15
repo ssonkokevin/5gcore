@@ -41,6 +41,13 @@ Examples:
     python3 scripts/import_subscribers.py --mode static-ips \
         --csv my_static.csv --assign-static-from 10.60.1.10
 
+    # also reserve the static IPs in the SMF (recommended: prevents a
+    # dynamic UE from taking a reserved static address before its
+    # owner first attaches). In-container example:
+    python3 scripts/import_subscribers.py --mode static-ips \
+        --csv my_static.csv --url http://custom-udm:8080 \
+        --smf-url http://custom-smf:7777
+
     # against the compose UDM from the VM host (published host port)
     python3 scripts/import_subscribers.py --mode auc \
         --csv subs.csv --url http://127.0.0.1:8007
@@ -170,6 +177,42 @@ def post_batch(base_url, csv_path, fields, endpoint="/subscribers/batch"):
         return json.loads(response.read().decode("utf-8"))
 
 
+def post_json(url, payload, timeout=30):
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def push_reservations(plan, smf_url, post_json_fn=None):
+    """Register each static assignment with the SMF so its dynamic
+    allocator can never hand the address to another UE. Returns a
+    list of failure strings (empty when every push succeeded)."""
+    post_json_fn = post_json_fn or post_json
+    failures = []
+    for entry in plan:
+        if not entry.get("static_ipv4"):
+            continue
+        payload = {
+            "imsi": entry.get("imsi"),
+            "dnn": entry.get("dnn"),
+            "static_ipv4": entry["static_ipv4"],
+        }
+        try:
+            result = post_json_fn(
+                smf_url.rstrip("/") + "/admin/ip-reservations", payload)
+            print("[import] SMF reservation {static_ipv4} for {imsi}: {result}".format(
+                result=json.dumps(result), **payload))
+        except Exception as exc:  # operator must see and retry/fix
+            failures.append(
+                f"{entry.get('imsi')} static_ipv4={entry['static_ipv4']}: {exc}")
+    return failures
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Bulk-provision UDM subscribers: AuC credentials (--mode auc) "
@@ -185,6 +228,12 @@ def main(argv=None):
                         help="DNN/APN for rows without one (default: internet)")
     parser.add_argument("--assign-static-from", default=None,
                         help="static-ips mode: first IPv4 for sequential static assignment")
+    parser.add_argument("--smf-url", default=None,
+                        help="static-ips mode: SMF base URL; after a successful "
+                             "UDM upload, push each static assignment to "
+                             "POST /admin/ip-reservations so the SMF reserves "
+                             "it against dynamic allocation "
+                             "(http://custom-smf:7777 in-container)")
     parser.add_argument("--default-ki", default=None, help="auc mode only")
     parser.add_argument("--default-op", default=None,
                         help="auc mode only; OP; UDM derives OPc from OP+K when OPc is absent")
@@ -242,6 +291,17 @@ def main(argv=None):
         return 1
 
     print("[import] UDM response: " + json.dumps(result))
+
+    if args.mode == "static-ips" and args.smf_url and result.get("failed_records", 0) == 0:
+        failures = push_reservations(plan, args.smf_url)
+        for failure in failures:
+            print(f"[import] SMF reservation FAILED: {failure}", file=sys.stderr)
+        if failures:
+            print("[import] UDM updated but SMF reservations incomplete; "
+                  "retry with --smf-url or POST /admin/ip-reservations/seed",
+                  file=sys.stderr)
+            return 1
+
     return 0 if result.get("failed_records", 0) == 0 else 1
 
 

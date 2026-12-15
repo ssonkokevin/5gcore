@@ -1,22 +1,31 @@
 """SMF UE IP pool tests: lowest-free dynamic allocation, static-IP claims,
-release blackout, and static-IP session rejection in create_sm_context.
+release blackout, static reservations vs dynamic allocation, SMF admin
+reservation endpoints, and static-IP session rejection in
+create_sm_context.
 
     python -m unittest tests.test_ip_pool
 """
 
+import json
 import sys
 import threading
 import time
 import unittest
+import urllib.error
+import urllib.request
+from http.server import HTTPServer
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+from smf.src import smf_server  # noqa: E402
 from smf.src.smf_server import (  # noqa: E402
     IPPoolManager,
     SMFEngine,
+    SMFHandler,
     _normalize_sm_data,
 )
 
@@ -106,6 +115,181 @@ class BlackoutTests(unittest.TestCase):
         manager.allocate(POOL)
         manager.release(POOL, "10.60.0.2")
         self.assertEqual(manager.allocate(POOL), "10.60.0.2")
+
+
+class ReservationTests(unittest.TestCase):
+    """Static reservations: dynamic allocation must never take an IP
+    promised to a subscriber, even before its first attach."""
+
+    def test_dynamic_scan_skips_reserved_ip(self):
+        manager = make_manager()
+        self.assertTrue(manager.reserve(POOL, "10.60.0.2"))
+        self.assertEqual(manager.allocate(POOL), "10.60.0.3")
+
+    def test_owner_claims_reserved_ip(self):
+        manager = make_manager()
+        manager.reserve(POOL, "10.60.0.99")
+        self.assertEqual(
+            manager.allocate(POOL, requested_ip="10.60.0.99"), "10.60.0.99")
+
+    def test_reservation_survives_owner_session_release(self):
+        manager = make_manager()
+        manager.reserve(POOL, "10.60.0.2")
+        manager.allocate(POOL, requested_ip="10.60.0.2")
+        manager.release(POOL, "10.60.0.2")
+        # Still reserved for the owner: dynamic must skip it again.
+        self.assertEqual(manager.allocate(POOL), "10.60.0.3")
+        self.assertTrue(manager.release_reservation(POOL, "10.60.0.2"))
+        self.assertEqual(manager.allocate(POOL), "10.60.0.2")
+
+    def test_reserve_validation(self):
+        manager = make_manager()
+        manager.allocate(POOL)  # holds 10.60.0.2
+        self.assertFalse(manager.reserve(POOL, "10.60.0.1"))    # gateway
+        self.assertFalse(manager.reserve(POOL, "10.61.0.9"))    # outside pool
+        self.assertFalse(manager.reserve(POOL, "10.60.0.2"))    # allocated
+        self.assertFalse(manager.reserve(POOL, "not-an-ip"))
+        self.assertFalse(manager.reserve("nope", "10.60.0.9"))
+        self.assertTrue(manager.reserve(POOL, "10.60.0.9"))
+        self.assertTrue(manager.reserve(POOL, "10.60.0.9"))     # idempotent
+
+    def test_validate_static_ip_reasons(self):
+        manager = make_manager()
+        self.assertEqual(manager.validate_static_ip(POOL, "10.60.0.1"),
+                         (False, "gateway_address"))
+        self.assertEqual(manager.validate_static_ip(POOL, "10.61.0.1"),
+                         (False, "outside_pool"))
+        self.assertEqual(manager.validate_static_ip(POOL, "bogus"),
+                         (False, "invalid_ipv4"))
+        self.assertEqual(manager.validate_static_ip(POOL, "10.60.0.9"),
+                         (True, "ok"))
+
+    def test_snapshot_reports_reserved_and_free(self):
+        manager = make_manager()
+        manager.reserve(POOL, "10.60.0.99")
+        manager.allocate(POOL)
+        info = manager.get_pool_info(POOL)
+        self.assertEqual(info["reserved_count"], 1)
+        self.assertEqual(info["reserved_ips"], ["10.60.0.99"])
+        self.assertEqual(info["allocated_count"], 1)
+        self.assertEqual(info["usable_addresses"], (1 << 16) - 3)
+        self.assertEqual(info["free_addresses"], (1 << 16) - 3 - 2)
+
+
+def _bare_engine(manager):
+    engine = object.__new__(SMFEngine)
+    engine.config = {"dnn_configs": {"internet": {"ip_pools": [POOL]}}}
+    engine.ip_pools = manager
+    return engine
+
+
+class EngineReservationAdminTests(unittest.TestCase):
+    def test_reserve_release_by_dnn(self):
+        engine = _bare_engine(make_manager())
+        body, code = engine.reserve_static_ip(
+            {"imsi": "001010000000192", "dnn": "internet",
+             "static_ipv4": "10.60.0.99"})
+        self.assertEqual(code, 201)
+        self.assertTrue(body["reserved"])
+        self.assertEqual(engine.ip_pools.allocate(POOL), "10.60.0.2")
+
+        body, code = engine.release_static_reservation(
+            {"dnn": "internet", "static_ipv4": "10.60.0.99"})
+        self.assertEqual(code, 200)
+        self.assertTrue(body["released"])
+
+    def test_reserve_conflicts_and_bad_input(self):
+        manager = make_manager()
+        manager.allocate(POOL, requested_ip="10.60.0.99")
+        engine = _bare_engine(manager)
+        body, code = engine.reserve_static_ip(
+            {"dnn": "internet", "static_ipv4": "10.60.0.99"})
+        self.assertEqual(code, 409)
+        self.assertEqual(body["reason"], "already_allocated")
+
+        body, code = engine.reserve_static_ip({"dnn": "internet"})
+        self.assertEqual(code, 400)
+        body, code = engine.reserve_static_ip(
+            {"dnn": "no-such-dnn", "static_ipv4": "10.60.0.9"})
+        self.assertEqual(code, 400)
+
+    def test_check_static_ip_preflight(self):
+        engine = _bare_engine(make_manager())
+        result = engine.check_static_ip("internet", None, "10.60.0.99")
+        self.assertTrue(result["valid"])
+        self.assertEqual(result["pool"], POOL)
+        result = engine.check_static_ip("internet", None, "10.60.0.1")
+        self.assertFalse(result["valid"])
+        self.assertEqual(result["reason"], "gateway_address")
+
+    def test_seed_from_udm_assignments(self):
+        engine = _bare_engine(make_manager())
+        payload = {"assignments": [
+            {"imsi": "001010000000192", "dnn": "internet",
+             "static_ipv4": "10.60.0.99"},
+            {"imsi": "001010000000193", "dnn": "internet",
+             "static_ipv4": "10.60.0.2"},
+            {"imsi": "001010000000194", "dnn": "unknown-dnn",
+             "static_ipv4": "10.60.0.50"},
+        ]}
+        fake_response = SimpleNamespace(
+            status_code=200, json=lambda: payload)
+        with mock.patch.object(smf_server.requests, "get",
+                               return_value=fake_response):
+            seeded = engine.seed_ip_reservations()
+        self.assertEqual(seeded, 2)
+        self.assertEqual(engine.ip_pools.allocate(POOL), "10.60.0.3")
+
+
+class AdminHttpEndpointTests(unittest.TestCase):
+    """POST/GET /admin/ip-* over real HTTP on an ephemeral port."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.manager = make_manager()
+        SMFHandler.engine = _bare_engine(cls.manager)
+        cls.server = HTTPServer(("127.0.0.1", 0), SMFHandler)
+        cls.port = cls.server.server_address[1]
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def _request(self, method, path, body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}{path}", data=data, method=method,
+            headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(request, timeout=5) as response:
+                return response.status, json.loads(response.read().decode())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read().decode())
+
+    def test_reserve_check_snapshot_release_flow(self):
+        code, body = self._request("POST", "/admin/ip-reservations", {
+            "imsi": "001010000000192", "dnn": "internet",
+            "static_ipv4": "10.60.0.99"})
+        self.assertEqual(code, 201)
+        self.assertTrue(body["reserved"])
+
+        code, body = self._request(
+            "GET", "/admin/ip-reservations/check?dnn=internet&static_ipv4=10.60.0.99")
+        self.assertEqual(code, 200)
+        self.assertTrue(body["valid"])
+        self.assertTrue(body["reserved"])
+
+        code, body = self._request("GET", "/admin/ip-pools")
+        self.assertEqual(code, 200)
+        self.assertEqual(body["pools"][POOL]["reserved_ips"], ["10.60.0.99"])
+
+        code, body = self._request("POST", "/admin/ip-reservations/release", {
+            "dnn": "internet", "static_ipv4": "10.60.0.99"})
+        self.assertEqual(code, 200)
+        self.assertTrue(body["released"])
 
 
 class NormalizeStaticIpTests(unittest.TestCase):
