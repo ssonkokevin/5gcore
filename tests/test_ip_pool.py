@@ -147,11 +147,14 @@ class ReservationTests(unittest.TestCase):
         manager.allocate(POOL)  # holds 10.60.0.2
         self.assertFalse(manager.reserve(POOL, "10.60.0.1"))    # gateway
         self.assertFalse(manager.reserve(POOL, "10.61.0.9"))    # outside pool
-        self.assertFalse(manager.reserve(POOL, "10.60.0.2"))    # allocated
         self.assertFalse(manager.reserve(POOL, "not-an-ip"))
         self.assertFalse(manager.reserve("nope", "10.60.0.9"))
         self.assertTrue(manager.reserve(POOL, "10.60.0.9"))
         self.assertTrue(manager.reserve(POOL, "10.60.0.9"))     # idempotent
+        # Already-allocated can still be reserved (protection applies
+        # after the current session ends; seed-while-attached case).
+        self.assertTrue(manager.reserve(POOL, "10.60.0.2"))
+        self.assertTrue(manager.is_reserved(POOL, "10.60.0.2"))
 
     def test_validate_static_ip_reasons(self):
         manager = make_manager()
@@ -202,10 +205,15 @@ class EngineReservationAdminTests(unittest.TestCase):
         manager = make_manager()
         manager.allocate(POOL, requested_ip="10.60.0.99")
         engine = _bare_engine(manager)
+        # Reserving an allocated address succeeds (sticky protection
+        # after the current session); pre-flight check still flags it.
         body, code = engine.reserve_static_ip(
             {"dnn": "internet", "static_ipv4": "10.60.0.99"})
-        self.assertEqual(code, 409)
-        self.assertEqual(body["reason"], "already_allocated")
+        self.assertEqual(code, 201)
+        self.assertTrue(body["reserved"])
+        check = engine.check_static_ip("internet", None, "10.60.0.99")
+        self.assertFalse(check["valid"])
+        self.assertEqual(check["reason"], "already_allocated")
 
         body, code = engine.reserve_static_ip({"dnn": "internet"})
         self.assertEqual(code, 400)

@@ -462,8 +462,12 @@ class IPPoolManager:
         pool = self.pools.get(pool_name)
         if not pool:
             return False
-        ok, _reason = self.validate_static_ip(pool_name, ip)
-        if not ok:
+        ok, reason = self.validate_static_ip(pool_name, ip)
+        # An already-allocated address can still be reserved: the
+        # reservation is sticky protection that takes effect when
+        # the current session ends (seeding while the owner UE is
+        # attached must work). Dynamic allocation skips it either way.
+        if not ok and reason != "already_allocated":
             return False
         ip_int = self._ip_to_int(ip)
         with self._lock:
