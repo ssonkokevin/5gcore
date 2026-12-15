@@ -7,6 +7,7 @@ RUN pip install --no-cache-dir \
     uvicorn==0.23.2 \
     pydantic==2.5.0 \
     pydantic-settings==2.1.0 \
+    pyyaml==6.0.1 \
     requests==2.31.0 \
     httpx==0.27.2
 
