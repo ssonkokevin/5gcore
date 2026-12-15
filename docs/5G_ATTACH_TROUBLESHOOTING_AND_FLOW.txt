@@ -1759,8 +1759,8 @@ Problem 41 — B2: SMF->CHF converged charging integration — DONE 2026-12-15.
   http://s3c-chf:8080/health -> {"status":"ok"...}; POST
   /chargingdata -> 201 with chargingDataRef + grant; POST
   /chargingdata/{ref}/release -> 204; GET /status shows sessions: [].
-  Still TODO (B3): Gy/Ro via ocs_client.py, CGRateS production flip
-  (CGRATES_ENABLED=true), per-subscriber balance, session abort OAM endpoint.
+  Still TODO (B4): CGRateS production flip (CGRATES_ENABLED=true),
+  per-subscriber balance, session abort OAM endpoint.
 
 Problem 42 — B3: PCF per-APN charging profile + CHF CDR search API — DONE 2026-12-15.
   PCF now provisions per-APN charging profiles with ratingGroup (chgDecs in
@@ -1783,6 +1783,38 @@ Problem 42 — B3: PCF per-APN charging profile + CHF CDR search API — DONE 20
   search tests). Full suite 702 OK (7 skipped), contract 37 services.
   VM smoke: POST /chargingdata with ratingGroup in body -> CHF uses it in
   grant response; GET /cdr?ref=... returns the emitted CDR.
+
+Problem 43 — B4: OCS / Gy credit control via ocs_client.py — DONE 2026-12-15.
+  CHF now verifies credit via Diameter Gy (RFC 4006, TS 32.299) before
+  granting quota, wired through ocs/src/ocs_client.py:
+    * POST /chargingdata (INITIAL): sends CCR-I to OCS before granting.
+      If OCS returns credit limit reached (4012), CHF rejects with 403.
+      OCS granted units take precedence over CGRateS/bypass grant.
+    * POST /chargingdata/{ref}/update (UPDATE): sends CCR-U to OCS with
+      accumulated usage; rejects further quota on credit limit reached.
+    * POST /chargingdata/{ref}/release (TERMINATE): sends CCR-T to OCS
+      with final usage before terminating the credit-control session.
+  Config: OCS_ENABLED (default false — bypass mode), OCS_HOST,
+  OCS_PORT, OCS_TIMEOUT. When disabled, CHF grants quota without OCS
+  (safe for labs and for exercising SMF<->CHF without an OCS).
+  Bugs fixed in ocs/src/ocs_client.py as part of this slice:
+    * AVP_CC_CC_REQUEST_TYPE/NUMBER -> AVP_CC_REQUEST_TYPE/NUMBER
+      (wrong constant names in CCR build).
+    * Diameter response header parsing: first word contains Version +
+      Message Length (not command code); command_code is in the second
+      word (RFC 6733 §3).
+    * decode_all_avps() now receives the full Diameter message
+      (header + body), not body-only, so AVP offset 20 is correct.
+  Files: chf/src/chf_server.py (_ocs_credit_control helper + CCR-I/U/T
+  wiring), ocs/src/ocs_client.py (3 bug fixes), chf/config/chf.yaml
+  (OCS config), docker/chf/Dockerfile (copies ocs/src + corelib),
+  .env.example (OCS env defaults), tests/test_chf.py (OCS credit
+  control tests with fake Diameter server).
+  Tests: 2 new OCS tests. Full suite 704 OK (7 skipped), contract 37
+  services.
+  VM smoke: docker compose up -d s3c-chf s3c-nrf; set OCS_ENABLED=true
+  and OCS_HOST=<ocs-server>; POST /chargingdata -> CHF sends CCR-I via
+  Gy, uses OCS grant in response.
 
 ================================================================================
 SECTION 5 — WHAT IS STILL NOT IMPLEMENTED (FUTURE WORK)

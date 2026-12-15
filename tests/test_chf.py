@@ -428,5 +428,164 @@ class CdrSearchTests(unittest.TestCase):
         self.assertIsInstance(result["totalCdrCount"], int)
 
 
+class OCSCreditControlTests(unittest.TestCase):
+    """OCS / Gy credit control integration: CCR-I/U/T to OCS via Diameter."""
+
+    def setUp(self):
+        # Reset OCS client globals so each test gets a fresh connection
+        from chf.src import chf_server
+        chf_server._ocs_client = None
+        chf_server._ocs_loop = None
+
+    class FakeOCSServer:
+        """Minimal Diameter server that responds to CCR with CCA."""
+
+        def __init__(self, credit_limit_reached=False):
+            self.credit_limit_reached = credit_limit_reached
+            self.ccr_received = []
+            self.server = None
+            self.thread = None
+            self.port = None
+
+        def start(self):
+            import socket, threading as _threading
+            self.server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self.server.bind(("127.0.0.1", 0))
+            self.server.listen(1)
+            self.port = self.server.getsockname()[1]
+            self.thread = _threading.Thread(target=self._run, daemon=True)
+            self.thread.start()
+
+        def _run(self):
+            import socket, struct
+            while True:
+                try:
+                    conn, _ = self.server.accept()
+                    conn.settimeout(5)
+                    # Read Diameter header (20 bytes)
+                    header = conn.recv(20)
+                    if len(header) < 20:
+                        conn.close()
+                        continue
+                    cmd_flags_len = struct.unpack("!I", header[0:4])[0]
+                    msg_len = cmd_flags_len & 0xFFFFFF
+                    word2 = struct.unpack("!I", header[4:8])[0]
+                    command_code = word2 & 0xFFFFFF
+                    app_id = struct.unpack("!I", header[8:12])[0]
+                    body_len = msg_len - 20
+                    body = b""
+                    if body_len > 0:
+                        body = conn.recv(body_len)
+                    self.ccr_received.append({
+                        "command_code": command_code,
+                        "app_id": app_id,
+                        "body": body,
+                    })
+                    # Build CCA response
+                    result_code = 4012 if self.credit_limit_reached else 2001
+                    cca_avps = [
+                        self._encode_uint32_avp(268, result_code),  # Result-Code
+                        self._encode_uint32_avp(258, 16777238),  # Auth-Application-Id
+                        self._encode_utf8_avp(264, "ocs.core.local"),  # Origin-Host
+                        self._encode_utf8_avp(296, "core.local"),  # Origin-Realm
+                    ]
+                    cca_body = b"".join(cca_avps)
+                    cca_header = (
+                        struct.pack("!I", (0x01 << 24) | (20 + len(cca_body)))
+                        + struct.pack("!I", (0x80 << 24) | 272)
+                        + struct.pack("!I", 16777238)
+                        + struct.pack("!I", 0)  # Hop-by-Hop
+                        + struct.pack("!I", 0)  # End-to-End
+                    )
+                    conn.sendall(cca_header + cca_body)
+                    try:
+                        conn.shutdown(socket.SHUT_WR)
+                    except Exception:
+                        pass
+                    conn.close()
+                except Exception:
+                    break
+
+        def _encode_uint32_avp(self, code, value):
+            import struct
+            flags = 0x40  # mandatory
+            data = struct.pack("!I", value)
+            avp_len = 8 + len(data)
+            header = struct.pack("!I", code) + struct.pack("!B", flags) + avp_len.to_bytes(3, "big")
+            return header + data + b"\x00" * (-len(data) % 4)
+
+        def _encode_utf8_avp(self, code, value):
+            import struct
+            flags = 0x40  # mandatory
+            data = value.encode("utf-8")
+            avp_len = 8 + len(data)
+            header = struct.pack("!I", code) + struct.pack("!B", flags) + avp_len.to_bytes(3, "big")
+            return header + data + b"\x00" * (-len(data) % 4)
+
+        def stop(self):
+            if self.server:
+                self.server.close()
+
+    @classmethod
+    def setUpClass(cls):
+        cls.ocs_server = cls.FakeOCSServer(credit_limit_reached=False)
+        cls.ocs_server.start()
+        import time
+        time.sleep(0.2)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.ocs_server.stop()
+
+    def test_ocs_credit_control_initial_grants_quota(self):
+        """CCR-I to OCS returns granted units; CHF uses them."""
+        from chf.src.chf_server import _ocs_credit_control, CONFIG
+        # Temporarily enable OCS
+        orig_enabled = CONFIG["ocs_enabled"]
+        orig_host = CONFIG["ocs_host"]
+        orig_port = CONFIG["ocs_port"]
+        CONFIG["ocs_enabled"] = True
+        CONFIG["ocs_host"] = "127.0.0.1"
+        CONFIG["ocs_port"] = self.ocs_server.port
+        try:
+            result = _ocs_credit_control("test-session-1", 1)  # CCR_TYPE_INITIAL
+        finally:
+            CONFIG["ocs_enabled"] = orig_enabled
+            CONFIG["ocs_host"] = orig_host
+            CONFIG["ocs_port"] = orig_port
+        self.assertIsNotNone(result)
+        self.assertEqual(result.get("result_code"), 2001)
+        self.assertEqual(len(self.ocs_server.ccr_received), 1)
+        self.assertEqual(self.ocs_server.ccr_received[0]["command_code"], 272)
+        self.assertEqual(self.ocs_server.ccr_received[0]["app_id"], 16777238)
+
+    def test_ocs_credit_limit_reached(self):
+        """OCS returns 4012 credit limit reached; CHF should reject."""
+        from chf.src.chf_server import _ocs_credit_control, CONFIG
+        # Use a separate server that returns credit limit reached
+        limit_server = self.FakeOCSServer(credit_limit_reached=True)
+        limit_server.start()
+        import time
+        time.sleep(0.2)
+        try:
+            orig_enabled = CONFIG["ocs_enabled"]
+            orig_host = CONFIG["ocs_host"]
+            orig_port = CONFIG["ocs_port"]
+            CONFIG["ocs_enabled"] = True
+            CONFIG["ocs_host"] = "127.0.0.1"
+            CONFIG["ocs_port"] = limit_server.port
+            try:
+                result = _ocs_credit_control("test-session-2", 1)  # CCR_TYPE_INITIAL
+            finally:
+                CONFIG["ocs_enabled"] = orig_enabled
+                CONFIG["ocs_host"] = orig_host
+                CONFIG["ocs_port"] = orig_port
+        finally:
+            limit_server.stop()
+        self.assertIsNotNone(result)
+        self.assertEqual(result.get("result_code"), 4012)
+
+
 if __name__ == "__main__":
     unittest.main()

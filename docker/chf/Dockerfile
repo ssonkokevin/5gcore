@@ -13,6 +13,8 @@ RUN pip install --no-cache-dir \
 
 COPY ./chf/src/ /app/src/
 COPY ./chf/config/ /app/config/
+COPY ./ocs/src/ /app/src/
+COPY ./corelib/ /app/corelib/
 
 EXPOSE 8080/tcp
 CMD ["python", "/app/src/chf_server.py"]

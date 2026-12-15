@@ -124,6 +124,23 @@ backend for the private 4G/5G core.
       name work, but a chargingDataRef is served by the instance that created
       it (session affinity via SCP sticky binding if you need it).
 
+
+  Step 9 — OCS / Gy credit control (TS 32.299, RFC 4006, Diameter 3869).
+    CHF can verify credit via an external OCS before granting quota:
+      OCS_ENABLED=false  -> bypass mode: grant without OCS (default, safe
+                            for labs and for SMF<->CHF integration testing)
+      OCS_ENABLED=true   -> real credit control: CHF sends CCR-I (Create),
+                            CCR-U (Update), CCR-T (Release) to OCS over
+                            Diameter Gy. If OCS returns credit limit
+                            reached (4012), CHF rejects the session/update.
+    Configure OCS_HOST/OCS_PORT/OCS_TIMEOUT to point at your OCS node.
+    The CHF Dockerfile copies ocs/src/ and corelib/ into the image so the
+    OCSClient library is available at runtime.
+    Bugs fixed in ocs/src/ocs_client.py during this integration:
+      * AVP_CC_CC_REQUEST_TYPE/NUMBER -> AVP_CC_REQUEST_TYPE/NUMBER
+      * Diameter response header parsing (RFC 6733 §3)
+      * decode_all_avps() now receives full message (header + body)
+
 --------------------------------------------------------------------------------
 4. APPENDIX A — COMPOSE / ENV INVENTORY
 --------------------------------------------------------------------------------

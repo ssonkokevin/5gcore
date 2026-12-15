@@ -32,3 +32,10 @@ chf:
   offline_charging_enabled: false
   cdr_output_dir: "/var/log/s3c-chf/cdr"
   log_level: "INFO"
+  # OCS / Gy credit control (TS 32.299, RFC 4006, Diameter 3869).
+  # Set ocs_enabled: true to verify credit via OCS before granting quota.
+  # When disabled (default), CHF grants quota without OCS (bypass mode).
+  ocs_enabled: false
+  ocs_host: "ocs"
+  ocs_port: 3869
+  ocs_timeout: 5000

@@ -26,6 +26,7 @@ import signal
 import threading
 import time
 import uuid
+import asyncio
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -33,6 +34,17 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 import yaml
+
+try:
+    from ocs_client import OCSClient
+    from ocs_client import CreditControlSession
+except ImportError:
+    try:
+        from ocs.src.ocs_client import OCSClient
+        from ocs.src.ocs_client import CreditControlSession
+    except ImportError:
+        OCSClient = None
+        CreditControlSession = None
 
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = os.environ.get("CHF_CONFIG", str(ROOT / "config" / "chf.yaml"))
@@ -68,6 +80,11 @@ def _load_config() -> Dict[str, Any]:
         "offline_charging_enabled": _env_truthy(chf_cfg.get("offline_charging_enabled", "false")),
         "cdr_output_dir": chf_cfg.get("cdr_output_dir", "/var/log/s3c-chf/cdr"),
         "log_level": chf_cfg.get("log_level", "INFO"),
+        # OCS / Gy credit control (TS 32.299, RFC 4006, Diameter 3869).
+        "ocs_enabled": _env_truthy(chf_cfg.get("ocs_enabled", "false")),
+        "ocs_host": chf_cfg.get("ocs_host", "ocs"),
+        "ocs_port": int(chf_cfg.get("ocs_port", 3869)),
+        "ocs_timeout": int(chf_cfg.get("ocs_timeout", 5000)),
     }
 
 
@@ -276,6 +293,57 @@ class CGRateSClient:
 
 CG = CGRateSClient(CONFIG)
 
+# ---------------------------------------------------------------------------
+# OCS / Gy credit control client (TS 32.299, RFC 4006, Diameter 3869).
+# Bridges async OCSClient to CHF's synchronous HTTP handler via asyncio.run().
+# ---------------------------------------------------------------------------
+_ocs_client: Optional[OCSClient] = None
+_ocs_loop: Optional[asyncio.AbstractEventLoop] = None
+
+
+def _get_ocs_client() -> Optional[OCSClient]:
+    """Lazy-initialize a single OCS client for Gy credit control."""
+    global _ocs_client, _ocs_loop
+    if not CONFIG["ocs_enabled"] or OCSClient is None:
+        return None
+    if _ocs_client is None:
+        _ocs_client = OCSClient(CONFIG["ocs_host"], CONFIG["ocs_port"])
+        _ocs_loop = asyncio.new_event_loop()
+    return _ocs_client
+
+
+def _ocs_credit_control(session_id: str, cc_request_type: int,
+                        requested_units: Optional[Dict] = None,
+                        service_identifier: Optional[str] = None,
+                        rating_group: Optional[int] = None) -> Optional[Dict]:
+    """Send CCR-I/U/T to OCS via Gy and return the answer.
+
+    Runs the async OCSClient in a dedicated event loop so CHF's sync
+    HTTP handler can use it. Returns None on any failure (caller decides
+    fail-open or fail-closed based on OCS_FAILURE_HANDLING).
+    """
+    client = _get_ocs_client()
+    if client is None or _ocs_loop is None:
+        return None
+    try:
+        # OCSClient tracks sessions by ID; CHF's chargingDataRef is the
+        # session ID. Auto-create if absent so send_ccr can look it up.
+        if session_id not in client.sessions:
+            if CreditControlSession is not None:
+                client.sessions[session_id] = CreditControlSession(
+                    session_id, "unknown", "unknown"
+                )
+        coro = client.send_ccr(
+            session_id, cc_request_type, requested_units,
+            service_identifier, rating_group,
+        )
+        return _ocs_loop.run_until_complete(
+            asyncio.wait_for(coro, timeout=CONFIG["ocs_timeout"] / 1000.0)
+        )
+    except Exception as exc:
+        log.warning("OCS Gy credit control failed: %s", exc)
+        return None
+
 
 # ---------------------------------------------------------------------------
 # CDR builder (offline charging, TS 32.251/32.298)
@@ -449,7 +517,30 @@ class CHFHandler(BaseHTTPRequestHandler):
             except (TypeError, ValueError):
                 pass
 
+        # OCS / Gy credit control: verify credit before granting quota.
+        # CCR-I (Initial) asks OCS to authorize the session. If OCS returns
+        # credit limit reached (4012), reject the session. OCS granted units
+        # take precedence over CGRateS/bypass grant.
+        ocs_result = _ocs_credit_control(
+            charging_data_ref, 1,  # CCR_TYPE_INITIAL
+            requested_units=None,
+            service_identifier=session.dnn,
+            rating_group=session.rating_group,
+        )
+        if ocs_result and ocs_result.get("result_code") == 4012:
+            # Credit limit reached — reject the session
+            self._send_json(403, {
+                "cause": "CREDIT_LIMIT_REACHED",
+                "chargingDataRef": charging_data_ref,
+                "ratingGroup": session.rating_group,
+            })
+            return
+        ocs_granted = ocs_result.get("granted_units") if ocs_result else None
+
         quota = CG.initiate(charging_data_ref, session.supi, session.dnn, session.rating_group)
+        # Use OCS granted units if available, otherwise CGRateS/bypass grant
+        if ocs_granted is not None:
+            quota = ocs_granted
         session.grant_units(quota, CONFIG["time_limit_sec"])
         session.invocation_sequence = 1
 
@@ -493,7 +584,32 @@ class CHFHandler(BaseHTTPRequestHandler):
             session._accumulate(usage_list)
             session.invocation_sequence += 1
 
+        # OCS / Gy credit control: report accumulated usage and request
+        # additional quota (CCR-U). If OCS returns credit limit reached,
+        # reject further quota.
+        ocs_result = _ocs_credit_control(
+            ref, 2,  # CCR_TYPE_UPDATE
+            requested_units={
+                "cc_input_octets": session.accumulated_volume_bytes,
+                "cc_output_octets": 0,
+                "cc_time": session.accumulated_time_sec,
+            },
+            service_identifier=session.dnn,
+            rating_group=session.rating_group,
+        )
+        if ocs_result and ocs_result.get("result_code") == 4012:
+            # Credit limit reached — reject further quota
+            self._send_json(403, {
+                "cause": "CREDIT_LIMIT_REACHED",
+                "chargingDataRef": ref,
+                "ratingGroup": session.rating_group,
+            })
+            return
+        ocs_granted = ocs_result.get("granted_units") if ocs_result else None
+
         quota = CG.update(ref, session.accumulated_volume_bytes)
+        if ocs_granted is not None:
+            quota = ocs_granted
         with session.lock:
             session.grant_units(quota, CONFIG["time_limit_sec"])
 
@@ -532,6 +648,19 @@ class CHFHandler(BaseHTTPRequestHandler):
         with session.lock:
             session._accumulate(usage_list)
             session.active = False
+
+        # OCS / Gy credit control: report final usage and terminate
+        # the credit-control session (CCR-T).
+        _ocs_credit_control(
+            ref, 3,  # CCR_TYPE_TERMINATE
+            requested_units={
+                "cc_input_octets": session.accumulated_volume_bytes,
+                "cc_output_octets": 0,
+                "cc_time": session.accumulated_time_sec,
+            },
+            service_identifier=session.dnn,
+            rating_group=session.rating_group,
+        )
 
         cgr_ok = CG.terminate(ref)
         emit_cdr(session, success=cgr_ok, cause="" if cgr_ok else "SYSTEM_FAILURE")

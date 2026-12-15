@@ -365,8 +365,8 @@ class OCSClient:
             encode_uint32_avp(AVP_CC_AUTH_APPLICATION_ID, APP_3GPP_Gy),
             encode_utf8_avp(AVP_CC_ORIGIN_HOST, ocs_config.origin_host),
             encode_utf8_avp(AVP_CC_ORIGIN_REALM, ocs_config.origin_realm),
-            encode_uint32_avp(AVP_CC_CC_REQUEST_TYPE, cc_request_type),
-            encode_uint32_avp(AVP_CC_CC_REQUEST_NUMBER, cc_request_number),
+            encode_uint32_avp(AVP_CC_REQUEST_TYPE, cc_request_type),
+            encode_uint32_avp(AVP_CC_REQUEST_NUMBER, cc_request_number),
             encode_utf8_avp(AVP_CC_SUBSCRIPTION_ID_TYPE, "1"),  # END_USER_E164
             encode_grouped_avp(AVP_CC_SUBSCRIPTION_ID, b"".join([
                 encode_uint32_avp(450, 1),  # Subscription-ID-Type
@@ -404,9 +404,13 @@ class OCSClient:
             # Read response (with timeout)
             try:
                 header_data = await asyncio.wait_for(self.reader.readexactly(20), timeout=5.0)
-                cmd_flags_len = struct.unpack("!I", header_data[0:4])[0]
-                command_code = (cmd_flags_len >> 8) & 0xFFFFFF
-                msg_len = struct.unpack("!I", header_data[4:8])[0]
+                # Diameter header (RFC 6733 §3):
+                # Bytes 0-3: Version (1 byte) + Message Length (3 bytes)
+                # Bytes 4-7: Command Flags (1 byte) + Command Code (3 bytes)
+                word1 = struct.unpack("!I", header_data[0:4])[0]
+                msg_len = word1 & 0xFFFFFF
+                word2 = struct.unpack("!I", header_data[4:8])[0]
+                command_code = word2 & 0xFFFFFF
                 
                 body_len = msg_len - 20
                 if body_len > 0:
@@ -414,7 +418,8 @@ class OCSClient:
                 else:
                     body_data = b""
                 
-                avps_response = decode_all_avps(body_data)
+                # decode_all_avps expects a full Diameter message (header + body)
+                avps_response = decode_all_avps(header_data + body_data)
                 
                 result_code = None
                 granted_units = None
