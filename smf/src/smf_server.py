@@ -269,7 +269,6 @@ class N2SmInfo:
 class SmContext:
     sm_context_ref: str
     supi: str
-    gpsi: Optional[str]
     pdu_session_id: int
     dnn: str
     s_nssai: Dict
@@ -278,11 +277,11 @@ class SmContext:
     request_type: RequestType
     access_type: AccessType
     rat_type: RatType
-    ue_location: Optional[Dict]
-    ue_time_zone: Optional[str]
-    n1_sm_msg: Optional[str]
-    sm_context_status_uri: str
-    pcf_id: Optional[str]
+    ue_location: Optional[Dict] = None
+    ue_time_zone: Optional[str] = None
+    n1_sm_msg: Optional[str] = None
+    sm_context_status_uri: str = ""
+    pcf_id: Optional[str] = None
     same_pcf_selection: bool = False
     pei: Optional[str] = None
     old_pdu_session_id: Optional[int] = None
@@ -326,6 +325,12 @@ class SmContext:
     # Charging
     charging_id: Optional[int] = None
     charging_characteristics: Optional[str] = None
+
+    # Converged charging (Option B): Nchf session granted by CHF
+    charging_data_ref: Optional[str] = None
+    granted_volume_bytes: int = 0
+    granted_time_sec: int = 0
+    gpsi: Optional[str] = None
     
     # Policy
     session_ambr: Dict[str, str] = field(default_factory=dict)
@@ -1071,7 +1076,7 @@ class PFCPClient:
             if (
                 response["message_type"] == 55
                 and response["sequence"] == sequence
-                and response["seid"] == sm_context.up_f_seid
+                and                 response["seid"] == sm_context.up_f_seid
                 and has_accepted_cause(data[response["header_length"]:])
             ):
                 log.info("PFCP Session Deletion successful")
@@ -1079,7 +1084,33 @@ class PFCPClient:
         except Exception as e:
             log.error("PFCP Session Deletion failed: %s", e)
         return False
-    
+
+    def pfcp_session_update(self, upf_ip: str, upf_port: int, seid: int, ies: bytes) -> bool:
+        """Generic PFCP Update Session (type 52) carrying arbitrary IEs.
+
+        Used by B2 to program Volume Quota (IE 73) into a URR via
+        Update URR (IE 7).
+        """
+        sock = self._get_socket(upf_ip, upf_port)
+        sequence = self._next_sequence(upf_ip)
+        full_msg = encode_pfcp_header(52, sequence, len(ies), seid=seid) + ies
+        try:
+            sock.send(full_msg)
+            data = self._recv_response(upf_ip, upf_port)
+            response = decode_pfcp_header(data)
+            if (
+                response["message_type"] == 53
+                and response["sequence"] == sequence
+                and response["seid"] == seid
+                and has_accepted_cause(data[response["header_length"]:])
+            ):
+                log.info("PFCP Session Update successful")
+                return True
+        except Exception as e:
+            log.error("PFCP Session Update failed: %s", e)
+        return False
+
+
     def association_setup(self, upf_ip: str, upf_port: int) -> bool:
         sock = self._get_socket(upf_ip, upf_port)
         sequence = self._next_sequence(upf_ip)
@@ -1107,6 +1138,116 @@ class PFCPClient:
         return False
 
 
+class NchfClient:
+    """Nchf_ConvergedCharging client (TS 32.290 / 32.291), sync HTTP.
+
+    SMF acts as the charging consumer (CTF). Creates one charging session
+    per PDU session, reports usage over its lifetime, and releases it on
+    teardown. Runs in bypass mode when CHF is down so sessions are never
+    blocked by charging.
+    """
+
+    def __init__(self, addr: str, port: int, timeout: int = 5):
+        self.addr = addr
+        self.port = port
+        self.base = f"http://{addr}:{port}/nchf-convergedcharging/v3"
+        self.timeout = timeout
+
+    def _post(self, path: str, body: Dict) -> Tuple[Optional[int], Optional[Dict]]:
+        try:
+            r = requests.post(self.base + path, json=body, timeout=self.timeout)
+            return r.status_code, (r.json() if r.text.strip() else {})
+        except Exception as e:
+            log.warning("Nchf %s failed: %s", path, e)
+            return None, None
+
+    def create(
+        self,
+        supi: str,
+        dnn: str,
+        pdu_session_id: int,
+        s_nssai: Dict,
+        notify_uri: str,
+        charging_characteristics: Optional[str],
+    ) -> Optional[Dict]:
+        """INITIAL: create a charging session and return granted quota."""
+        body = {
+            "nfConsumerIdentification": {"supi": supi},
+            "invocationTimeStamp": datetime.utcnow().isoformat() + "Z",
+            "invocationSequenceNumber": 1,
+            "notifyUri": notify_uri,
+            "subscriberIdentifier": supi,
+            "pDUSessionChargingInformation": {
+                "pduSessionInformation": {
+                    "dnnId": dnn,
+                    "pduSessionID": pdu_session_id,
+                    "pduSessionType": "IPV4",
+                    "ratType": "NR",
+                    "networkSlicingInfo": {"sNSSAI": s_nssai or {"sst": 1}},
+                    "qoSInformation": {"5qi": 9},
+                }
+            },
+            "requestType": "INITIAL_REQUEST",
+            "chargingCharacteristics": charging_characteristics or "",
+        }
+        code, resp = self._post("/chargingdata", body)
+        if code == 201 and resp:
+            mui = (resp.get("multipleUnitInformation") or [{}])[0]
+            gu = mui.get("grantedUnit", {})
+            return {
+                "charging_data_ref": resp.get("chargingDataRef"),
+                "granted_volume_bytes": int(gu.get("totalVolume", 0)),
+                "granted_time_sec": int(gu.get("time", 0)),
+                "rating_group": int(mui.get("ratingGroup", 1)),
+                "triggers": resp.get("triggers", []),
+            }
+        log.warning("Nchf CREATE returned %s %s", code, resp)
+        return None
+
+    def update(self, charging_data_ref: str, ul_bytes: int, dl_bytes: int) -> Optional[Dict]:
+        """UPDATE: report accumulated usage and request additional quota."""
+        body = {
+            "nfConsumerIdentification": {"supi": ""},
+            "invocationTimeStamp": datetime.utcnow().isoformat() + "Z",
+            "invocationSequenceNumber": 2,
+            "multipleUnitUsage": [
+                {
+                    "usedUnitContainer": [
+                        {"totalVolume": {"totalVolume": ul_bytes + dl_bytes}},
+                    ],
+                },
+            ],
+            "requestType": "UPDATE_REQUEST",
+        }
+        code, resp = self._post(f"/chargingdata/{charging_data_ref}/update", body)
+        if code == 200 and resp:
+            mui = (resp.get("multipleUnitInformation") or [{}])[0]
+            gu = mui.get("grantedUnit", {})
+            return {
+                "granted_volume_bytes": int(gu.get("totalVolume", 0)),
+                "granted_time_sec": int(gu.get("time", 0)),
+            }
+        log.warning("Nchf UPDATE returned %s %s", code, resp)
+        return None
+
+    def release(self, charging_data_ref: str, ul_bytes: int, dl_bytes: int) -> bool:
+        """TERMINATE: report final usage and end the charging session."""
+        body = {
+            "nfConsumerIdentification": {"supi": ""},
+            "invocationTimeStamp": datetime.utcnow().isoformat() + "Z",
+            "invocationSequenceNumber": 3,
+            "multipleUnitUsage": [
+                {
+                    "usedUnitContainer": [
+                        {"totalVolume": {"totalVolume": ul_bytes + dl_bytes}},
+                    ],
+                },
+            ],
+            "requestType": "TERMINATION_REQUEST",
+        }
+        code, _ = self._post(f"/chargingdata/{charging_data_ref}/release", body)
+        return code == 204
+    
 class GTPv2CServer:
     def __init__(self, config: Dict, smf_engine):
         self.config = config
@@ -1366,6 +1507,12 @@ class SMFEngine:
         self.pfcp_client.on_usage_report = self._on_pfcp_usage_report
         self.gtpc_server = GTPv2CServer(config.get("gtpc", {}), self)
         self.context_lock = threading.Lock()
+        # Converged charging (Option B): SMF is the Nchf consumer (CTF).
+        # SMF_CHF_ADDR/PORT default to s3c-chf:8080; set SMF_CHF_ADDR=scp5g
+        # to route Nchf through the 5G SCP (slice-6 opt-in).
+        self.chf_addr = config.get("chf_addr") or os.getenv("SMF_CHF_ADDR") or "s3c-chf"
+        self.chf_port = int(config.get("chf_port") or os.getenv("SMF_CHF_PORT") or 8080)
+        self.nchf_client = NchfClient(self.chf_addr, self.chf_port)
         self._register_with_nrf()
     
     def _on_pfcp_usage_report(self, entry: Dict) -> None:
@@ -1390,6 +1537,54 @@ class SMFEngine:
             "usage for %s: UL=%d DL=%d octets (cumulative)",
             ctx.supi, ctx.usage_ul_octets, ctx.usage_dl_octets,
         )
+        # Converged charging (Option B): if a charging session exists and
+        # cumulative usage reached the granted volume, ask CHF for more
+        # quota and reprogram the URR at the UPF.
+        if (
+            ctx.charging_data_ref
+            and ctx.granted_volume_bytes
+            and (ctx.usage_ul_octets + ctx.usage_dl_octets) >= ctx.granted_volume_bytes
+        ):
+            grant = self.nchf_client.update(
+                ctx.charging_data_ref, ctx.usage_ul_octets, ctx.usage_dl_octets
+            )
+            if grant:
+                ctx.granted_volume_bytes = grant["granted_volume_bytes"]
+                ctx.granted_time_sec = grant["granted_time_sec"]
+                self._program_volume_quota(ctx, grant["granted_volume_bytes"])
+                log.info(
+                    "charging quota re-granted for %s ref=%s vol=%d time=%d",
+                    ctx.supi, ctx.charging_data_ref,
+                    grant["granted_volume_bytes"], grant["granted_time_sec"],
+                )
+            else:
+                log.warning(
+                    "charging UPDATE failed for %s ref=%s; quota exhausted",
+                    ctx.supi, ctx.charging_data_ref,
+                )
+
+    def _program_volume_quota(self, ctx: SmContext, volume_bytes: int) -> None:
+        """Program Volume Quota (IE 73) into the URR via PFCP Update Session.
+
+        Update URR (IE 7) carries URR ID (IE 81) + Volume Quota (IE 73).
+        """
+        urr_update = bytearray()
+        urr_update += self.pfcp_client._encode_ie(81, int(ctx.urr_id).to_bytes(4, "big"))
+        urr_update += self.pfcp_client._encode_ie(73, int(volume_bytes).to_bytes(8, "big"))
+        ies = self.pfcp_client._encode_ie(7, bytes(urr_update))
+        ok = self.pfcp_client.pfcp_session_update(
+            ctx.upf_ipv4, ctx.upf_n4_port, ctx.up_f_seid, ies
+        )
+        if ok:
+            log.info(
+                "volume quota programmed at UPF for %s ref=%s urr=%d vol=%d",
+                ctx.supi, ctx.charging_data_ref, ctx.urr_id, volume_bytes,
+            )
+        else:
+            log.warning(
+                "failed to program volume quota at UPF for %s ref=%s",
+                ctx.supi, ctx.charging_data_ref,
+            )
 
     def _register_with_nrf(self):
         nrf_endpoint = _endpoint_url(
@@ -1515,7 +1710,7 @@ class SMFEngine:
         # everyone else takes the lowest free pool address.
         dnn_config = self.config.get("dnn_configs", {}).get(dnn, {})
         ip_pools = dnn_config.get("ip_pools", ["default-ipv4", "default-ipv6"])
-        requested_static = subs_data.get("staticIpv4") or None
+        requested_static = subs_data.get("staticIpv4") if subs_data else None
         ctx.static_ipv4 = requested_static
         ctx.ue_ipv4 = self.ip_pools.allocate(ip_pools[0], requested_ip=requested_static)
         if not ctx.ue_ipv4:
@@ -1539,6 +1734,40 @@ class SMFEngine:
             self.ip_pools.release(ip_pools[0], ctx.ue_ipv4)
             self.upf_selector.release_upf(ctx.upf_node_id)
             return {"cause": "PFCP_SESSION_ESTABLISHMENT_FAILED"}, 500, {}
+
+        # Converged charging (Option B): create charging session at CHF.
+        # On failure the session still comes up without charging (graceful
+        # degradation) so a momentarily-down CHF never blocks attach.
+        nchf_client = getattr(self, "nchf_client", None)
+        charging_result = None
+        if nchf_client:
+            notify_uri = f"http://{self.config.get('smf', {}).get('host', 's3c-smf')}:{self.config.get('smf', {}).get('sbi_port', 7777)}/nchf-notify"
+            charging_result = nchf_client.create(
+            supi=ctx.supi,
+            dnn=ctx.dnn,
+            pdu_session_id=ctx.pdu_session_id,
+            s_nssai=ctx.s_nssai,
+            notify_uri=notify_uri,
+            charging_characteristics=ctx.charging_characteristics,
+        )
+        if charging_result:
+            ctx.charging_data_ref = charging_result["charging_data_ref"]
+            ctx.granted_volume_bytes = charging_result["granted_volume_bytes"]
+            ctx.granted_time_sec = charging_result["granted_time_sec"]
+            log.info(
+                "charging session created for %s ref=%s grant vol=%d time=%d rg=%d",
+                ctx.supi, ctx.charging_data_ref,
+                charging_result["granted_volume_bytes"],
+                charging_result["granted_time_sec"],
+                charging_result["rating_group"],
+            )
+            # Program the granted Volume Quota (IE 73) into the URR at the UPF.
+            self._program_volume_quota(ctx, charging_result["granted_volume_bytes"])
+        else:
+            log.warning(
+                "CHF create failed for %s; session continues without charging",
+                ctx.supi,
+            )
         
         # Create policy association with PCF
         pcf_resp = self._create_pcf_policy(ctx)
@@ -1857,7 +2086,27 @@ class SMFEngine:
         
         # Delete PFCP session
         self.pfcp_client.session_deletion(ctx.upf_ipv4, ctx.upf_n4_port, ctx)
-        
+
+        # Converged charging (Option B): release the charging session at CHF.
+        charging_data_ref = getattr(ctx, "charging_data_ref", None)
+        if charging_data_ref:
+            released = self.nchf_client.release(
+                charging_data_ref,
+                getattr(ctx, "usage_ul_octets", 0),
+                getattr(ctx, "usage_dl_octets", 0),
+            )
+            if released:
+                log.info(
+                    "charging session released for %s ref=%s vol=%d time=%d",
+                    ctx.supi, charging_data_ref,
+                    getattr(ctx, "usage_ul_octets", 0) + getattr(ctx, "usage_dl_octets", 0),
+                    getattr(ctx, "granted_time_sec", 0),
+                )
+            else:
+                log.warning(
+                    "CHF release failed for %s ref=%s",
+                    ctx.supi, charging_data_ref,
+                )
         # Delete PCF policy
         if ctx.pcf_smpolicy_id:
             pcf_endpoint = _endpoint_url(self.config, "pcf", "PCF_ADDR", "PCF_PORT", "s3c-pcf", 7777)

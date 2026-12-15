@@ -186,5 +186,122 @@ class AdminHandlerTests(unittest.TestCase):
         self.assertIn("s3c_chf_sessions_active", text)
 
 
+class NchfClientTests(unittest.TestCase):
+    """NchfClient: create/update/release against a fake HTTP server."""
+
+    class FakeCHF:
+        def __init__(self):
+            self.sessions = {}
+
+        def __call__(self, environ, start_response):
+            import json as _json
+            path = environ["PATH_INFO"]
+            method = environ["REQUEST_METHOD"]
+            length = int(environ.get("CONTENT_LENGTH", 0) or 0)
+            raw = environ["wsgi.input"].read(length) if length else b""
+            body = _json.loads(raw.decode()) if raw.strip() else {}
+            if path.endswith("/chargingdata") and method == "POST":
+                ref = f"ch-{_json.dumps(body).encode().hex()[:8]}"
+                self.sessions[ref] = {
+                    "supi": body.get("subscriberIdentifier"),
+                    "dnn": body.get("pDUSessionChargingInformation", {}).get(
+                        "pduSessionInformation", {}
+                    ).get("dnnId"),
+                    "vol": 0,
+                }
+                start_response("201 Created", [("Content-Type", "application/json")])
+                return [_json.dumps({
+                    "chargingDataRef": ref,
+                    "invocationSequenceNumber": 1,
+                    "multipleUnitInformation": [{
+                        "resultCode": "SUCCESS",
+                        "grantedUnit": {
+                            "totalVolume": 86400,
+                            "time": 3600,
+                        },
+                        "ratingGroup": 10,
+                    }],
+                    "triggers": [
+                        {"triggerType": "QUOTA_THRESHOLD", "triggerValue": 43200,
+                         "reportMode": "IMMEDIATE_REPORT"},
+                        {"triggerType": "TIME_LIMIT", "triggerValue": 3600,
+                         "reportMode": "DEFERRED_REPORT"},
+                    ],
+                }).encode()]
+            if path.endswith("/update") and method == "POST":
+                ref = path.split("/")[-2]
+                start_response("200 OK", [("Content-Type", "application/json")])
+                return [_json.dumps({
+                    "invocationSequenceNumber": 2,
+                    "multipleUnitInformation": [{
+                        "resultCode": "SUCCESS",
+                        "grantedUnit": {
+                            "totalVolume": 86400,
+                            "time": 3600,
+                        },
+                        "ratingGroup": 10,
+                    }],
+                }).encode()]
+            if path.endswith("/release") and method == "POST":
+                start_response("204 No Content", [])
+                return [b""]
+            start_response("404 Not Found", [])
+            return [b""]
+
+    @classmethod
+    def setUpClass(cls):
+        from wsgiref.simple_server import make_server
+        cls.app = cls.FakeCHF()
+        cls.server = make_server("127.0.0.1", 0, cls.app)
+        cls.port = cls.server.server_address[1]
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+
+    def test_create_returns_ref_and_grant(self):
+        from smf.src.smf_server import NchfClient
+        client = NchfClient("127.0.0.1", self.port)
+        result = client.create(
+            supi="imsi-001010000000191",
+            dnn="internet",
+            pdu_session_id=1,
+            s_nssai={"sst": 1, "sd": "010203"},
+            notify_uri="http://smf:7777/notify",
+            charging_characteristics="1",
+        )
+        self.assertIsNotNone(result)
+        self.assertTrue(result["charging_data_ref"].startswith("ch-"))
+        self.assertEqual(result["granted_volume_bytes"], 86400)
+        self.assertEqual(result["granted_time_sec"], 3600)
+        self.assertEqual(result["rating_group"], 10)
+
+    def test_update_returns_new_grant(self):
+        from smf.src.smf_server import NchfClient
+        client = NchfClient("127.0.0.1", self.port)
+        result = client.create(
+            supi="imsi-001010000000191", dnn="internet", pdu_session_id=1,
+            s_nssai={"sst": 1}, notify_uri="http://smf:7777/notify",
+            charging_characteristics="1",
+        )
+        ref = result["charging_data_ref"]
+        grant = client.update(ref, 500, 300)
+        self.assertIsNotNone(grant)
+        self.assertEqual(grant["granted_volume_bytes"], 86400)
+
+    def test_release_returns_204(self):
+        from smf.src.smf_server import NchfClient
+        client = NchfClient("127.0.0.1", self.port)
+        result = client.create(
+            supi="imsi-001010000000191", dnn="internet", pdu_session_id=1,
+            s_nssai={"sst": 1}, notify_uri="http://smf:7777/notify",
+            charging_characteristics="1",
+        )
+        ref = result["charging_data_ref"]
+        self.assertTrue(client.release(ref, 500, 300))
+
+
 if __name__ == "__main__":
     unittest.main()

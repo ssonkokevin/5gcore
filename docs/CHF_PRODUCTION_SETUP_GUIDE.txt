@@ -1,0 +1,225 @@
+================================================================================
+S3C-CHF — CONVERGED CHARGING FUNCTION: PRODUCTION SETUP & INTEGRATION GUIDE
+================================================================================
+Written 2026-12-15. Companion to docs/SCP_PRODUCTION_SETUP_GUIDE.txt (SCP
+realms/ports/SCTP) and docs/5G_ATTACH_TROUBLESHOOTING_AND_FLOW.txt (Problems
+37-40: IP pools/provisioning, S3C rebrand, B1 CHF).
+Audience: whoever will deploy and integrate the CHF the way we configure an
+OCS/DRA today — from a single lab node to a production converged-charging
+backend for the private 4G/5G core.
+
+--------------------------------------------------------------------------------
+1. WHAT THIS NODE IS (AND IS NOT)
+--------------------------------------------------------------------------------
+  IS:
+    * A 5G Converged Charging Function (CHF) implementing Nchf_ConvergedCharging
+      (TS 32.290 / 32.291 / 32.298 / 32.251) over the SBI (HTTP).
+    * The online+offline charging backend for every PDU session: it allocates a
+      chargingDataRef per session, grants quota (volume + time), returns
+      quota-management triggers, and emits a Charging Data Record (CDR) on
+      session release.
+    * Modelled on Omnicore OmniCHF: per-session in-memory state, CGRateS
+      SessionS client for real credit authorization, bypass mode (fixed default
+      grant) so the full SMF<->CHF flow works without a rating engine, per-DNN
+      rating groups, per-instance 3GPP chargingId via node_id.
+
+  IS NOT (yet — B2/B3):
+    * A SMF client: the SMF does NOT create/update/release charging sessions
+      until B2 is built (Nchf client in SMF + URR quota programming IE 73/121
+      at the UPF).
+    * A Diameter Gy/Ro node: ocs/src/ocs_client.py exists but is not wired to
+      SMF/CHF yet.
+    * A billing GUI: CDRs go to structured JSON logs (+ optional per-day
+      cdr_YYYYMMDD.jsonl). Your GUI console plugs into those logs/files and
+      the GET /status endpoint (see Appendix C).
+    * An OCS: CGRateS is the external rating engine (optionally). The CHF is
+      the Nchf front end; CGRateS does the real balance/debit.
+
+--------------------------------------------------------------------------------
+2. SERVICE ENDPOINTS (Nchf_ConvergedCharging v3)
+--------------------------------------------------------------------------------
+  All under base path /nchf-convergedcharging/v3:
+
+    POST /chargingdata              Create (INITIAL)  -> 201 + Location header
+    POST /chargingdata/{ref}/update Update   (UPDATE)  -> 200
+    POST /chargingdata/{ref}/releaseRelease  (TERMINATE)-> 204 (CDR emitted)
+    POST /notify                    Charging Notify   -> 204 (REAUTH/ABORT)
+
+  Create request must carry nfConsumerIdentification, invocationTimeStamp,
+  invocationSequenceNumber. Body fields consumed:
+    subscriberIdentifier            SUPI (imsi-...)
+    notifyUri                       callback for REAUTHORIZATION/ABORT
+    pDUSessionChargingInformation   DNN, PDU session ID, type, QoS, S-NSSAI
+    requestType                     INITIAL/UPDATE/TERMINATION_REQUEST
+
+  Response carries chargingDataRef, invocationSequenceNumber,
+  multipleUnitInformation[{resultCode, grantedUnit{totalVolume,time},
+  ratingGroup}], triggers[{triggerType,triggerValue,reportMode}].
+  Triggers: QUOTA_THRESHOLD at 50% of granted volume (IMMEDIATE_REPORT),
+  TIME_LIMIT at 3600 s (DEFERRED_REPORT). Configurable.
+
+--------------------------------------------------------------------------------
+3. PRODUCTION SETUP (STEP BY STEP, OCS/DRA-STYLE)
+--------------------------------------------------------------------------------
+  Step 1 — Deploy the node.
+    docker compose up -d s3c-chf s3c-nrf   (CHF registers with NRF)
+    CHF listens on TCP 8080, core-net only, image s3c-chf:latest.
+    Health: GET /health -> {"status":"ok","service":"s3c-chf",...}
+
+  Step 2 — Point the SMF at CHF (Option B2 wiring).
+    Environment on s3c-smf:
+      SMF_CHF_ADDR=s3c-chf     (or scp5g to route via the 5G SCP)
+      SMF_CHF_PORT=8080
+    Then B2 adds the SMF Nchf client: at PDU session establishment the SMF
+    POSTs /chargingdata (INITIAL), at usage reports POSTs /chargingdata/{ref}/update,
+    at session release POSTs /chargingdata/{ref}/release.
+
+  Step 3 — Rating groups (the "which APN is billed how" knob).
+    In chf/config/chf.yaml:
+      rating_groups:
+        internet: 10
+        ims: 20
+        iot: 30
+      default_rating_group: 1
+    The resolved ratingGroup is returned to the SMF in multipleUnitInformation
+    and written into every CDR. Future: provision per APN from the PCF/UDM
+    profile (like IPLOOK tbl_Smfdnn.gyProfile) instead of editing yaml.
+
+  Step 4 — Node identity (multi-instance clusters).
+    CHF_NODE_ID (1..255) is the high byte of the 3GPP chargingId
+    (TS 32.251 clause 5.2.1.6): chargingId = node_id<<24 | 24-bit sequence.
+    Give every CHF instance a unique node_id so chargingIds never collide.
+
+  Step 5 — CGRateS (real credit authorization) vs bypass.
+      CGRATES_ENABLED=false  -> bypass: fixed grant 86400 units per Create/
+                                Update; no balance touched. Safe for labs and
+                                for exercising SMF<->CHF without CGRateS.
+      CGRATES_ENABLED=true   -> real: SessionSv1.InitiateSession/UpdateSession/
+                                TerminateSession over JSON-RPC to
+                                CGRATES_URL (tenant CGRATES_TENANT).
+    Flip at runtime without code change; restart to re-read.
+
+  Step 6 — Offline CDRs (billing records).
+      OFFLINE_CHARGING_ENABLED=false -> CDRs go to structured JSON logs only.
+      true -> each Release also appends one JSON CDR per line to
+              CDR_OUTPUT_DIR/cdr_YYYYMMDD.jsonl (default /var/log/s3c-chf/cdr).
+    Your GUI console monitors these files and/or polls GET /status.
+
+  Step 7 — Observe.
+      GET /health          liveness + session count + CGRateS state
+      GET /status          full session list + config snapshot + CGRateS state
+      GET /metrics         Prometheus text:
+                            s3c_chf_sessions_active (gauge)
+                            s3c_chf_charging_creates_total (counter)
+                            s3c_chf_cgrates_reachable (gauge)
+    Follow X-Trace-Id in structured logs end to end (SMF->CHF->CGRateS).
+
+  Step 8 — Failure behaviour.
+    * CGRateS unreachable -> CHF falls back to bypass grant and logs a warning;
+      the session still creates and the CDR still emits on Release.
+    * CHF restart -> in-memory sessions are lost (like Omnicore: state rebuilt
+      as consumers create new sessions after restart); active chargingDataRefs
+      owned by the crashed instance are orphaned until the SMF releases them.
+    * CHF is stateless apart from in-memory sessions; two replicas behind one
+      name work, but a chargingDataRef is served by the instance that created
+      it (session affinity via SCP sticky binding if you need it).
+
+--------------------------------------------------------------------------------
+4. APPENDIX A — COMPOSE / ENV INVENTORY
+--------------------------------------------------------------------------------
+  docker-compose.yml service: s3c-chf (core-net only, expose 8080, no host port
+  by default; add "${LAB_BIND_IP:-127.0.0.1}:${CHF_HOST_PORT}:8080/tcp" if your
+  GUI console needs host access).
+  Env (all optional, defaults in chf.yaml):
+    CHF_HOST=0.0.0.0
+    CHF_PORT=8080
+    NRF_ADDR=s3c-nrf          NRF_REGISTRATION_INTERVAL=30
+    CGRATES_ENABLED=false     CGRATES_URL=http://localhost:2080/jsonrpc
+    CGRATES_TENANT=cgrates.org CGRATES_TIMEOUT=5000
+    BYPASS_GRANT=86400
+    NODE_ID=1                 (CHF_NODE_ID in .env.example)
+    OFFLINE_CHARGING_ENABLED=false
+    CDR_OUTPUT_DIR=/var/log/s3c-chf/cdr
+    LOG_LEVEL=info
+  SMF opt-in env:
+    SMF_CHF_ADDR=s3c-chf      SMF_CHF_PORT=8080
+  SCP route (already present):
+    nchf-convergedcharging -> http://s3c-chf:8080   (type CHF)
+
+--------------------------------------------------------------------------------
+5. APPENDIX B — GUI CONSOLE INTEGRATION POINTS (BILLING MONITORING)
+--------------------------------------------------------------------------------
+  Your browser GUI (being built separately) needs only these backend surfaces:
+
+  Real-time (poll or webhook):
+    GET  /status            -> every active session: ref, supi, dnn, pduSessionId,
+                               ratingGroup, granted/accumulated volume+time,
+                               invocationSequence, active flag, createdAt
+    GET  /health            -> session count + CGRateS reachability
+    GET  /metrics           -> Prometheus scrape for alerts/dashboards
+
+  Offline billing records:
+    CDR_OUTPUT_DIR/cdr_YYYYMMDD.jsonl -> one JSON CDR per released session:
+      {chargingDataRef, supi, dnn, pduSessionId, ratingGroup, chargingId,
+       startTime, endTime, durationSec, totalVolumeBytes, grantedVolumeBytes,
+       grantedTimeSec, success, cause}
+    The console ingests these files (tail + parse) to build per-subscriber,
+    per-APN usage and billing reports.
+
+  Notifications (CHF -> SMF, stored notifyUri):
+    POST /notify carries {notificationType, chargingDataRef, supi}; SMF's
+    notify endpoint receives REAUTHORIZATION / ABORT_CHARGING when the CHF or
+    CGRateS decides quota is exhausted.
+
+  Not yet built (backend slices for the GUI team):
+    * runtime rating-group CRUD (today: edit chf.yaml + recreate)
+    * per-subscriber balance read (CGRateS-backed, B3)
+    * CDR search API (today: file scan)
+    * session abort OAM endpoint (Omnicore /api/oam/charging_session)
+
+--------------------------------------------------------------------------------
+6. APPENDIX C — QUICK VERIFICATION (VM)
+--------------------------------------------------------------------------------
+  # health
+  docker exec s3c-chf python3 -c "
+    import urllib.request
+    print(urllib.request.urlopen('http://127.0.0.1:8080/health',timeout=5).read().decode())
+  "
+  # Create (INITIAL)
+  docker exec s3c-chf python3 -c "
+    import urllib.request, json
+    body={'nfConsumerIdentification':{},'invocationTimeStamp':'2026-01-01T00:00:00Z',
+          'invocationSequenceNumber':1,
+          'pDUSessionChargingInformation':{'pduSessionInformation':
+          {'dnnId':'internet','pduSessionID':1}}}
+    r=urllib.request.Request('http://127.0.0.1:8080/nchf-convergedcharging/v3/chargingdata',
+        data=json.dumps(body).encode(),headers={'Content-Type':'application/json'},method='POST')
+    print(urllib.request.urlopen(r,timeout=5).read().decode())
+  "
+  # Expect 201: {chargingDataRef, grantedUnit:{totalVolume:86400}, ratingGroup:10,
+  #  triggers:[QUOTA_THRESHOLD 43200 IMMEDIATE, TIME_LIMIT 3600 DEFERRED]}
+  # Release (TERMINATE)
+  docker exec s3c-chf python3 -c "
+    import urllib.request, json
+    body={'nfConsumerIdentification':{},'invocationTimeStamp':'2026-01-01T00:00:02Z',
+          'invocationSequenceNumber':2,'multipleUnitUsage':[]}
+    r=urllib.request.Request(f'http://127.0.0.1:8080/nchf-convergedcharging/v3/chargingdata/{REF}/release',
+        data=json.dumps(body).encode(),headers={'Content-Type':'application/json'},method='POST')
+    print(urllib.request.urlopen(r,timeout=5).read().decode())  # or HTTPError body
+  "
+  # Expect 204; then GET /status shows sessions: []
+
+--------------------------------------------------------------------------------
+7. REMAINING BEFORE PRODUCTION BILLING (B2 / B3)
+--------------------------------------------------------------------------------
+  B2 (next): SMF Nchf client (Create on PDU setup, Update on usage report,
+  Release on session teardown) + program URR Volume Quota (IE 73) /
+  Subsequent Volume Quota (IE 121) into the UPF so quota exhaustion is
+  enforced at the data path. CHF rating groups bound to APN/DNN profiles
+  (provisioned via PCF/UDM, like IPLOOK tbl_Smfdnn.gyProfile).
+  B3: Gy/Ro via ocs_client.py (Diameter 3868) for 4G-converged OCS interop;
+  real CGRateS deployment (CGRATES_ENABLED=true); per-subscriber balance;
+  CDR search API; session abort OAM endpoint.
+
+  Until B2 lands, CHF is a standalone verified node — it creates, updates,
+  releases, and CDRs on demand, but no SMF traffic is billed yet.

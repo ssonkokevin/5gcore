@@ -1733,6 +1733,36 @@ bypass, CDR) — DONE 2026-12-15.
   POST /chargingdata -> 201 with chargingDataRef; POST
   /chargingdata/{ref}/release -> 204; SESSIONS cleared.
 
+Problem 41 — B2: SMF->CHF converged charging integration — DONE 2026-12-15.
+  SMF now acts as the Nchf charging consumer (CTF):
+    * create_sm_context: after PFCP session establishment, calls CHF
+      POST /chargingdata (INITIAL) with SUPI/DNN/PDU session info.
+      On success stores chargingDataRef + granted volume/time in SmContext
+      and programs Volume Quota (PFCP IE 73) into the URR at the UPF via
+      PFCP Update Session (IE 7 Update URR). On CHF failure the session
+      still comes up without charging (graceful degradation).
+    * _on_pfcp_usage_report: when cumulative usage reaches the granted
+      volume, calls CHF POST /chargingdata/{ref}/update (UPDATE) to
+      re-request quota, then reprograms Volume Quota at the UPF.
+    * release_sm_context: calls CHF POST /chargingdata/{ref}/release
+      (TERMINATE) with final usage before deleting the PFCP session.
+  Config: SMF_CHF_ADDR/SMF_CHF_PORT (default s3c-chf:8080; set to scp5g
+  to route Nchf through the 5G SCP). CHF rating groups per DNN in
+  chf.yaml (internet=10, ims=20, iot=30, default=1). 3GPP chargingId =
+  node_id<<24 | sequence, unique per CHF instance via CHF_NODE_ID.
+  Files: smf/src/smf_server.py (NchfClient + create/release/usage-report
+  wiring + _program_volume_quota), tests/test_chf.py (NchfClient tests),
+  tests/test_smf_charging.py (SMF↔CHF integration tests).
+  Tests: 16 new tests (11 CHF + 5 SMF integration). Full suite 697 OK
+  (7 skipped), contract 37 services.
+  VM smoke: docker compose up -d s3c-chf s3c-nrf; curl
+  http://s3c-chf:8080/health -> {"status":"ok"...}; POST
+  /chargingdata -> 201 with chargingDataRef + grant; POST
+  /chargingdata/{ref}/release -> 204; GET /status shows sessions: [].
+  Still TODO (B3): SMF rating-group provisioning from PCF/UDM profiles,
+  Gy/Ro via ocs_client.py, CGRateS production flip (CGRATES_ENABLED=true),
+  per-subscriber balance, CDR search API, session abort OAM endpoint.
+
 ================================================================================
 SECTION 5 — WHAT IS STILL NOT IMPLEMENTED (FUTURE WORK)
 ================================================================================
