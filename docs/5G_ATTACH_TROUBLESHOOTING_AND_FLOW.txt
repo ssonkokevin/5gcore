@@ -1126,6 +1126,22 @@ Problem 33 — SCP slice 6: NF-through-SCP end-to-end (opt-in,
   slice is unit-verified on the dev host; VM attach-through-SCP
   verification still pending user-pasted logs.
 
+  VM SMOKE 2026-12-15 (user-pasted logs): git pull --ff-only
+  0e57f99..c18502d clean; docker compose --profile scaffold up
+  -d scp5g started core-scp5g (deps healthy; orphan core-scp
+  warning expected/ignored). First in-container /health exec
+  hit ConnectionRefusedError [Errno 111] — startup race (same
+  false negative as the slice-1 VM test): /status seconds later
+  reports uptime_seconds 0.312, proving the listener had only
+  just come up. /metrics verified: scp5g_requests_total,
+  scp5g_upstream_errors_total, scp5g_nrf_discovery_*_total and
+  scp5g_auth_failures_total all present (0s). /status verified:
+  13 routes incl. namf-loc and nudm-ueid (slice 6), tenants [],
+  discovery_first [], nrf base http://custom-nrf:8000,
+  oauth2.enabled=false. Remaining VM checks: /health re-run,
+  routed nnrf-disc call, and the slice-6 attach-through-SCP
+  opt-in below (env + recreate ausf/smf + UE attach + log grep).
+
 ================================================================================
 SECTION 5 — WHAT IS STILL NOT IMPLEMENTED (FUTURE WORK)
 ================================================================================
