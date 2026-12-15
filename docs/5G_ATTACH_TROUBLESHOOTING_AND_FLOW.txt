@@ -1446,6 +1446,30 @@ Problem 38 — IPLOOK provisioning benchmark + target design
   Explicitly NOT adopted: UPF-owner pools (IPLOOK leaves
   them empty), per-subscriber PCF records, central-DB agent
   sync (our containers use REST + reload instead).
+  ADDENDUM (operator correction, 2026-12-15): dynamic is
+  the DEFAULT — an AuC-only SIM needs no service-assignment
+  step at all; it attaches and the SMF allocates from its
+  APN pool (VM-verified UE-191/193). The batch upload is a
+  SEPARATE static-IP-only GUI feature: upload CSV ->
+  API -> UDM update; at attach the tunnel/session is then
+  created on that allocated static UE IP. Backend already
+  exists ('imsi,static_ipv4,dnn' template ->
+  scripts/import_subscribers.py --mode static-ips ->
+  UDM POST /subscribers/batch-static-ips); the GUI page is
+  a thin frontend over it. GAP FOUND for a later fix slice:
+  SMF has no static reservation registry — the dynamic
+  allocator only knows runtime allocations, so a dynamic
+  UE can take an IP statically reserved in UDM for a
+  not-yet-attached subscriber (static owner then gets
+  IP_ADDRESS_UNAVAILABLE at attach; unlikely in the lab's
+  lowest-free /16 but real in small per-APN pools). Fix when
+  scheduled: SMF reservation set seeded from UDM static
+  assignments (+ pushed at provisioning), dynamic scan
+  skips reserved addresses, owner claim clears reservation;
+  optionally expose a pool-snapshot endpoint so the GUI
+  batch can pre-flight in-range/gateway/blocked/taken
+  before commit. Production APN pools also set
+  blackout_seconds=60 (config only).
 
 ================================================================================
 SECTION 5 — WHAT IS STILL NOT IMPLEMENTED (FUTURE WORK)
