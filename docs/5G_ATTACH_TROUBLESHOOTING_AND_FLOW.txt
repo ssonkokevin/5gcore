@@ -1024,6 +1024,38 @@ Problem 30 — SCP slice 3: OAuth2 bearer validation (optional,
   OAuth2ProxyTests (31 tests in tests/test_scp5g.py); full suite
   642 OK (7 skipped), stack contract OK.
 
+Problem 31 — SCP slice 4: tenant-aware + sticky routing
+  (TS 23.501 Annex E indirect communication, lab form).
+  Implemented in scp5g/src/scp5g_server.py:
+    - Tenant key: X-Tenant-Id header, else X-Plmn[:X-S-Nssai]
+      (lab headers). SCP5G_TENANT_NF_BASE_URLS (JSON
+      tenant -> nfType -> base URL) overrides the global
+      nfType base and static prefix routes for that tenant;
+      NRF instance selection still runs (for ejection
+      accounting) when an NRF client exists, tenant base wins;
+      static tenant base is the no-NRF fallback. Unmapped
+      tenant falls through to normal routing (no 404).
+    - Sticky pin: 3gpp-Sbi-Binding request header routes to
+      that producer instance (nf_targets override or NRF
+      profile -> nfType base) unless ejected; unknown binding
+      falls through. When the SCP selects an instance via
+      discovery it returns 3gpp-Sbi-Binding: <nfInstanceId>,
+      so follow-ups pin (indirect mode 2; Target-Nf-Id remains
+      the strongest pin).
+    - Sticky hash: X-Sticky-Key header or SUPI extracted from
+      imsi-... path segment hashes (SHA-256) capacity-weighted
+      onto the healthy lowest-nfPriority tier in
+      NRFClient.next_instance(sticky_key=...); same SUPI ->
+      same instance while healthy, ejected instances skipped.
+    - SCP5G_DISCOVERY_FIRST (comma prefixes) prefers NRF
+      discovery over the static route with static fallback;
+      needed because DEFAULT_ROUTES covers all lab prefixes.
+    - /status now lists tenants and discovery_first.
+    Inert by default (no headers/config = slice-2 behaviour).
+    Tests: StickySelectionTests + TenantStickyResolveTests +
+    BindingProxyTests (41 tests in tests/test_scp5g.py); full
+    suite 652 OK (7 skipped), stack contract OK.
+
 ================================================================================
 SECTION 5 — WHAT IS STILL NOT IMPLEMENTED (FUTURE WORK)
 ================================================================================
@@ -1055,9 +1087,11 @@ From KILOCODE_HANDOFF.md, the remaining gates in order:
        client with cached TTL, capacity/priority smooth WRR,
        outlier ejection, trace-id, /metrics, /status, optional
        fail-closed HS256 OAuth2, scaffold
-       profile, tests). Remaining: mTLS
-      termination, tenant-aware routing (PLMN/S-NSSAI), sticky
-      routing, putting an NF's SBI calls through the SCP, NRF
+       profile, tests) + tenant/sticky routing DONE 2026-12-15
+       (Problem 31: X-Tenant-Id/PLMN+S-NSSAI tenant bases,
+       3gpp-Sbi-Binding pin + response binding, SUPI-hash sticky,
+       SCP5G_DISCOVERY_FIRST). Remaining: mTLS
+       termination, putting an NF's SBI calls through the SCP, NRF
       OAuth2 token endpoint + RS256/JWKS, and
       SEPP (inter-PLMN edge). NOT to be confused with the legacy
       CAMEL SCP, now renamed camel-scp (camel_scp/).

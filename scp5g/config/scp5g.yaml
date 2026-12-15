@@ -9,6 +9,8 @@ scp5g:
   #   SCP5G_OAUTH2_HMAC_SECRET=   (shared secret; unset+enabled = fail-closed)
   #   SCP5G_OAUTH2_AUDIENCE=      (optional required aud claim)
   #   SCP5G_OAUTH2_ISSUER=        (optional required iss claim)
+  #   SCP5G_TENANT_NF_BASE_URLS=  (JSON tenant -> nfType -> base URL)
+  #   SCP5G_DISCOVERY_FIRST=      (comma prefixes preferring NRF discovery)
   routes:
     namf-comm: "http://custom-amf:8001"
     nsmf-pdusession: "http://custom-smf:7777"

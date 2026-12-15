@@ -39,6 +39,21 @@ Slice 3 — OAuth2 bearer validation (optional, TS 29.510 / 33.501):
     the producer NF unchanged. RS256/JWKS (NRF token endpoint)
     is a later slice.
 
+Slice 4 — tenant-aware + sticky routing (TS 23.501 Annex E):
+  * Tenant key from lab headers X-Tenant-Id, else
+    X-Plmn[:X-S-Nssai]; SCP5G_TENANT_NF_BASE_URLS maps
+    tenant -> nfType -> base URL and overrides the global
+    nfType base (and static prefix routes) for that tenant.
+  * Sticky: a 3gpp-Sbi-Binding request header pins to that
+    producer instance (unless ejected/unknown). When the SCP
+    selects an instance it returns 3gpp-Sbi-Binding: <id> so
+    follow-up requests pin (indirect mode 2). X-Sticky-Key or a
+    SUPI (imsi-...) in the path hashes deterministically onto
+    the healthy lowest-priority tier (capacity-weighted).
+  * SCP5G_DISCOVERY_FIRST lists prefixes that prefer NRF
+    discovery over the static route (fallback: static).
+    All of this is inert unless the headers/config are used.
+
 Lab scope (deliberately minimal, stdlib only):
   * HTTP/1.1 reverse proxy; method, path+query, headers and body are
     forwarded verbatim (hop-by-hop headers stripped, response reframed
@@ -64,6 +79,7 @@ import http.client
 import json
 import logging
 import os
+import re
 import threading
 import time
 import uuid
@@ -162,6 +178,34 @@ def load_nf_base_urls() -> Dict[str, str]:
     urls = dict(DEFAULT_NF_BASE_URLS)
     urls.update(_load_json_env("SCP5G_NF_BASE_URLS"))
     return urls
+
+
+def load_tenant_base_urls() -> Dict[str, Dict[str, str]]:
+    """SCP5G_TENANT_NF_BASE_URLS: tenant -> nfType -> base URL."""
+    raw = os.getenv("SCP5G_TENANT_NF_BASE_URLS", "")
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        log.warning("ignoring invalid JSON in SCP5G_TENANT_NF_BASE_URLS")
+        return {}
+    if not isinstance(parsed, dict):
+        log.warning("ignoring non-object SCP5G_TENANT_NF_BASE_URLS")
+        return {}
+    tenants: Dict[str, Dict[str, str]] = {}
+    for tenant, urls in parsed.items():
+        if isinstance(urls, dict):
+            tenants[str(tenant)] = {
+                str(k): str(v).rstrip("/") for k, v in urls.items()
+            }
+    return tenants
+
+
+def load_discovery_first() -> set:
+    """SCP5G_DISCOVERY_FIRST: comma-separated prefixes preferring NRF."""
+    raw = os.getenv("SCP5G_DISCOVERY_FIRST", "")
+    return {p.strip("/") for p in raw.split(",") if p.strip()}
 
 
 class AuthError(ValueError):
@@ -469,7 +513,10 @@ class NRFClient:
             }
 
     def next_instance(
-        self, nf_type: str, service_names: Optional[List[str]] = None
+        self,
+        nf_type: str,
+        service_names: Optional[List[str]] = None,
+        sticky_key: Optional[str] = None,
     ) -> Optional[str]:
         """Smooth weighted round-robin within the lowest priority tier.
 
@@ -477,6 +524,12 @@ class NRFClient:
         lower nfPriority is preferred; within a tier, nfCapacity
         weights the share. Ejected instances (repeated upstream
         failures) are skipped unless every candidate is ejected.
+
+        With sticky_key, the healthy lowest-priority tier is
+        instead picked by a deterministic capacity-weighted hash
+        of the key (SUPI / X-Sticky-Key), so follow-up requests
+        for the same subscriber land on the same instance while
+        it stays healthy; SWRR counters are not touched.
         """
         profiles = self._discover_profiles(nf_type, service_names)
         if not profiles:
@@ -495,6 +548,16 @@ class NRFClient:
                 for p, prio, cap in weighted if prio == min_priority
             ]
             total = sum(cap for _iid, cap in tier)
+            if sticky_key and len(tier) > 1:
+                slot = int.from_bytes(
+                    hashlib.sha256(sticky_key.encode()).digest()[:8], "big"
+                ) % total
+                acc = 0
+                for iid, cap in tier:
+                    acc += cap
+                    if slot < acc:
+                        return iid
+                return tier[-1][0]
             best_id = None
             best_current = None
             for iid, cap in tier:
@@ -515,16 +578,51 @@ def resolve_target_full(
     nrf_client: Optional[NRFClient],
     nf_base_urls: Dict[str, str],
     prefix_to_nf_type: Dict[str, str],
+    binding_id: Optional[str] = None,
+    sticky_key: Optional[str] = None,
+    tenant_id: Optional[str] = None,
+    tenant_base_urls: Optional[Dict[str, Dict[str, str]]] = None,
+    discovery_first: Optional[set] = None,
 ) -> Optional[Tuple[str, str, Optional[str]]]:
     """Like resolve_target, plus the selected NF instance ID (if any).
 
     Resolution order:
       1. explicit 3gpp-Sbi-Target-Nf-Id -> nf_targets override
       2. explicit 3gpp-Sbi-Target-Nf-Id -> NRF profile -> nfType base URL
-      3. static prefix route (SCP5G_ROUTES / DEFAULT_ROUTES)
-      4. NRF discovery by prefix->nfType -> weighted instance ->
+      3. 3gpp-Sbi-Binding pin -> nf_targets / NRF profile (unless ejected)
+      4. tenant routing (tenant_base_urls[tenant][nfType] wins)
+      5. discovery-first prefixes: NRF discovery -> weighted/sticky instance
+      6. static prefix route (SCP5G_ROUTES / DEFAULT_ROUTES)
+      7. NRF discovery by prefix->nfType -> weighted/sticky instance ->
          nf_targets[instance] or nf_base_urls[nfType]
     """
+    tenant_base_urls = tenant_base_urls or {}
+    discovery_first = discovery_first or set()
+    first = path.split("?", 1)[0].strip("/").split("/", 1)[0]
+
+    def _discover(tenant_urls: Optional[Dict[str, str]] = None):
+        if not nrf_client or first not in prefix_to_nf_type:
+            return None
+        nf_type = prefix_to_nf_type[first]
+        if sticky_key:
+            instance_id = nrf_client.next_instance(
+                nf_type, sticky_key=sticky_key
+            )
+        else:
+            instance_id = nrf_client.next_instance(nf_type)
+        if not instance_id:
+            return None
+        base = (
+            (tenant_urls.get(nf_type) if tenant_urls else None)
+            or nf_targets.get(instance_id)
+            or nf_base_urls.get(nf_type)
+        )
+        if not base:
+            return None
+        if tenant_urls:
+            return base, f"tenant:{tenant_id}:{nf_type}:{instance_id}", instance_id
+        return base, f"nrf:{nf_type}:{instance_id}", instance_id
+
     if target_nf_id:
         if target_nf_id in nf_targets:
             return nf_targets[target_nf_id], f"nf:{target_nf_id}", target_nf_id
@@ -535,17 +633,42 @@ def resolve_target_full(
                 base = nf_base_urls.get(nf_type) if nf_type else None
                 if base:
                     return base, f"nf:{target_nf_id}({nf_type})", target_nf_id
-    first = path.split("?", 1)[0].strip("/").split("/", 1)[0]
+    if binding_id:
+        ejected: List[str] = []
+        if nrf_client:
+            try:
+                ejected = nrf_client.ejected_instances()
+            except Exception:
+                ejected = []
+        if binding_id not in ejected:
+            if binding_id in nf_targets:
+                return nf_targets[binding_id], f"binding:{binding_id}", binding_id
+            if nrf_client:
+                profile = nrf_client.read_profile(binding_id)
+                if profile:
+                    nf_type = profile.get("nfType")
+                    base = nf_base_urls.get(nf_type) if nf_type else None
+                    if base:
+                        return (
+                            base,
+                            f"binding:{binding_id}({nf_type})",
+                            binding_id,
+                        )
+    tenant_urls = tenant_base_urls.get(tenant_id) if tenant_id else None
+    if tenant_urls:
+        discovered = _discover(tenant_urls)
+        if discovered:
+            return discovered
+        nf_type = prefix_to_nf_type.get(first)
+        if nf_type and nf_type in tenant_urls:
+            return tenant_urls[nf_type], f"tenant:{tenant_id}:{nf_type}", None
+    if first in discovery_first:
+        discovered = _discover()
+        if discovered:
+            return discovered
     if first in routes:
         return routes[first].rstrip("/"), first, None
-    if nrf_client and first in prefix_to_nf_type:
-        nf_type = prefix_to_nf_type[first]
-        instance_id = nrf_client.next_instance(nf_type)
-        if instance_id:
-            base = nf_targets.get(instance_id) or nf_base_urls.get(nf_type)
-            if base:
-                return base, f"nrf:{nf_type}:{instance_id}", instance_id
-    return None
+    return _discover()
 
 
 def resolve_target(
@@ -577,6 +700,8 @@ class SCP5GHandler(BaseHTTPRequestHandler):
     prefix_to_nf_type: Dict[str, str] = {}
     metrics: SCPMetrics = SCPMetrics()
     oauth2_validator: Optional[OAuth2Validator] = None
+    tenant_base_urls: Dict[str, Dict[str, str]] = {}
+    discovery_first: set = set()
     started_at: float = time.time()
     upstream_timeout = 10.0
 
@@ -589,6 +714,23 @@ class SCP5GHandler(BaseHTTPRequestHandler):
             or self.headers.get("X-Request-Id")
             or uuid.uuid4().hex
         )
+
+    def _tenant_id(self) -> Optional[str]:
+        explicit = (self.headers.get("X-Tenant-Id") or "").strip()
+        if explicit:
+            return explicit
+        plmn = (self.headers.get("X-Plmn") or "").strip()
+        snssai = (self.headers.get("X-S-Nssai") or "").strip()
+        if plmn and snssai:
+            return f"{plmn}:{snssai}"
+        return plmn or None
+
+    def _sticky_key(self) -> Optional[str]:
+        explicit = (self.headers.get("X-Sticky-Key") or "").strip()
+        if explicit:
+            return explicit
+        match = re.search(r"imsi-([0-9A-Za-z]+)", self.path)
+        return match.group(1) if match else None
 
     def _send_json(self, status: int, payload: Dict, extra_headers=None) -> None:
         body = json.dumps(payload).encode()
@@ -612,6 +754,8 @@ class SCP5GHandler(BaseHTTPRequestHandler):
             "service": "scp5g",
             "uptime_seconds": round(time.time() - self.started_at, 3),
             "routes": sorted(self.routes),
+            "tenants": sorted(self.tenant_base_urls),
+            "discovery_first": sorted(self.discovery_first),
             "nrf": (
                 {
                     "base_url": client.base_url,
@@ -687,6 +831,11 @@ class SCP5GHandler(BaseHTTPRequestHandler):
             self.nrf_client,
             self.nf_base_urls,
             self.prefix_to_nf_type,
+            binding_id=self.headers.get("3gpp-Sbi-Binding"),
+            sticky_key=self._sticky_key(),
+            tenant_id=self._tenant_id(),
+            tenant_base_urls=self.tenant_base_urls,
+            discovery_first=self.discovery_first,
         )
         if resolved is None:
             self.metrics.inc_request("unrouted", 404)
@@ -761,6 +910,8 @@ class SCP5GHandler(BaseHTTPRequestHandler):
                 self.send_header(key, value)
         self.send_header("X-SCP5G-Route", label)
         self.send_header("X-Trace-Id", self._trace_id_value)
+        if instance_id:
+            self.send_header("3gpp-Sbi-Binding", instance_id)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         if self.command != "HEAD":
@@ -784,6 +935,8 @@ def make_server(
     prefix_to_nf_type=None,
     metrics=None,
     oauth2_validator=None,
+    tenant_base_urls=None,
+    discovery_first=None,
 ):
     handler = type("BoundSCP5GHandler", (SCP5GHandler,), {
         "routes": routes if routes is not None else load_routes(),
@@ -795,6 +948,14 @@ def make_server(
         else dict(DEFAULT_PREFIX_TO_NF_TYPE),
         "metrics": metrics if metrics is not None else SCPMetrics(),
         "oauth2_validator": oauth2_validator,
+        "tenant_base_urls": (
+            tenant_base_urls if tenant_base_urls is not None
+            else load_tenant_base_urls()
+        ),
+        "discovery_first": (
+            discovery_first if discovery_first is not None
+            else load_discovery_first()
+        ),
         "started_at": time.time(),
     })
     return ThreadingHTTPServer((host, port), handler)
@@ -815,10 +976,12 @@ def main() -> None:
         host, port, nrf_client=nrf_client, oauth2_validator=oauth2_validator
     )
     log.info(
-        "SCP5G listening on %s:%d nrf=%s oauth2=%s routes=%s",
+        "SCP5G listening on %s:%d nrf=%s oauth2=%s routes=%s tenants=%s discovery_first=%s",
         host, port, nrf_client.base_url,
         "enabled" if oauth2_validator is not None else "disabled",
         sorted(server.RequestHandlerClass.routes),
+        sorted(server.RequestHandlerClass.tenant_base_urls),
+        sorted(server.RequestHandlerClass.discovery_first),
     )
     try:
         server.serve_forever()

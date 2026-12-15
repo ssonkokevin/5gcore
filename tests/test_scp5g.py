@@ -598,5 +598,198 @@ class OAuth2ProxyTests(unittest.TestCase):
         self.assertTrue(payload["oauth2"]["configured"])
 
 
+class StickySelectionTests(unittest.TestCase):
+    def _client(self, profiles):
+        client = scp5g.NRFClient("http://127.0.0.1:1")
+        client._discover_profiles = (
+            lambda nf_type, service_names=None: list(profiles)
+        )
+        return client
+
+    def _profiles(self):
+        return [
+            {"nfInstanceId": "a", "nfPriority": 10, "nfCapacity": 100},
+            {"nfInstanceId": "b", "nfPriority": 10, "nfCapacity": 100},
+            {"nfInstanceId": "c", "nfPriority": 10, "nfCapacity": 100},
+        ]
+
+    def test_same_sticky_key_always_same_instance(self):
+        client = self._client(self._profiles())
+        picks = {
+            client.next_instance("SMF", sticky_key="001010000000191")
+            for _ in range(20)
+        }
+        self.assertEqual(len(picks), 1)
+
+    def test_sticky_keys_distribute_across_instances(self):
+        client = self._client(self._profiles())
+        picks = {
+            client.next_instance("SMF", sticky_key=f"0010100000002{i:02d}")
+            for i in range(20)
+        }
+        self.assertGreaterEqual(len(picks), 2)
+
+    def test_sticky_skips_ejected_instance(self):
+        client = self._client(self._profiles()[:2])
+        for _ in range(3):
+            client.record_outcome("a", False)
+        picks = {
+            client.next_instance("SMF", sticky_key=f"key-{i}")
+            for i in range(10)
+        }
+        self.assertEqual(picks, {"b"})
+
+
+class _FakeNRF:
+    def __init__(self):
+        self.seen_sticky_key = None
+        self.ejected = []
+
+    def next_instance(self, nf_type, service_names=None, sticky_key=None):
+        self.seen_sticky_key = sticky_key
+        return "smf-1"
+
+    def read_profile(self, nf_instance_id):
+        return {"nfInstanceId": nf_instance_id, "nfType": "SMF"}
+
+    def ejected_instances(self):
+        return list(self.ejected)
+
+
+class TenantStickyResolveTests(unittest.TestCase):
+    def test_binding_pin_wins_over_static_route(self):
+        resolved = scp5g.resolve_target_full(
+            "/namf-comm/v1/x", None,
+            {"namf-comm": "http://static-amf"},
+            {"amf-9": "http://amf9"},
+            None, {}, {"namf-comm": "AMF"},
+            binding_id="amf-9",
+        )
+        self.assertEqual(resolved, ("http://amf9", "binding:amf-9", "amf-9"))
+
+    def test_unknown_binding_falls_back_to_static(self):
+        resolved = scp5g.resolve_target_full(
+            "/namf-comm/v1/x", None,
+            {"namf-comm": "http://static-amf"},
+            {},
+            None, {}, {"namf-comm": "AMF"},
+            binding_id="nope",
+        )
+        self.assertEqual(
+            resolved, ("http://static-amf", "namf-comm", None)
+        )
+
+    def test_tenant_base_wins_over_static_without_nrf(self):
+        resolved = scp5g.resolve_target_full(
+            "/namf-comm/v1/x", None,
+            {"namf-comm": "http://static-amf"},
+            {},
+            None, {"AMF": "http://global-amf"}, {"namf-comm": "AMF"},
+            tenant_id="t1",
+            tenant_base_urls={"t1": {"AMF": "http://tenant-amf"}},
+        )
+        self.assertEqual(
+            resolved,
+            ("http://tenant-amf", "tenant:t1:AMF", None),
+        )
+
+    def test_tenant_base_wins_with_discovered_instance(self):
+        resolved = scp5g.resolve_target_full(
+            "/nsmf-pdusession/v1/x", None,
+            {},
+            {},
+            _FakeNRF(), {"SMF": "http://global-smf"},
+            {"nsmf-pdusession": "SMF"},
+            tenant_id="t1",
+            tenant_base_urls={"t1": {"SMF": "http://tenant-smf"}},
+        )
+        self.assertEqual(
+            resolved,
+            ("http://tenant-smf", "tenant:t1:SMF:smf-1", "smf-1"),
+        )
+
+    def test_discovery_first_beats_static_and_passes_sticky_key(self):
+        nrf = _FakeNRF()
+        resolved = scp5g.resolve_target_full(
+            "/nsmf-pdusession/v1/sm-contexts/imsi-001010000000191/x", None,
+            {"nsmf-pdusession": "http://static-smf"},
+            {},
+            nrf, {"SMF": "http://global-smf"},
+            {"nsmf-pdusession": "SMF"},
+            sticky_key="001010000000191",
+            discovery_first={"nsmf-pdusession"},
+        )
+        self.assertEqual(nrf.seen_sticky_key, "001010000000191")
+        self.assertEqual(
+            resolved,
+            ("http://global-smf", "nrf:SMF:smf-1", "smf-1"),
+        )
+
+    def test_handler_tenant_and_sticky_key_derivation(self):
+        handler = scp5g.SCP5GHandler.__new__(scp5g.SCP5GHandler)
+        handler.headers = {
+            "X-Plmn": "00101",
+            "X-S-Nssai": "1-010203",
+        }
+        handler.path = "/nudm-sdm/v1/imsi-001010000000191/subscription-data"
+        self.assertEqual(handler._tenant_id(), "00101:1-010203")
+        self.assertEqual(handler._sticky_key(), "001010000000191")
+        handler.headers = {"X-Tenant-Id": "t9", "X-Sticky-Key": "explicit"}
+        self.assertEqual(handler._tenant_id(), "t9")
+        self.assertEqual(handler._sticky_key(), "explicit")
+
+
+class BindingProxyTests(unittest.TestCase):
+    def setUp(self):
+        self.nrf = StubNRF(
+            discovery_map={"SMF": ["smf-1", "smf-2"]},
+        ).__enter__()
+        self.static_amf = StubUpstream("static-amf").__enter__()
+        self.upstream = StubUpstream("discovered-smf").__enter__()
+        self.server = scp5g.make_server(
+            "127.0.0.1", 0,
+            routes={"namf-comm": self.static_amf.base},
+            nf_targets={"smf-2": self.upstream.base},
+            nrf_client=scp5g.NRFClient(self.nrf.base),
+            nf_base_urls={"SMF": self.upstream.base},
+            prefix_to_nf_type=dict(scp5g.DEFAULT_PREFIX_TO_NF_TYPE),
+            discovery_first={"nsmf-pdusession"},
+            tenant_base_urls={"t1": {"SMF": self.upstream.base}},
+        )
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(
+            target=self.server.serve_forever, daemon=True
+        )
+        self.thread.start()
+        self.addCleanup(self.server.shutdown)
+
+    def _call(self, method, path, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request(method, path, headers=headers or {})
+        resp = conn.getresponse()
+        data = resp.read()
+        conn.close()
+        return resp, data
+
+    def test_discovery_first_returns_binding_and_pin_reuses_it(self):
+        path = "/nsmf-pdusession/v1/sm-contexts/imsi-001010000000191/x"
+        resp, data = self._call("GET", path)
+        self.assertEqual(resp.status, 200)
+        route = resp.getheader("X-SCP5G-Route") or ""
+        self.assertTrue(route.startswith("nrf:SMF:"), route)
+        binding = resp.getheader("3gpp-Sbi-Binding")
+        self.assertIn(binding, {"smf-1", "smf-2"})
+        self.assertEqual(json.loads(data)["upstream"], "discovered-smf")
+        resp, data = self._call(
+            "GET", path, headers={"3gpp-Sbi-Binding": binding}
+        )
+        self.assertEqual(resp.status, 200)
+        label = resp.getheader("X-SCP5G-Route") or ""
+        self.assertTrue(label.startswith(f"binding:{binding}"), label)
+        self.assertEqual(
+            resp.getheader("3gpp-Sbi-Binding"), binding
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
