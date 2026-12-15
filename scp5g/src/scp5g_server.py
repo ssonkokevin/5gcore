@@ -75,7 +75,12 @@ Slice 6 — NF-through-SCP opt-in (config only, no NF changes):
     calls on the indirect (via-SCP) path. Defaults stay direct.
   * DEFAULT_ROUTES/PREFIX map gained nudm-ueid (AUSF SUCI
     deconceal -> UDM) and namf-loc (-> AMF), used in-tree but
-    previously unroutable via the SCP.
+    previously unroutable via the SCP. npcf-smpolicycontrol
+    (-> PCF, SMF sm-policy creation) added the same way after
+    the VM attach test exposed its 404 (Problem 34).
+  * Early responses (401/404/502) drain the request body first:
+    on HTTP/1.1 keep-alive an unread body desyncs the next
+    request parse (Problem 34).
 
 Lab scope (deliberately minimal, stdlib only):
   * HTTP/1.1 reverse proxy; method, path+query, headers and body are
@@ -139,6 +144,7 @@ DEFAULT_ROUTES: Dict[str, str] = {
     "nudm-ueid": "http://custom-udm:8080",
     "nudr-dr": "http://custom-udr:8006",
     "npcf-policyauthorization": "http://custom-pcf:7777",
+    "npcf-smpolicycontrol": "http://custom-pcf:7777",
 }
 
 # Path prefix -> NF type used when no static route matches and NRF
@@ -157,6 +163,7 @@ DEFAULT_PREFIX_TO_NF_TYPE: Dict[str, str] = {
     "nudm-ueid": "UDM",
     "nudr-dr": "UDR",
     "npcf-policyauthorization": "PCF",
+    "npcf-smpolicycontrol": "PCF",
 }
 
 # NF type -> default base URL (Docker service names on core-net).
@@ -839,6 +846,25 @@ class SCP5GHandler(BaseHTTPRequestHandler):
         if instance_id and self.nrf_client is not None:
             self.nrf_client.record_outcome(instance_id, success)
 
+    def _drain_body(self) -> None:
+        """Discard an unread request body before an early response.
+
+        The handler speaks HTTP/1.1 keep-alive: responding (401/404/
+        502) without consuming Content-Length bytes leaves the body
+        to be parsed as the next request line, desyncing the
+        connection (observed live: SMF->PCF POST body parsed as
+        'Bad request version').
+        """
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if length > 0:
+            try:
+                self.rfile.read(length)
+            except OSError:
+                self.close_connection = True
+
     def _status_payload(self) -> Dict:
         client = self.nrf_client
         return {
@@ -874,9 +900,11 @@ class SCP5GHandler(BaseHTTPRequestHandler):
     def _proxy(self) -> None:
         self._trace_id_value = self._trace_id()
         if self.path == "/health":
+            self._drain_body()
             self._send_json(200, {"status": "ok", "service": "scp5g"})
             return
         if self.path == "/metrics":
+            self._drain_body()
             body = self.metrics.render(self.nrf_client).encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
@@ -887,6 +915,7 @@ class SCP5GHandler(BaseHTTPRequestHandler):
                 self.wfile.write(body)
             return
         if self.path == "/status":
+            self._drain_body()
             self._send_json(200, self._status_payload())
             return
         self._consumer_id = None
@@ -902,6 +931,7 @@ class SCP5GHandler(BaseHTTPRequestHandler):
                     "auth rejected %s %s trace=%s: %s",
                     self.command, self.path, self._trace_id_value, exc,
                 )
+                self._drain_body()
                 self._send_json(
                     401,
                     {
@@ -930,6 +960,7 @@ class SCP5GHandler(BaseHTTPRequestHandler):
         )
         if resolved is None:
             self.metrics.inc_request("unrouted", 404)
+            self._drain_body()
             self._send_json(404, {
                 "title": "no SCP5G route for path",
                 "status": 404,
@@ -941,6 +972,7 @@ class SCP5GHandler(BaseHTTPRequestHandler):
         if parts.scheme not in ("http", "https") or not parts.hostname:
             self.metrics.inc_request(label, 502)
             self._record_outcome(instance_id, False)
+            self._drain_body()
             self._send_json(502, {
                 "title": "invalid upstream configured for route",
                 "status": 502,

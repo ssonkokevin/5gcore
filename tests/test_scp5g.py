@@ -1078,6 +1078,83 @@ class AusfViaScpTests(unittest.TestCase):
         self.assertEqual(
             scp5g.DEFAULT_PREFIX_TO_NF_TYPE["namf-loc"], "AMF"
         )
+        self.assertEqual(
+            scp5g.DEFAULT_ROUTES["npcf-smpolicycontrol"],
+            "http://custom-pcf:7777",
+        )
+        self.assertEqual(
+            scp5g.DEFAULT_PREFIX_TO_NF_TYPE["npcf-smpolicycontrol"], "PCF"
+        )
+
+
+class KeepAliveDesyncTests(unittest.TestCase):
+    """Problem 34: early responses must drain the request body.
+
+    Regression: an unrouted POST (404) answered without reading
+    its body left the JSON body to be parsed as the next request
+    line on the keep-alive connection ('Bad request version').
+    """
+
+    def setUp(self):
+        self.upstream = StubUpstream("amf").__enter__()
+        self.addCleanup(self.upstream.server.shutdown)
+        self.server = scp5g.make_server(
+            "127.0.0.1", 0,
+            routes={"namf-comm": self.upstream.base},
+            nf_targets={},
+        )
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(
+            target=self.server.serve_forever, daemon=True
+        )
+        self.thread.start()
+        self.addCleanup(self.server.shutdown)
+
+    def test_unrouted_post_body_does_not_desync_next_request(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request(
+            "POST", "/unknown-sbi/v1/x",
+            body=json.dumps({"supi": "imsi-001010000000191"}),
+            headers={"Content-Type": "application/json"},
+        )
+        resp = conn.getresponse()
+        resp.read()
+        self.assertEqual(resp.status, 404)
+        conn.request("GET", "/namf-comm/v1/x")
+        resp = conn.getresponse()
+        data = resp.read()
+        conn.close()
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(json.loads(data)["upstream"], "amf")
+
+    def test_auth_rejection_body_does_not_desync_next_request(self):
+        validator = scp5g.OAuth2Validator("test-secret")
+        server = scp5g.make_server(
+            "127.0.0.1", 0,
+            routes={"namf-comm": self.upstream.base},
+            nf_targets={},
+            oauth2_validator=validator,
+        )
+        port = server.server_address[1]
+        thread = threading.Thread(
+            target=server.serve_forever, daemon=True
+        )
+        thread.start()
+        self.addCleanup(server.shutdown)
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request(
+            "POST", "/namf-comm/v1/x",
+            body=json.dumps({"secret": "do-not-leak-into-next-parse"}),
+            headers={"Content-Type": "application/json"},
+        )
+        resp = conn.getresponse()
+        resp.read()
+        self.assertEqual(resp.status, 401)
+        conn.request("GET", "/health")
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        self.assertEqual(resp.status, 200)
 
 
 if __name__ == "__main__":

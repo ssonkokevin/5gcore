@@ -1155,6 +1155,61 @@ Problem 33 — SCP slice 6: NF-through-SCP end-to-end (opt-in,
   registration + PDU session + source-bound ping with
   nudm/npcf lines in core-scp5g logs.
 
+  VM ATTACH-THROUGH-SCP 2026-12-15 (user-pasted logs, UE
+  ueransim-ue restarted 08:37:10 UTC after SMF recreate):
+  registration + PDU session establishment SUCCEEDED through
+  the SCP path — SQN advanced to 2C; core-scp5g shows
+  POST /nudm-ueid/v1/deconceal -> 200 (from AUSF 172.30.0.11),
+  POST /nudm-ueau/v1/imsi-001010000000191/security-information/
+  generate-auth-data -> 200, GET /nudm-sdm/v2/001010000000191/
+  sm-data?dnn=internet -> 200 (from SMF 172.30.0.10); AMF
+  Registration Complete + PSI 1 active (UE 10.60.0.2, AN tunnel
+  172.30.0.1 TEID 14); SMF PFCP Association + Session
+  established (UP F-SEID=2), sm-context create 201, modify 200.
+  Expected noise: AMF release of the pre-restart SM context
+  returns SMF 404 CONTEXT_NOT_FOUND (SMF was recreated).
+  Two defects found (Problem 34) and one open item: source-
+  bound ping -I 10.60.0.2 8.8.8.8 = 100% loss despite active
+  PDU session (route get shows main-table ens18 path;
+  ip rule / UPF-side diagnostics pending — see Problem 34).
+
+Problem 34 — SCP bugs found by VM attach test: missing
+  npcf-smpolicycontrol route + keep-alive body desync.
+  Evidence (core-scp5g log 08:37:10.750): SMF POST
+  /npcf-smpolicycontrol/v1/sm-policies got SCP 404 (SMF falls
+  back to default QoS — session still established), then the
+  unread POST body was parsed as the next request:
+  'code 400, message Bad request version ('"ffff"}')'.
+  Cause 1: SCP DEFAULT_ROUTES/PREFIX_TO_NF_TYPE had
+  npcf-policyauthorization (unused) but not
+  npcf-smpolicycontrol, the prefix PCF actually serves
+  (pcf/src/pcf_server.py) and SMF calls. Full in-tree prefix
+  audit: namf-comm, namf-loc, nausf-auth, nsmf-pdusession,
+  nsmf-event-exposure, nnrf-disc, nnrf-nfm, nudm-sdm/uecm/
+  ueau/ueid, nudr-dr, npcf-policyauthorization — only
+  npcf-smpolicycontrol was missing. Fix: added
+  npcf-smpolicycontrol -> http://custom-pcf:7777 / PCF.
+  Cause 2: _proxy early responses (401 auth, 404 unrouted,
+  502 invalid upstream, and the local /health|/metrics|/status
+  handlers) replied without consuming Content-Length; on
+  HTTP/1.1 keep-alive the leftover body desyncs the next
+  request parse. Fix: SCP5GHandler._drain_body() discards the
+  body before every early/local response (main proxy path
+  already reads its body before connecting upstream).
+  Tests: KeepAliveDesyncTests (unrouted-POST 404 then valid
+  GET on the SAME connection -> 200; auth-401 POST then
+  /health on same connection -> 200) + default-route coverage
+  for npcf-smpolicycontrol; 53 tests in tests/test_scp5g.py;
+  full suite 664 OK (7 skipped), stack contract OK.
+  OPEN (separate from these fixes): ping -I 10.60.0.2 8.8.8.8
+  100% loss on the VM after SMF recreate despite registration,
+  PDU session active and PFCP Session Modification successful
+  at 08:37:11. ip route get 8.8.8.8 shows the main-table
+  ens18 default (expected without -s/from); next diagnostics:
+  UE ip rule list + ip route get 8.8.8.8 from 10.60.0.2,
+  UPF logs around the ping, longer ping retry. Do not assume
+  SCP-related: data plane is GTP-U/PFCP, untouched by slice 6.
+
 ================================================================================
 SECTION 5 — WHAT IS STILL NOT IMPLEMENTED (FUTURE WORK)
 ================================================================================
