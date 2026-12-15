@@ -1684,6 +1684,55 @@ Problem 39 — Static-IP reservation build (fixes the Problem
   static assignments are reservation-protected from
   provisioning onward.
 
+Problem 40 — B1 CHF scaffold (Nchf Create/Update/Release, quota,
+bypass, CDR) — DONE 2026-12-15.
+  Benchmark first (per user rule): checked Omnicore OmniCHF
+  (New content/Omnicore 2.txt lines 964-1464), IPLOOK Nchf/Gy
+  profiles (D:\Core dpi\5gc_dev_mgr_20261030.sql:
+  tbl_SmfNchfProfile endpoints/failureHandling/sessionFailover,
+  tbl_SmfRatingProfile grantedUnits/triggers/thresholds,
+  tbl_SmfgyProfile realm halm.com port 3868 weighted peers), and
+  3GPP TS 32.290/32.291/32.298/32.251 references.
+  Design adopted (Omnicore model):
+    * POST /nchf-convergedcharging/v3/chargingdata (INITIAL):
+      allocates chargingDataRef (UUID), grants initial quota
+      (CGRateS bypass fixed grant 86400 when disabled), returns
+      multipleUnitInformation + triggers
+      (QUOTA_THRESHOLD at 50% IMMEDIATE_REPORT, TIME_LIMIT 3600s
+      DEFERRED_REPORT).
+    * POST .../{ref}/update (UPDATE): accumulates usedUnitContainer
+      usage, increments invocationSequenceNumber, re-grants quota.
+    * POST .../{ref}/release (TERMINATE): terminates CGRateS session,
+      emits CDR (JSON log + optional cdr_YYYYMMDD.jsonl), removes
+      session; 500 SYSTEM_FAILURE if CGRateS terminate fails but CDR
+      still finalised.
+    * POST /notify: REAUTHORIZATION / ABORT_CHARGING toward notifyUri.
+    * In-memory per-session state: supi, dnn, pduSessionId, sNSSAI,
+      ratingGroup, accumulated volume/time.
+    * Per-DNN rating groups (internet=10, ims=20, iot=30, default=1);
+      3GPP chargingId = node_id(high byte)<<24 | 24-bit sequence,
+      unique per instance via CHF_NODE_ID.
+    * NRF registration + heartbeat (nfType=CHF,
+      nchf-convergedcharging/v3 service).
+    * Observability: GET /health|/status|/metrics (Prometheus text).
+    * CGRateS SessionS JSON-RPC client ready to flip on
+      (CGRATES_ENABLED=true); bypass mode stubs credit control so the
+      full SMF<->CHF flow works without a rating engine.
+  Files: chf/src/chf_server.py, chf/config/chf.yaml,
+  docker/chf/Dockerfile; compose s3c-chf (core-net only, image
+  s3c-chf:latest); SCP DEFAULT_ROUTES/PREFIX gained
+  nchf-convergedcharging->s3c-chf/CHF; SMF gains SMF_CHF_ADDR/PORT
+  env (opt-in via SCP); .env.example CHF defaults.
+  Tests: tests/test_chf.py (11 tests: create/update/release/404/400/
+  health/status/metrics, bypass grant, rating group resolution,
+  charging ID uniqueness). Full suite 692 OK (7 skipped), contract
+  37 services.
+  VM smoke: docker compose up -d s3c-chf -> curl
+  http://127.0.0.1:8080/health (if published) or core-net
+  exec; expect {"status":"ok","service":"s3c-chf"}; then
+  POST /chargingdata -> 201 with chargingDataRef; POST
+  /chargingdata/{ref}/release -> 204; SESSIONS cleared.
+
 ================================================================================
 SECTION 5 — WHAT IS STILL NOT IMPLEMENTED (FUTURE WORK)
 ================================================================================
@@ -1697,15 +1746,41 @@ From KILOCODE_HANDOFF.md, the remaining gates in order:
      token bucket in the UPF forwarder).
   4. URR usage metering — DONE 2026-12-14 (Problem 26: counting,
      threshold reports over PFCP, SMF per-subscriber accounting).
-  5. Converged charging (CHF/N40 + quota): SMF as CTF must call
-     Nchf_ConvergedCharging Create/Update/Release (TS 32.290),
-     CHF grants quota, SMF programs Volume Quota (IE 73) /
-     Subsequent Volume Quota (IE 121) into the URR and enforces
-     exhaustion (drop/gate) at the UPF. Diameter Gy/Ro CCR via
-     ocs/src/ocs_client.py (async; needs an owner thread inside
-     SMF) covers 4G-converged interop toward OCS/CHF. This is the
-     "Huawei-level" production charging slice; metering input for
-     it exists (item 4).
+   5. Converged charging (CHF/N40 + quota): SMF as CTF must call
+      Nchf_ConvergedCharging Create/Update/Release (TS 32.290),
+      CHF grants quota, SMF programs Volume Quota (IE 73) /
+      Subsequent Volume Quota (IE 121) into the URR and enforces
+      exhaustion (drop/gate) at the UPF. Diameter Gy/Ro CCR via
+      ocs/src/ocs_client.py (async; needs an owner thread inside
+      SMF) covers 4G-converged interop toward OCS/CHF. This is the
+      "Huawei-level" production charging slice; metering input for
+      it exists (item 4).
+      B1 CHF scaffold DONE 2026-12-15 (Problem 40): s3c-chf service
+      (chf/src/chf_server.py, chf/config/chf.yaml, docker/chf/Dockerfile,
+      compose s3c-chf core-net-only, image s3c-chf:latest) serving
+      /nchf-convergedcharging/v3:
+      POST /chargingdata (INITIAL) allocates chargingDataRef (UUID),
+      grants initial quota (CGRateS bypass fixed grant when disabled),
+      returns multipleUnitInformation + triggers (QUOTA_THRESHOLD at
+      50% IMMEDIATE_REPORT, TIME_LIMIT 3600s DEFERRED_REPORT);
+      POST /chargingdata/{ref}/update accumulates usedUnitContainer
+      usage, increments invocationSequenceNumber, re-grants quota;
+      POST /chargingdata/{ref}/release terminates, emits CDR
+      (JSON log + optional per-day cdr_YYYYMMDD.jsonl), removes session;
+      POST /notify triggers REAUTHORIZATION / ABORT_CHARGING toward
+      notifyUri; per-PDU-session in-memory state (supi, dnn, pduSessionId,
+      sNSSAI, ratingGroup, accumulated volume/time); per-DNN rating groups
+      (internet=10, ims=20, iot=30, default=1); 3GPP chargingId =
+      node_id(high byte) << 24 | 24-bit sequence, unique per instance via
+      CHF_NODE_ID; NRF registration + heartbeat; GET /health|/status|/metrics
+      observability; CGRateS SessionS JSON-RPC client ready to flip on
+      (CGRATES_ENABLED=true). B2 (SMF->CHF Nchf client + URR quota
+      programming + Gy/Ro via ocs_client) remains.
+   5b. S3C rebrand DONE 2026-12-15 (commit b740862): all custom-*
+      services/containers/images renamed s3c-* (project s3c-core),
+      CHF born s3c-chf; docs updated; full suite 692 OK (7 skipped),
+      contract 37 services.
+
    6. 5G SCP (Service Communication Proxy): indirect SBI routing
       gateway (NRF discovery, authorization, load balancing) —
       the HTTPS counterpart of DRA/STP. Initial proxy + NRF-backed

@@ -653,6 +653,43 @@ services:
     networks:
       - core-net
 
+  s3c-chf:
+    build:
+      context: .
+      dockerfile: docker/chf/Dockerfile
+    container_name: s3c-chf
+    image: s3c-chf:latest
+    restart: unless-stopped
+    depends_on:
+      s3c-nrf:
+        condition: service_healthy
+    environment:
+      - CHF_HOST=0.0.0.0
+      - CHF_PORT=8080
+      - NRF_ADDR=s3c-nrf
+      - NRF_PORT=8000
+      - NRF_REGISTRATION_INTERVAL=30
+      - CGRATES_ENABLED=${CGRATES_ENABLED:-false}
+      - CGRATES_URL=${CGRATES_URL:-http://localhost:2080/jsonrpc}
+      - CGRATES_TENANT=${CGRATES_TENANT:-cgrates.org}
+      - BYPASS_GRANT=${BYPASS_GRANT:-86400}
+      - NODE_ID=${CHF_NODE_ID:-1}
+      - LOG_LEVEL=${LOG_LEVEL:-info}
+    volumes:
+      - ./chf/config:/app/config:ro
+      - ./chf/src:/app/src
+    expose:
+      - "8080"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/health',timeout=2)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    command: ["python", "/app/src/chf_server.py"]
+    networks:
+      - core-net
+
   s3c-smf:
     build:
       context: .
@@ -683,6 +720,10 @@ services:
       - UDM_PORT=${SMF_UDM_PORT:-8080}
       - PCF_ADDR=${SMF_PCF_ADDR:-s3c-pcf}
       - PCF_PORT=${SMF_PCF_PORT:-7777}
+      # Converged charging (Option B): SMF_CHF_ADDR=scp5g routes Nchf via
+      # the 5G SCP; any other address (e.g. s3c-chf) is direct.
+      - SMF_CHF_ADDR=${SMF_CHF_ADDR:-s3c-chf}
+      - SMF_CHF_PORT=${SMF_CHF_PORT:-8080}
       - LOG_LEVEL=${LOG_LEVEL:-info}
     volumes:
       - ./smf/config:/app/config:ro

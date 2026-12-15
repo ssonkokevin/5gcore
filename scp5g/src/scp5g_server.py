@@ -149,6 +149,9 @@ DEFAULT_ROUTES: Dict[str, str] = {
     # UDM address is the SCP (slice-6 opt-in) can seed its static-IP
     # reservations from GET /subscribers/static-ips at startup.
     "subscribers": "http://s3c-udm:8080",
+    # Converged charging (Option B): SMF reaches CHF over Nchf via the
+    # SCP when SMF_CHF_ADDR=scp5g (env-wired opt-in; default remains direct).
+    "nchf-convergedcharging": "http://s3c-chf:8080",
 }
 
 # Path prefix -> NF type used when no static route matches and NRF
@@ -169,6 +172,7 @@ DEFAULT_PREFIX_TO_NF_TYPE: Dict[str, str] = {
     "npcf-policyauthorization": "PCF",
     "npcf-smpolicycontrol": "PCF",
     "subscribers": "UDM",
+    "nchf-convergedcharging": "CHF",
 }
 
 # NF type -> default base URL (Docker service names on core-net).
