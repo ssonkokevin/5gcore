@@ -1811,6 +1811,31 @@ Problem 43 — B4: OCS / Gy credit control via ocs_client.py — DONE 2026-12-15
   .env.example (OCS env defaults), tests/test_chf.py (OCS credit
   control tests with fake Diameter server).
   Tests: 2 new OCS tests. Full suite 704 OK (7 skipped), contract 37
+
+Problem 44 — B5: CGRateS production flip + per-subscriber balance + session abort OAM — DONE 2026-12-15.
+  CGRateS is now production-ready as the real credit/rating engine behind CHF:
+    * CGRateSClient.balance() queries SessionSv1.GetActiveSessions for the
+      remaining balance of a subscriber account (Account = SUPI).
+    * Per-subscriber balance enforcement: on Create and Update, CHF caps the
+      granted quota at the available balance. If balance is 0 or no record
+      exists, the session/update is rejected with 403 CREDIT_LIMIT_REACHED.
+    * Session abort OAM endpoint: POST /abort {chargingDataRef} manually
+      terminates a charging session — sends CCR-T to OCS, terminates the
+      CGRateS session, emits a CDR (cause=ABORTED), and removes the session
+      from memory. Used by the GUI console for ad-hoc session termination.
+  Config: CGRATES_ENABLED=true flips from bypass (fixed 86400 grant) to real
+  CGRateS credit control. CGRATES_URL/CGRATES_TENANT/CGRATES_TIMEOUT point at
+  the CGRateS JSON-RPC endpoint.
+  Files: chf/src/chf_server.py (balance enforcement in create/update, _abort_session,
+  POST /abort route), chf/config/chf.yaml (CGRATES config), docker/chf/Dockerfile
+  (already copies ocs/src + corelib), .env.example (CGRATES env defaults),
+  tests/test_chf.py (CGRateSBalanceTests + AbortEndpointTests).
+  Tests: 5 new tests (3 balance + 2 abort). Full suite 708 OK (7 skipped),
+  contract 37 services.
+  VM smoke: docker compose up -d s3c-chf s3c-nrf; set CGRATES_ENABLED=true and
+  CGRATES_URL=<cgrates>; POST /chargingdata -> CHF queries CGRateS balance,
+  caps grant at remaining balance; POST /abort -> session terminated, CDR emitted.
+
   services.
   VM smoke: docker compose up -d s3c-chf s3c-nrf; set OCS_ENABLED=true
   and OCS_HOST=<ocs-server>; POST /chargingdata -> CHF sends CCR-I via

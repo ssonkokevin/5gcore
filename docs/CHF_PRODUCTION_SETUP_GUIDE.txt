@@ -141,6 +141,34 @@ backend for the private 4G/5G core.
       * Diameter response header parsing (RFC 6733 §3)
       * decode_all_avps() now receives full message (header + body)
 
+  Step 10 — CGRateS production flip + per-subscriber balance (TS 32.298 offline charging).
+    CGRateS is the real credit/rating engine behind CHF:
+      CGRATES_ENABLED=false  -> bypass mode: fixed grant 86400, no balance check
+                                (default, safe for labs)
+      CGRATES_ENABLED=true   -> real credit control: CHF queries CGRateS for
+                                the subscriber's remaining balance before
+                                granting quota. The grant is capped at the
+                                available balance; if balance is 0 or no
+                                record exists, the session/update is rejected
+                                with 403 CREDIT_LIMIT_REACHED.
+    Configure CGRATES_URL/CGRATES_TENANT/CGRATES_TIMEOUT to point at your
+    CGRateS JSON-RPC endpoint.
+    Balance enforcement applies on both Create (INITIAL) and Update (UPDATE),
+    so a subscriber can never be granted more credit than they have.
+
+  Step 11 — Session abort OAM endpoint (manual termination).
+    POST /abort {chargingDataRef} lets the GUI console manually terminate
+    a charging session:
+      * Sends CCR-T to OCS (Gy) with final usage
+      * Terminates the CGRateS session
+      * Emits a CDR with cause=ABORTED
+      * Removes the session from memory
+    Returns 204 on success, 404 if the session doesn't exist.
+
+----------------------------------------------------------------------------
+4. APPENDIX A — COMPOSE / ENV INVENTORY
+----------------------------------------------------------------------------
+
 --------------------------------------------------------------------------------
 4. APPENDIX A — COMPOSE / ENV INVENTORY
 --------------------------------------------------------------------------------

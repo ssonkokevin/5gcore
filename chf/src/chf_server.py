@@ -290,6 +290,33 @@ class CGRateSClient:
             log.warning("CGRateS TerminateSession failed for %s: %s", ref, exc)
             return False
 
+    def balance(self, account: str) -> Optional[int]:
+        """Query remaining balance for a subscriber account.
+
+        Uses SessionSv1.GetActiveSessions to find the session for
+        ``account`` and returns its MaxUsage (remaining credit) or None
+        if not found / CGRateS unavailable.
+        """
+        if not self.enabled:
+            return None
+        try:
+            payload = {
+                "method": "SessionSv1.GetActiveSessions",
+                "params": {"Tenant": self.tenant, "Limit": 1000},
+                "id": "chf-balance",
+            }
+            resp = requests.post(self.url, json=payload, timeout=self.timeout_ms / 1000.0)
+            resp.raise_for_status()
+            data = resp.json()
+            sessions = data.get("result", {}).get("Sessions", [])
+            for s in sessions:
+                if s.get("Account") == account:
+                    return int(s.get("MaxUsage", 0))
+            return None
+        except Exception as exc:
+            log.warning("CGRateS balance query failed for %s: %s", account, exc)
+            return None
+
 
 CG = CGRateSClient(CONFIG)
 
@@ -480,6 +507,9 @@ class CHFHandler(BaseHTTPRequestHandler):
         if path == "/nchf-convergedcharging/v3/notify":
             self._notify(body)
             return
+        if path == "/abort":
+            self._abort_session(body)
+            return
 
         # /chargingdata/{ref}/update or /release
         parts = path.split("/")
@@ -541,6 +571,25 @@ class CHFHandler(BaseHTTPRequestHandler):
         # Use OCS granted units if available, otherwise CGRateS/bypass grant
         if ocs_granted is not None:
             quota = ocs_granted
+
+        # Per-subscriber balance enforcement (CGRateS production mode).
+        # Cap the granted quota at the remaining balance so a subscriber
+        # can never be granted more credit than they have available.
+        if CONFIG["cgrates_enabled"]:
+            remaining = CG.balance(session.supi)
+            if remaining is None:
+                # No balance record found — treat as zero balance
+                remaining = 0
+            if remaining <= 0:
+                self._send_json(403, {
+                    "cause": "CREDIT_LIMIT_REACHED",
+                    "chargingDataRef": charging_data_ref,
+                    "ratingGroup": session.rating_group,
+                    "reason": "insufficient_balance",
+                })
+                return
+            quota = min(quota, remaining)
+
         session.grant_units(quota, CONFIG["time_limit_sec"])
         session.invocation_sequence = 1
 
@@ -610,6 +659,22 @@ class CHFHandler(BaseHTTPRequestHandler):
         quota = CG.update(ref, session.accumulated_volume_bytes)
         if ocs_granted is not None:
             quota = ocs_granted
+
+        # Per-subscriber balance enforcement (CGRateS production mode).
+        if CONFIG["cgrates_enabled"]:
+            remaining = CG.balance(session.supi)
+            if remaining is None:
+                remaining = 0
+            if remaining <= 0:
+                self._send_json(403, {
+                    "cause": "CREDIT_LIMIT_REACHED",
+                    "chargingDataRef": ref,
+                    "ratingGroup": session.rating_group,
+                    "reason": "insufficient_balance",
+                })
+                return
+            quota = min(quota, remaining)
+
         with session.lock:
             session.grant_units(quota, CONFIG["time_limit_sec"])
 
@@ -673,6 +738,51 @@ class CHFHandler(BaseHTTPRequestHandler):
         self._send_json(code, body_out)
         log.info("Release session %s supi=%s vol=%d time=%d cgr_ok=%s",
                  ref, session.supi, session.accumulated_volume_bytes,
+                 session.accumulated_time_sec, cgr_ok)
+
+    # ---- abort (OAM: manual session termination) ---------------------------
+    def _abort_session(self, body: Dict[str, Any]) -> None:
+        """Manual abort of a charging session (OAM / console action).
+
+        Body: { chargingDataRef, reason? }
+        Sends CCR-T to OCS, terminates CGRateS session, emits CDR,
+        and removes the session from memory.
+        """
+        charging_data_ref = body.get("chargingDataRef")
+        if not charging_data_ref:
+            self._send_json(400, {"cause": "MISSING_CHARGING_DATA_REF"})
+            return
+
+        with SESSIONS_LOCK:
+            session = SESSIONS.pop(charging_data_ref, None)
+        if session is None:
+            self._send_json(404, {"cause": "SESSION_NOT_FOUND", "chargingDataRef": charging_data_ref})
+            return
+
+        # Report final usage to OCS and terminate credit-control session.
+        _ocs_credit_control(
+            charging_data_ref, 3,  # CCR_TYPE_TERMINATE
+            requested_units={
+                "cc_input_octets": session.accumulated_volume_bytes,
+                "cc_output_octets": 0,
+                "cc_time": session.accumulated_time_sec,
+            },
+            service_identifier=session.dnn,
+            rating_group=session.rating_group,
+        )
+
+        cgr_ok = CG.terminate(charging_data_ref)
+        emit_cdr(session, success=cgr_ok, cause="ABORTED" if cgr_ok else "ABORTED_SYSTEM_FAILURE")
+
+        code = 204
+        body_out: Dict[str, Any] = {}
+        if not cgr_ok:
+            code = 500
+            body_out = {"cause": "SYSTEM_FAILURE", "title": "Charging Termination Failed"}
+        self._send_json(code, body_out)
+        log.info("Abort session %s supi=%s vol=%d time=%d cgr_ok=%s",
+                 charging_data_ref, session.supi,
+                 session.accumulated_volume_bytes,
                  session.accumulated_time_sec, cgr_ok)
 
     # ---- notify ------------------------------------------------------------

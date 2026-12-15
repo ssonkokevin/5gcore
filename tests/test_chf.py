@@ -587,5 +587,129 @@ class OCSCreditControlTests(unittest.TestCase):
         self.assertEqual(result.get("result_code"), 4012)
 
 
+class CGRateSBalanceTests(unittest.TestCase):
+    """CGRateS balance query and per-subscriber balance enforcement."""
+
+    def test_balance_query_returns_remaining(self):
+        from chf.src.chf_server import CGRateSClient, CONFIG
+        cg = CGRateSClient({
+            "cgrates_enabled": True,
+            "cgrates_url": "http://fake:2080/jsonrpc",
+            "cgrates_tenant": "cgrates.org",
+            "cgrates_timeout": 1000,
+        })
+        # Mock requests.post to return a balance
+        import json as _json
+        original_post = __import__("requests").post
+
+        def fake_post(url, json=None, timeout=None):
+            class FakeResp:
+                def raise_for_status(self):
+                    pass
+                def json(self):
+                    return {"result": {"Sessions": [
+                        {"Account": "imsi-001010000000191", "MaxUsage": 5000},
+                    ]}}
+            return FakeResp()
+
+        import requests as _requests
+        _requests.post = fake_post
+        try:
+            bal = cg.balance("imsi-001010000000191")
+        finally:
+            _requests.post = original_post
+        self.assertEqual(bal, 5000)
+
+    def test_balance_query_returns_none_when_not_found(self):
+        from chf.src.chf_server import CGRateSClient
+        cg = CGRateSClient({
+            "cgrates_enabled": True,
+            "cgrates_url": "http://fake:2080/jsonrpc",
+            "cgrates_tenant": "cgrates.org",
+            "cgrates_timeout": 1000,
+        })
+        import requests as _requests
+        original_post = _requests.post
+
+        def fake_post(url, json=None, timeout=None):
+            class FakeResp:
+                def raise_for_status(self):
+                    pass
+                def json(self):
+                    return {"result": {"Sessions": []}}
+            return FakeResp()
+
+        _requests.post = fake_post
+        try:
+            bal = cg.balance("imsi-001010000000999")
+        finally:
+            _requests.post = original_post
+        self.assertIsNone(bal)
+
+
+class AbortEndpointTests(unittest.TestCase):
+    """POST /abort OAM endpoint: manual session termination."""
+
+    @classmethod
+    def setUpClass(cls):
+        from chf.src.chf_server import SESSIONS, CDRS, CHFHandler
+        SESSIONS.clear()
+        CDRS.clear()
+        cls.server = HTTPServer(("127.0.0.1", 0), CHFHandler)
+        cls.port = cls.server.server_address[1]
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def _post(self, path, body):
+        import urllib.request, urllib.error
+        data = json.dumps(body).encode()
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}",
+                                     data=data, method="POST",
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                raw = r.read().decode()
+                return r.status, (json.loads(raw) if raw.strip() else {})
+        except urllib.error.HTTPError as e:
+            raw = e.read().decode()
+            return e.code, (json.loads(raw) if raw.strip() else {})
+
+    def _create_session(self):
+        code, body = self._post("/nchf-convergedcharging/v3/chargingdata", {
+            "nfConsumerIdentification": {"supi": "imsi-001010000000191"},
+            "invocationTimeStamp": "2026-01-01T00:00:00Z",
+            "invocationSequenceNumber": 1,
+            "notifyUri": "http://smf:7777/notify",
+            "pDUSessionChargingInformation": {
+                "pduSessionInformation": {
+                    "dnnId": "internet", "pduSessionID": 1,
+                    "sNSSAI": {"sst": 1, "sd": "010203"},
+                }
+            },
+        })
+        self.assertEqual(code, 201)
+        return body["chargingDataRef"]
+
+    def test_abort_terminates_session(self):
+        ref = self._create_session()
+        code, body = self._post("/abort", {"chargingDataRef": ref})
+        self.assertEqual(code, 204)
+
+        # Session should be gone
+        code, body = self._post("/abort", {"chargingDataRef": ref})
+        self.assertEqual(code, 404)
+        self.assertEqual(body["cause"], "SESSION_NOT_FOUND")
+
+    def test_abort_missing_ref(self):
+        code, body = self._post("/abort", {})
+        self.assertEqual(code, 400)
+        self.assertEqual(body["cause"], "MISSING_CHARGING_DATA_REF")
+
+
 if __name__ == "__main__":
     unittest.main()
