@@ -1526,6 +1526,22 @@ Problem 39 — Static-IP reservation build (fixes the Problem
   with --smf-url http://127.0.0.1:8002 (reservation log
   lines); restart ueransim-ue + ueransim-ue-192, source-
   bound ping both.
+  VM round 1 (2026-12-15, pull to e8e532c): snapshot OK
+  (blackout_seconds 60, usable 65533), check endpoint OK
+  (gateway_address), BUT reserved_count stayed 0 — the
+  startup seed fetched via the VM's SCP-addressed UDM env
+  and /subscribers/static-ips had no SCP route (404, seed
+  logged 0/no line in tail). Fix: SCP DEFAULT_ROUTES/
+  PREFIX gained 'subscribers' -> custom-udm/UDM (Problem
+  39 follow-up). Also both UE pings at +15 s failed
+  'bind: Cannot assign requested address' while a later
+  reserve attempt returned already_allocated for
+  10.60.0.99 — SMF had allocated UE-192's static IP, so
+  the UE TUNs were most likely just not up yet at ping
+  time after the triple recreate (smf+udm+upf). Recheck:
+  UE logs + ip addr + ping again + snapshot
+  allocated_count, after recreating scp5g with the route
+  fix (seed should then log 'Seeded 1/1').
 
 ================================================================================
 SECTION 5 — WHAT IS STILL NOT IMPLEMENTED (FUTURE WORK)
