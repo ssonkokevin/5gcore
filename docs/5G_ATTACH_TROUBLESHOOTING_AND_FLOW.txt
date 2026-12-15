@@ -1542,6 +1542,17 @@ Problem 39 — Static-IP reservation build (fixes the Problem
   UE logs + ip addr + ping again + snapshot
   allocated_count, after recreating scp5g with the route
   fix (seed should then log 'Seeded 1/1').
+  VM VERIFIED round 2 (2026-12-15, pull to b0d17c2,
+  recreate scp5g+custom-smf): seed endpoint returned
+  {"seeded": 1} through the SCP subscribers route;
+  snapshot reserved_count=1, reserved_ips [10.60.0.99],
+  free_addresses 65532 of 65533 usable; UE-192 TUN
+  10.60.0.99 ping 5/5 0% loss (~19 ms); UE-191 dynamic
+  10.60.0.2 ping 5/5 0% loss. Round-1 bind failures were
+  timing (UEs needed >15 s after the triple recreate).
+  Problem 39 CLOSED: dynamic default path untouched,
+  static assignments are reservation-protected from
+  provisioning onward.
 
 ================================================================================
 SECTION 5 — WHAT IS STILL NOT IMPLEMENTED (FUTURE WORK)
