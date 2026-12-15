@@ -410,6 +410,40 @@ class PFCPServer:
                         return session, pdr
         return None, None
 
+    def _prune_superseded_sessions(self, new_pdrs: Dict) -> None:
+        """Drop existing sessions superseded by a new establishment.
+
+        A restarted SMF cannot delete its pre-restart PFCP
+        sessions (it has forgotten them; AMF releases get 404 at
+        the new SMF), so orphans holding the same UE IPv4 would
+        linger at the UPF. lookup_by_ue_ipv4 returns the oldest
+        match, which would send DL traffic to the orphan's stale
+        FAR (observed on the VM 2026-12-15: ping 100% loss after
+        an SMF recreate while UL/registration were healthy).
+        A new session for a UE IPv4 supersedes any existing one.
+        """
+        new_ue_ips = {
+            self.pdr_ue_ipv4(pdr)
+            for pdr in new_pdrs.values()
+            if pdr.get("source_interface") == 1
+        }
+        new_ue_ips.discard(None)
+        if not new_ue_ips:
+            return
+        for up_seid, session in list(self.sessions.items()):
+            stale = any(
+                pdr.get("source_interface") == 1
+                and self.pdr_ue_ipv4(pdr) in new_ue_ips
+                for pdr in session.pdrs.values()
+            )
+            if stale:
+                log.warning(
+                    "replacing superseded PFCP session UP-SEID=%s "
+                    "(UE IPv4 %s) with a new establishment",
+                    up_seid, sorted(new_ue_ips),
+                )
+                del self.sessions[up_seid]
+
     @staticmethod
     def far_destination(far: Optional[Dict]) -> Tuple[Optional[int], Optional[int], Optional[str]]:
         """Extract (destination_interface, outer_teid, outer_ipv4) from a parsed FAR."""
@@ -516,6 +550,7 @@ class PFCPServer:
         if any(urr_id not in urrs for pdr in pdrs.values() for urr_id in pdr["urr_ids"]):
             return self._cause_response(51, header["sequence"], cp_seid, CAUSE_REQUEST_REJECTED)
 
+        self._prune_superseded_sessions(pdrs)
         up_seid = self._allocate_seid()
         session = PFCPSession(cp_seid=cp_seid, up_seid=up_seid, peer=peer, pdrs=pdrs, fars=fars, qers=qers, urrs=urrs)
         self.sessions[up_seid] = session

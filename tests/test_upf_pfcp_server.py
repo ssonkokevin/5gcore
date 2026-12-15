@@ -161,6 +161,53 @@ class UPFPFCPIntegrationTests(unittest.TestCase):
         }
         self.assertEqual(len(teids), 2)
 
+    def test_new_establishment_prunes_orphan_session_for_same_ue_ip(self):
+        # Problem 35: after an SMF restart its old PFCP sessions
+        # are orphaned at the UPF (never deleted). A new session
+        # for the same UE IPv4 must supersede the orphan, or
+        # DL lookup-by-UE-IP returns the stale session's FAR.
+        def fresh_context(cp_f_seid, ue_ipv4):
+            return SimpleNamespace(
+                cp_f_seid=cp_f_seid,
+                up_f_seid=0,
+                qos_flows=[],
+                ue_ipv4=ue_ipv4,
+                dnn="internet",
+                pdr_counter=1,
+                far_counter=1,
+                qer_counter=1,
+                urr_counter=1,
+                session_ambr={"uplink": "1000000", "downlink": "2000000"},
+                charging_id=None,
+            )
+
+        orphan = fresh_context(0x1111, "10.60.0.2")
+        established, _ = self.client.session_establishment(
+            "192.0.2.20", 8805, orphan
+        )
+        self.assertTrue(established)
+        orphan_seid = orphan.up_f_seid
+
+        replacement = fresh_context(0x2222, "10.60.0.2")
+        established, _ = self.client.session_establishment(
+            "192.0.2.20", 8805, replacement
+        )
+        self.assertTrue(established)
+        self.assertNotEqual(orphan_seid, replacement.up_f_seid)
+        self.assertNotIn(orphan_seid, self.server.sessions)
+        self.assertEqual(len(self.server.sessions), 1)
+
+        session, pdr = self.server.lookup_by_ue_ipv4("10.60.0.2")
+        self.assertIsNotNone(pdr)
+        self.assertEqual(session.up_seid, replacement.up_f_seid)
+
+        other = fresh_context(0x3333, "10.60.0.3")
+        established, _ = self.client.session_establishment(
+            "192.0.2.20", 8805, other
+        )
+        self.assertTrue(established)
+        self.assertEqual(len(self.server.sessions), 2)
+
     def test_malformed_rule_is_rejected_without_creating_session(self):
         cp_seid = 0x0102030405060708
         payload = (

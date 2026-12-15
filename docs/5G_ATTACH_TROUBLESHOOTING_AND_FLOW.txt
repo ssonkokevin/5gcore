@@ -1210,6 +1210,49 @@ Problem 34 — SCP bugs found by VM attach test: missing
   UPF logs around the ping, longer ping retry. Do not assume
   SCP-related: data plane is GTP-U/PFCP, untouched by slice 6.
 
+Problem 35 — PFCP orphan session at UPF breaks DL after SMF
+  restart (ping 100% loss with healthy registration/session).
+  Root cause from code inspection of upf/src/pfcp_server.py:
+  lookup_by_ue_ipv4() iterates sessions in insertion order and
+  returns the FIRST DL PDR matching the UE IPv4; session
+  establishment never removed an existing session for the same
+  UE IP. When the SMF is recreated it forgets its sessions:
+  AMF's release of the old SM context gets SMF 404
+  CONTEXT_NOT_FOUND (seen 08:37:12 VM log), so no PFCP Session
+  Deletion ever reaches the UPF and the pre-restart session
+  (e.g. UP F-SEID=1 from 2026-12-14, UE 10.60.0.2) stays as an
+  orphan with a stale DL FAR. UL still works (TEIDs are unique,
+  lookup_by_teid hits the new session, echo requests leave),
+  but DL replies match the orphan first and are GTP-U sent to
+  the stale AN tunnel endpoint -> ping -I <ue-ip> 8.8.8.8
+  100% loss. UE-side routing verified good on VM 2026-12-15:
+  ip rule 'from 10.60.0.2 lookup rt_uesimtun0',
+  route get 8.8.8.8 from 10.60.0.2 dev uesimtun0 table
+  rt_uesimtun0, uesimtun0 10.60.0.2/16 up. UPF gtpu0 10.60.0.1
+  up (container running since 2026-12-14). SCP involvement:
+  none (GTP-U/PFCP only); slice-6 VM round also inconclusive
+  on registration timing: UE restart issued immediately after
+  --force-recreate scp5g, and the 08:45:02-old-session deletion
+  appears in SMF logs with no new nudm/PFCP-establishment lines
+  in the following ~20 s window (AMF/UE logs not collected
+  that round; possible first auth attempt in the SCP-down
+  window + UERANSIM retry). Operational rule: recreate SCP
+  first, confirm listening (/health), THEN restart the UE.
+  Fix (upf/src/pfcp_server.py): _prune_superseded_sessions()
+  runs at the end of session establishment validation —
+  existing sessions whose DL PDR carries a UE IPv4 also
+  present in the new session are deleted (warning log
+  'replacing superseded PFCP session UP-SEID=...'); runs after
+  the PFCP transaction-cache check, so retransmitted
+  establishments are unaffected. Test:
+  test_new_establishment_prunes_orphan_session_for_same_ue_ip
+  (tests/test_upf_pfcp_server.py; same-IP pruned + DL lookup
+  returns replacement, different-IP kept); full suite 665 OK
+  (7 skipped). VM verify: pull, recreate custom-upf only,
+  SCP already up -> wait /health -> docker restart
+  ueransim-ue -> sleep -> ping -I 10.60.0.2 -c 10 8.8.8.8
+  should pass; grep UPF log for 'replacing superseded'.
+
 ================================================================================
 SECTION 5 — WHAT IS STILL NOT IMPLEMENTED (FUTURE WORK)
 ================================================================================
