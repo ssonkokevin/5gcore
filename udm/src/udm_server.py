@@ -1013,6 +1013,9 @@ def get_auth_vector(imsi: str, rand: Optional[str] = None, algorithm: str = "mil
         rand_bytes = bytes.fromhex(rand) if rand else secrets.token_bytes(16)
         amf_bytes = bytes.fromhex(creds["amf"])
         sqn = creds["sqn"]
+        # The UE requires SQN strictly greater than its stored SQN-MS.
+        # Send sqn + 1 so the first vector after import (sqn=0) is accepted.
+        vector_sqn = sqn + 1
 
         # Populated only by the credential path that matches this subscriber.
         autn = res = xres = xres_star = ""
@@ -1024,7 +1027,7 @@ def get_auth_vector(imsi: str, rand: Optional[str] = None, algorithm: str = "mil
         if creds["k"]:
             crypto = get_crypto(creds["opc"])
             av = crypto.generate_5g_he_av(
-                bytes.fromhex(creds["k"]), sqn, amf_bytes,
+                bytes.fromhex(creds["k"]), vector_sqn, amf_bytes,
                 serving_network_name(), rand=rand_bytes,
             )
             autn = av["autn"].hex().upper()
@@ -1039,7 +1042,7 @@ def get_auth_vector(imsi: str, rand: Optional[str] = None, algorithm: str = "mil
         elif creds["ki"]:
             crypto = get_crypto(creds["opc"])
             av = crypto.generate_eps_av(
-                bytes.fromhex(creds["ki"]), sqn, amf_bytes,
+                bytes.fromhex(creds["ki"]), vector_sqn, amf_bytes,
                 sn_id=serving_plmn(), rand=rand_bytes,
             )
             autn = av["autn"].hex().upper()
@@ -1072,7 +1075,7 @@ def get_auth_vector(imsi: str, rand: Optional[str] = None, algorithm: str = "mil
             sres=sres,
             kc=kc,
         )
-        return payload, sqn + 1
+        return payload, vector_sqn + 1
 
     result = _generate_with_sqn_cas(imsi, build)
     get_redis().delete(f"udm:subscriber:{imsi}")
