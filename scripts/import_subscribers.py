@@ -6,11 +6,12 @@ Standard library only, so it runs on the VM host with plain python3.
 Mode auc (default) — AuC authentication data:
     Uploads a CSV to POST /subscribers/batch, which upserts
     tbl_subscriber credentials (k/ki/op/opc) and ensures a 5G
-    subscription + default dynamic APN profile. It never touches an
-    existing static-IP assignment, and columns absent from the file
-    never null existing credential values.
+    subscription. It never touches an existing APN profile or
+    static-IP assignment, and columns absent from the file never null
+    existing credential values. APN/DNN profile assignment is a
+    separate provisioning step (subscriber provisioning with MSISDN).
     Columns (see scripts/subscribers_template.csv):
-        imsi,msisdn,k,ki,op,opc,dnn,ambr_ul,ambr_dl
+        imsi,msisdn,k,ki,op,opc,sqn
 
 Mode static-ips — UE IP assignment:
     Uploads a CSV to POST /subscribers/batch-static-ips, which writes
@@ -270,8 +271,7 @@ def main(argv=None):
         }
     else:
         for row in rows:
-            dnn = row.get("dnn") or row.get("apn") or args.dnn
-            print(f"[import] {row.get('imsi')} dnn={dnn} (AuC credentials)")
+            print(f"[import] {row.get('imsi')} (AuC credentials)")
         endpoint = "/subscribers/batch"
         fields = {
             "default_dnn": args.dnn,

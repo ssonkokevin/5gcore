@@ -3082,17 +3082,17 @@ async def batch_upload(
 
     CSV columns: imsi,msisdn,imei,k,ki,op,opc,sqn,amf,k_asme,k_seaf,k_ausf,kc,sres,
                  network_access_mode,subscriber_status,roaming_restricted,ambr_ul,ambr_dl,
-                 prose_enabled,redcap_allowed,ntn_allowed,eredcap_allowed,xr_allowed,aiml_allowed,
-                 dnn (or apn)
+                 prose_enabled,redcap_allowed,ntn_allowed,eredcap_allowed,xr_allowed,aiml_allowed
 
     Minimum required: imsi (15 digits). Others auto-derived if keys provided.
 
     This is the authentication-data upload: it writes tbl_subscriber
     credentials (columns absent from the file never null existing
-    values) and ensures a 5G subscription plus a default dynamic APN
-    profile. Static IP assignment is a separate upload
-    (POST /subscribers/batch-static-ips); an existing static assignment
-    is preserved here.
+    values). It does NOT create or touch any APN profile — APN/DNN
+    profile assignment is a separate provisioning step (subscriber
+    provisioning with MSISDN), and static IP assignment is a separate
+    upload (POST /subscribers/batch-static-ips). An existing static
+    IP assignment is never cleared here.
     """
     batch_id = batch_id or f"batch-{uuid.uuid4().hex[:12]}"
     content = await file.read()
@@ -3204,14 +3204,6 @@ async def batch_upload(
                      batch_id),
                 )
 
-                dnn_name = rec.get("dnn") or rec.get("apn") or default_dnn
-                _ensure_5g_subscription(cur, imsi)
-                _upsert_apn_profile(
-                    cur, imsi, dnn_name, "dynamic", None,
-                    int(rec.get("ambr_ul") or 100000000),
-                    int(rec.get("ambr_dl") or 100000000),
-                    preserve_ip_assignment=True,
-                )
                 successful += 1
             except Exception as e:
                 failed += 1
