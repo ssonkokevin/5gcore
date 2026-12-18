@@ -1208,6 +1208,12 @@ services:
       - MME_HOST=0.0.0.0
       - MME_SLG_PORT=3875
       - MME_HTTP_PORT=8075
+      - MME_S1_PORT=36412
+      - MME_S1_CARRIER=sctp
+      - SGW_C_HOST=s3c-sgw
+      - SGW_C_PORT=2123
+      - HSS_HOST=diameter-s6a-cx
+      - HSS_PORT=3868
       - MME_ORIGIN_HOST=${MME_ORIGIN_HOST:-mme.core.local}
       - MME_ORIGIN_REALM=${MME_ORIGIN_REALM:-core.local}
       - MME_PRODUCT_NAME=${MME_PRODUCT_NAME:-Hamiltel-MME}
@@ -1229,6 +1235,7 @@ services:
     ports:
       - "${LAB_BIND_IP:-127.0.0.1}:${MME_SLG_HOST_PORT:-3875}:3875/tcp"
       - "${LAB_BIND_IP:-127.0.0.1}:${MME_HTTP_HOST_PORT:-8075}:8075/tcp"
+      - "${LAB_BIND_IP:-127.0.0.1}:${MME_S1_HOST_PORT:-36412}:36412/sctp"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8075/health',timeout=2)"]
       interval: 15s
@@ -1285,6 +1292,41 @@ services:
     command: ["python", "/app/src/sgw_server.py"]
     networks:
       - core-net
+
+  # Packet Data Network Gateway (PGW). S5/S8-C GTPv2-C from the SGW (2125),
+  # S5/S8-U GTP-U UL from the SGW (2154) and DL GTP-U back to the SGW (2153).
+  # Runs in s3c-sgw's network namespace so 127.0.0.1 wiring works end-to-end.
+  s3c-pgw:
+    build:
+      context: .
+      dockerfile: docker/pgw/Dockerfile
+    container_name: s3c-pgw
+    image: s3c-pgw:latest
+    restart: unless-stopped
+    network_mode: "container:s3c-sgw"
+    depends_on:
+      s3c-sgw:
+        condition: service_healthy
+    cap_add:
+      - NET_ADMIN
+      - SYS_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    environment:
+      - PGW_HOST=0.0.0.0
+      - PGW_C_PORT=2125
+      - PGW_U_PORT=2154
+      - SGW_S5S8_U_PORT=2153
+      - SGW_HOST=127.0.0.1
+      - PGW_S5S8_U_IP=127.0.0.1
+      - PGW_TEID=0x3000
+      - PGW_IP_POOL_START=10.60.0.2
+      - PGW_IP_POOL_SIZE=254
+      - PGW_TUN_NAME=pgw-tun0
+      - PGW_GATEWAY=10.60.0.1
+      - PGW_HTTP_PORT=8077
+      - LOG_LEVEL=${LOG_LEVEL:-info}
+    command: ["python", "/app/src/pgw_server.py"]
 
   # Lab E-SMLC. Answers Location-Request from a synthetic table and simulates
   # the LPP dialogue with a labelled opaque token; it does not compute a real

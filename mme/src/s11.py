@@ -330,7 +330,8 @@ def find_ie_all(message: Gtpv2cMessage, ie_type: int) -> List[Ie]:
 
 def create_session_request(imsi: str, apn: str, rat_type: int = 6,
                            msisdn: Optional[str] = None,
-                           sequence: int = 0) -> Gtpv2cMessage:
+                           sequence: int = 0,
+                           pdn_ip: Optional[str] = None) -> Gtpv2cMessage:
     ies: List[Ie] = [
         imsi_ie(imsi),
         apn_ie(apn),
@@ -339,6 +340,8 @@ def create_session_request(imsi: str, apn: str, rat_type: int = 6,
         charging_characteristics_ie(),
         ue_time_zone_ie(),
     ]
+    if pdn_ip is not None:
+        ies.append(pdn_address_ie(pdn_ip))
     if msisdn is not None:
         ies.append(imsi_ie(msisdn, instance=0))  # MSISDN shares IE 701 differently
     return Gtpv2cMessage(

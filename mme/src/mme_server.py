@@ -264,6 +264,7 @@ class S11Client:
 
     def send_create_session(self, imsi: str, apn: str, rat_type: int = 6,
                             msisdn: Optional[str] = None,
+                            pdn_ip: Optional[str] = None,
                             timeout: float = 5.0) -> Tuple[int, Gtpv2cMessage]:
         """Send Create Session Request, wait for response."""
         seq = self.next_sequence()
@@ -271,7 +272,8 @@ class S11Client:
         with self._pending_lock:
             self._pending[seq] = pending
 
-        msg = create_session_request(imsi, apn, rat_type=rat_type, msisdn=msisdn, sequence=seq)
+        msg = create_session_request(imsi, apn, rat_type=rat_type, msisdn=msisdn,
+                                     sequence=seq, pdn_ip=pdn_ip)
         self.sock.sendto(msg.encode(), (self.host, self.port))
 
         # Wait for response
@@ -533,7 +535,7 @@ def _run_attach_flow(imsi: str) -> None:
         pdn_ip = allocate_ip(imsi)
         state.pdn_ipv4 = pdn_ip
         seq, response = s11_client.send_create_session(
-            imsi=imsi, apn=apn, rat_type=6)
+            imsi=imsi, apn=apn, rat_type=6, pdn_ip=pdn_ip)
         cause_ie_val = find_ie(response, IE_CAUSE)
         cause_val = cause_ie_val.data[0] if cause_ie_val else 0
         if cause_val != 16:  # Request accepted
@@ -546,10 +548,17 @@ def _run_attach_flow(imsi: str) -> None:
             # TEID is octets 1-4 after the octet0/flags
             state.s11_teid = struct.unpack("!I", sgw_fteid.data[1:5])[0]
         state.sgw_c_addr = (SGW_C_HOST, SGW_C_PORT)
-        state.pdn_ipv4 = pdn_ip
+        # Prefer the PDN address returned by the SGW/PGW so the UE IP matches the
+        # bearer the PGW actually anchored; fall back to the MME's allocation.
+        pdn_from_response = find_ie(response, IE_PDN_ADDRESS)
+        if pdn_from_response is not None and len(pdn_from_response.data) >= 5:
+            pdn_data = pdn_from_response.data
+            state.pdn_ipv4 = f"{pdn_data[1]}.{pdn_data[2]}.{pdn_data[3]}.{pdn_data[4]}"
+        else:
+            state.pdn_ipv4 = pdn_ip
         logger.info("attach flow: S11 Create Session Response for IMSI %s, "
                     "SGW-C TEID=%d, PDN IP=%s",
-                    imsi, state.s11_teid or 0, pdn_ip)
+                    imsi, state.s11_teid or 0, state.pdn_ipv4)
 
         # Step 3: Send Authentication Request to UE
         vector = state.vectors[0]

@@ -232,7 +232,13 @@ class S11Server:
         apn = apn_ie_val.data.decode("ascii", "replace") if apn_ie_val else "internet"
 
         pdn_ie_val = find_ie(message, IE_PDN_ADDRESS)
-        pdn_ipv4 = "10.60.0.2"  # default
+        pdn_ipv4 = None
+        if pdn_ie_val is not None and len(pdn_ie_val.data) >= 5:
+            # PDN Address IE: octet0 = flags, then IPv4 octets
+            pdn_data = pdn_ie_val.data
+            pdn_ipv4 = f"{pdn_data[1]}.{pdn_data[2]}.{pdn_data[3]}.{pdn_data[4]}"
+        if pdn_ipv4 is None:
+            pdn_ipv4 = "10.60.0.2"  # default
 
         # Allocate TEIDs
         sgw_s11_teid = allocate_teid()
@@ -249,7 +255,7 @@ class S11Server:
         # Forward to PGW-C via S5/S8-C
         forward = create_session_request(
             imsi=imsi, apn=apn, rat_type=6,
-            sequence=self.next_sequence())
+            sequence=self.next_sequence(), pdn_ip=pdn_ipv4)
         forward.header.teid = sgw_s5s8_c_teid
         forward.header.has_teid = True
 
