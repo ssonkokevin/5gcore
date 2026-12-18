@@ -32,7 +32,7 @@ class DualTimeFormatterTests(unittest.TestCase):
         formatter = DualTimeFormatter("%(asctime)s %(name)s %(message)s")
         text = formatter.format(make_record())
         self.assertIn(
-            "2026-12-12 18:38:18,000000 UTC / 2026-12-12 21:38:18,000000 EAT", text
+            "2026-12-12 21:38:18,000000 EAT / 2026-12-12 18:38:18,000000 UTC", text
         )
         self.assertIn("test.logger", text)
         self.assertIn("hello", text)
@@ -64,8 +64,8 @@ class DualTimeFormatterTests(unittest.TestCase):
         try:
             apply_dual_time()
             text = handler.formatter.format(make_record())
-            self.assertIn(" UTC / ", text)
-            self.assertIn(" EAT ", text)
+            self.assertIn(" EAT / ", text)
+            self.assertIn(" UTC ", text)
             self.assertTrue(text.endswith("hello"))
         finally:
             root.handlers = saved

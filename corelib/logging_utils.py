@@ -1,11 +1,11 @@
 """Shared logging helpers.
 
-DualTimeFormatter prints every timestamp twice, as UTC and as EAT
-(UTC+3), so VM logs can be correlated with local wall-clock time.
-apply_dual_time() retrofits it onto the root handlers a service has
-already configured via logging.basicConfig, preserving each
-service's existing format string (and adding %(asctime)s if the
-format had none).
+DualTimeFormatter prints every timestamp twice, as EAT (UTC+3, primary
+for East Africa operators) and as UTC (correlation reference), so VM
+logs are readable in local wall-clock time. apply_dual_time() retrofits
+it onto the root handlers a service has already configured via
+logging.basicConfig, preserving each service's existing format string
+(and adding %(asctime)s if the format had none).
 """
 
 import logging
@@ -20,7 +20,7 @@ class DualTimeFormatter(logging.Formatter):
         fmt = datefmt or self.datefmt or "%Y-%m-%d %H:%M:%S,%f"
         utc = datetime.fromtimestamp(record.created, tz=timezone.utc)
         eat = utc + EAT_OFFSET
-        return f"{utc.strftime(fmt)} UTC / {eat.strftime(fmt)} EAT"
+        return f"{eat.strftime(fmt)} EAT / {utc.strftime(fmt)} UTC"
 
 
 def apply_dual_time() -> None:
