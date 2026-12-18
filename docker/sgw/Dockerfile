@@ -11,7 +11,6 @@ RUN pip install --no-cache-dir \
 COPY ./corelib/ /app/corelib/
 COPY ./lib/ /app/lib/
 COPY ./sgw/src/ /app/src/
-COPY ./sgw/config/ /app/config/
 
 EXPOSE 2123/udp 2152/udp 2124/udp 2153/udp 8076/tcp
 CMD ["python", "/app/src/sgw_server.py"]
