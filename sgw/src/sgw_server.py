@@ -307,6 +307,8 @@ class S5S8CClient:
         self.host = host
         self.port = port
         self.teid = teid
+        self.bind_host = bind_host
+        self.bind_port = bind_port
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind((bind_host, bind_port))
         self.sock.settimeout(0.2)
@@ -322,7 +324,7 @@ class S5S8CClient:
         self._thread = threading.Thread(target=self._listen, daemon=True)
         self._thread.start()
         logger.info("SGW S5/S8-C client bound to %s:%d -> %s:%d",
-                    bind_host, bind_port, self.host, self.port)
+                    self.bind_host, self.bind_port, self.host, self.port)
 
     def stop(self) -> None:
         self.running = False

@@ -40,7 +40,7 @@ for _p in (os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")),
 
 from corelib.diameter import (  # noqa: E402
     AVP, AVP_GROUPED, AVP_U32, AVP_UTF8,
-    APP_S6A, CMD_PUR,
+    APP_S6A,
     FLAG_REQUEST, FLAG_PROXYABLE, VENDOR_3GPP,
     decode_message, encode_message, Message, decode_avps,
 )
