@@ -42,7 +42,7 @@ from corelib.diameter import (  # noqa: E402
     AVP, AVP_GROUPED, AVP_U32, AVP_UTF8,
     APP_S6A,
     FLAG_REQUEST, FLAG_PROXYABLE, VENDOR_3GPP,
-    decode_message, encode_message, Message, decode_avps,
+    decode_message, Message, decode_avps,
 )
 from corelib.milenage import Milenage, plmn_id  # noqa: E402
 
