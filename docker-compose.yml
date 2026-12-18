@@ -1264,6 +1264,7 @@ services:
       - LOG_LEVEL=${LOG_LEVEL:-info}
     volumes:
       - ./sgw/src:/app/src
+      - ./mme/src:/app/src_mme:ro
       - ./sgw/config:/app/config:ro
       - ./corelib:/app/corelib:ro
       - ./lib:/app/lib:ro

@@ -37,7 +37,8 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
 for _p in (os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")),
-           os.path.dirname(os.path.abspath(__file__)), "/app", "/app/src"):
+           os.path.dirname(os.path.abspath(__file__)), "/app", "/app/src",
+           "/app/src_mme"):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
