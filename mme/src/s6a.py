@@ -40,7 +40,7 @@ for _p in (os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")),
 
 from corelib.diameter import (  # noqa: E402
     AVP, AVP_GROUPED, AVP_U32, AVP_UTF8,
-    APP_S6A, CMD_SAI, CMD_ISD, CMD_PUR,
+    APP_S6A, CMD_ISD, CMD_PUR,
     FLAG_REQUEST, FLAG_PROXYABLE, VENDOR_3GPP,
     decode_message, encode_message, Message, decode_avps,
 )
@@ -51,6 +51,7 @@ from corelib.milenage import Milenage, plmn_id  # noqa: E402
 # here for readability)
 # ---------------------------------------------------------------------------
 
+CMD_SAI = 318  # Send-Authentication-Info / Answer
 CMD_ULA = 316  # Update-Location-Answer
 CMD_ISD_ANSWER = 319
 CMD_PUR_ANSWER = 321

@@ -41,7 +41,7 @@ for _p in (os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")),
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from mme.src.s11 import (  # noqa: E402
+from s11 import (  # noqa: E402
     Gtpv2cMessage, Gtpv2cHeader, MSG_CREATE_SESSION_REQUEST,
     MSG_CREATE_SESSION_RESPONSE, MSG_MODIFY_BEARER_REQUEST,
     MSG_MODIFY_BEARER_RESPONSE, MSG_DELETE_SESSION_REQUEST,
