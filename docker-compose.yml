@@ -1131,6 +1131,9 @@ services:
       - NRF_ADDR=s3c-nrf
       - NRF_PORT=${CUSTOM_NRF_PORT:-8000}
       - NRF_HEARTBEAT_TIMER=${NRF_HEARTBEAT_TIMER:-30}
+      - AMF_USE_SCP=${AMF_USE_SCP:-true}
+      - AMF_SCP_ADDR=${AMF_SCP_ADDR:-scp5g}
+      - AMF_SCP_PORT=${AMF_SCP_PORT:-8080}
       - PLMN_MCC=${PLMN_MCC:-001}
       - PLMN_MNC=${PLMN_MNC:-010}
       - AMF_NAME=${AMF_NAME:-hamiltel-amf}

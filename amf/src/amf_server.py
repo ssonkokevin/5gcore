@@ -79,7 +79,19 @@ N2_ENABLED = _env_bool("AMF_N2_ENABLED", True)
 NGAP_PPID = 60
 PUBLIC_HOST = os.getenv("AMF_PUBLIC_HOST", "amf.core.local")
 IPV4 = os.getenv("AMF_IPV4", "")
-NRF_URL = f"http://{os.getenv('NRF_ADDR', 's3c-nrf')}:{os.getenv('NRF_PORT', '8000')}"
+
+# SCP support for NRF registration/heartbeat
+USE_SCP = _env_bool("AMF_USE_SCP", False)
+SCP_ADDR = os.getenv("AMF_SCP_ADDR", "scp5g")
+SCP_PORT = int(os.getenv("AMF_SCP_PORT", "8080"))
+
+if USE_SCP:
+    NRF_URL = f"http://{SCP_ADDR}:{SCP_PORT}"
+    logger.info("AMF using SCP for NRF registration: %s", NRF_URL)
+else:
+    NRF_URL = f"http://{os.getenv('NRF_ADDR', 's3c-nrf')}:{os.getenv('NRF_PORT', '8000')}"
+    logger.info("AMF using direct NRF: %s", NRF_URL)
+
 PLMN = {
     "mcc": os.getenv("PLMN_MCC", "001"),
     "mnc": os.getenv("PLMN_MNC", "010"),
