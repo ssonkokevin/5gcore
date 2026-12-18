@@ -1239,6 +1239,52 @@ services:
     networks:
       - core-net
 
+  # Serving Gateway (SGW). S11 (GTPv2-C) from MME-C, S5/S8-C to PGW-C,
+  # S1-U (GTP-U) from eNB, S5/S8-U (GTP-U) to PGW-U.
+  s3c-sgw:
+    build:
+      context: .
+      dockerfile: docker/sgw/Dockerfile
+    container_name: s3c-sgw
+    image: s3c-sgw:latest
+    restart: unless-stopped
+    environment:
+      - SGW_HOST=0.0.0.0
+      - SGW_S11_PORT=2123
+      - SGW_S1U_PORT=2152
+      - SGW_S5S8_C_PORT=2124
+      - SGW_S5S8_U_PORT=2153
+      - SGW_TEID=0x2000
+      - PGW_C_HOST=127.0.0.1
+      - PGW_C_PORT=2125
+      - PGW_U_HOST=127.0.0.1
+      - PGW_U_PORT=2154
+      - MME_HOST=127.0.0.1
+      - MME_S11_PORT=2123
+      - LOG_LEVEL=${LOG_LEVEL:-info}
+    volumes:
+      - ./sgw/src:/app/src
+      - ./sgw/config:/app/config:ro
+      - ./corelib:/app/corelib:ro
+      - ./lib:/app/lib:ro
+    depends_on:
+      - s3c-mme
+    ports:
+      - "${LAB_BIND_IP:-127.0.0.1}:${SGW_S11_HOST_PORT:-2123}:2123/udp"
+      - "${LAB_BIND_IP:-127.0.0.1}:${SGW_S1U_HOST_PORT:-2152}:2152/udp"
+      - "${LAB_BIND_IP:-127.0.0.1}:${SGW_S5S8_C_HOST_PORT:-2124}:2124/udp"
+      - "${LAB_BIND_IP:-127.0.0.1}:${SGW_S5S8_U_HOST_PORT:-2153}:2153/udp"
+      - "${LAB_BIND_IP:-127.0.0.1}:${SGW_HTTP_HOST_PORT:-8076}:8076/tcp"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8076/health',timeout=2)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    command: ["python", "/app/src/sgw_server.py"]
+    networks:
+      - core-net
+
   # Lab E-SMLC. Answers Location-Request from a synthetic table and simulates
   # the LPP dialogue with a labelled opaque token; it does not compute a real
   # position and never invents one for an unknown target. Replace this service

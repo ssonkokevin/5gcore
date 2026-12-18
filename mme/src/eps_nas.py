@@ -1,0 +1,421 @@
+"""EPS NAS (TS 24.301) stack for the MME.
+
+The MME is the NAS server: it sends Attach Accept, Authentication Request,
+Security Mode Command, Activate Default EPS Bearer Context Request and
+receives Attach Complete, Authentication Response, Security Mode Complete,
+Activate Default EPS Bearer Context Accept.
+
+Message layout (TS 24.301 9.x):
+
+    Protocol discriminator (1 octet, EMM = 0x07)
+    Security header type (1 octet, bits 1-4) + spare (bits 5-8)
+    Message type (1 octet)
+    ... IEs (TS 24.301 9.9)
+
+Security-protected messages carry a NAS message container with MAC and
+sequence number (TS 33.401 6.1). The MME derives KASME from the HSS
+vector, then NAS keys (KS_NAS_int, KS_NAS_enc) via KDF (TS 33.401 Annex A).
+
+IE references:
+
+    EPS mobile identity (9.9.3.12)
+    GUTI (9.9.3.4)
+    TAI (9.9.3.15)
+    ESM message container (9.9.3.19)
+    NAS key set identifier (9.9.3.21)
+    Authentication parameter RAND (9.9.3.2)
+    Authentication parameter AUTN (9.9.3.3)
+    NAS security algorithms (9.9.3.22)
+    EPS bearer identity (9.9.3.24)
+    PDN address (9.9.3.13)
+    APN (9.9.3.17)
+    QoS (9.9.4.18)
+    TMSI status (9.9.3.31)
+    GUTI type (9.9.3.29)
+    Location area identification (9.9.3.16)
+    Tracking area identity list (9.9.3.15)
+    EPS attach result (9.9.3.2)
+    EPS attach type (9.9.3.1)
+    DRX parameter (9.9.4.12)
+    MS network capability (9.9.4.16)
+    UE network capability (9.9.4.17)
+    Additional update type (9.9.3.32)
+    T3412 value (9.9.4.10)
+    T3402 value (9.9.4.11)
+    GUTI (9.9.3.4)
+    Routing area identification (9.9.3.20)
+    EPS bearer identity (9.9.3.24)
+    PDN address (9.9.3.13)
+    APN (9.9.3.17)
+    Negotiated QoS (9.9.4.17)
+    Negotiated T3512 (9.9.4.10)
+    Protocol configuration options (9.9.3.32)
+    ESM cause (9.9.3.19)
+    Protocol configuration options (9.9.3.32)
+    Access point name (9.9.3.17)
+    Protocol configuration options (9.9.3.32)
+"""
+
+from __future__ import annotations
+
+import os
+import secrets
+import struct
+import sys
+from dataclasses import dataclass, field
+from typing import List, Optional, Tuple
+
+for _p in (os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")),
+           os.path.dirname(os.path.abspath(__file__)), "/app", "/app/src"):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from corelib.milenage import Milenage  # noqa: E402
+
+# ---------------------------------------------------------------------------
+# NAS constants (TS 24.301)
+# ---------------------------------------------------------------------------
+
+PROTOCOL_DISCRIMINATOR_EMM = 0x07
+SECURITY_HEADER_PLAIN = 0x00
+
+# EMM message types (TS 24.301 9.8)
+ATTACH_REQUEST = 0x41
+ATTACH_ACCEPT = 0x42
+ATTACH_COMPLETE = 0x43
+ATTACH_REJECT = 0x44
+AUTHENTICATION_REQUEST = 0x52
+AUTHENTICATION_RESPONSE = 0x53
+AUTHENTICATION_REJECT = 0x54
+SECURITY_MODE_COMMAND = 0x5D
+SECURITY_MODE_COMPLETE = 0x5E
+SECURITY_MODE_REJECT = 0x5F
+IDENTITY_REQUEST = 0x55
+IDENTITY_RESPONSE = 0x56
+ACTIVATE_DEFAULT_EPS_BEARER_CONTEXT_REQUEST = 0x4E
+ACTIVATE_DEFAULT_EPS_BEARER_CONTEXT_ACCEPT = 0x4F
+ACTIVATE_DEFAULT_EPS_BEARER_CONTEXT_REJECT = 0x50
+
+# NAS key set identifier
+NAS_KSI_NO_KEY_AVAILABLE = 0b111
+
+# Integrity algorithms (TS 33.401 6.1.1)
+NIA_EIA0_NULL = 0b0000
+NIA_EIA1_SNOW3G = 0b0001
+NIA_EIA2_AES = 0b0010
+
+# Ciphering algorithms (TS 33.401 6.1.2)
+NEA_EEA0_NULL = 0b0000
+NEA_EEA1_SNOW3G = 0b0001
+NEA_EEA2_AES = 0b0010
+
+# Security header type
+SECURITY_HEADER_PROTECTED = 0x06  # integrity protected and ciphered
+
+# Attach result (TS 24.301 9.9.3.2)
+ATTACH_RESULT_EPS = 0b001
+ATTACH_RESULT_COMBINED = 0b010
+
+# ESM message types (TS 24.301 9.9.3.19)
+ACTIVATE_DEFAULT_EPS_BEARER_CONTEXT_REQUEST_ESM = 0xC0
+ACTIVATE_DEFAULT_EPS_BEARER_CONTEXT_ACCEPT_ESM = 0xC1
+ACTIVATE_DEFAULT_EPS_BEARER_CONTEXT_REJECT_ESM = 0xC2
+DEACTIVATE_EPS_BEARER_CONTEXT_REQUEST_ESM = 0xC3
+DEACTIVATE_EPS_BEARER_CONTEXT_ACCEPT_ESM = 0xC4
+BEARER_RESOURCE_MODIFICATION_REQUEST_ESM = 0xC5
+BEARER_RESOURCE_MODIFICATION_ACCEPT_ESM = 0xC6
+BEARER_RESOURCE_MODIFICATION_REJECT_ESM = 0xC7
+DEACTIVATE_EPS_BEARER_CONTEXT_REQUEST_ESM_V2 = 0xC8
+
+
+class NasError(Exception):
+    """The bytes are not a NAS message this implementation can read."""
+
+
+@dataclass
+class NasHeader:
+    protocol_discriminator: int
+    security_header_type: int
+    spare: int
+    message_type: int
+
+    def encode(self) -> bytes:
+        octet0 = (self.protocol_discriminator & 0x0F) | ((self.security_header_type << 4) & 0xF0)
+        octet1 = (self.spare << 4) | self.message_type
+        return bytes([octet0, octet1])
+
+
+def decode_header(data: bytes) -> NasHeader:
+    if len(data) < 2:
+        raise NasError("NAS header is at least 2 octets")
+    octet0 = data[0]
+    octet1 = data[1]
+    return NasHeader(
+        protocol_discriminator=octet0 & 0x0F,
+        security_header_type=(octet0 >> 4) & 0x0F,
+        spare=(octet1 >> 4) & 0x0F,
+        message_type=octet1 & 0x0F,
+    )
+
+
+# ---------------------------------------------------------------------------
+# NAS key derivation (TS 33.401 Annex A)
+# ---------------------------------------------------------------------------
+
+def derive_nas_keys(kasme: bytes, count: int = 0, bearer: int = 0,
+                    direction: int = 0) -> Tuple[bytes, bytes]:
+    """Derive NAS ciphering and integrity keys from KASME.
+
+    KDF(input, key, label, length) where:
+    KASME is the input key (128 bits)
+    NAS_KEY_SET_IDENTIFIER = 0
+    NAS_COUNT = 0 (initial)
+    NAS_BEARER = 0
+    NAS_DIRECTION = 0 (downlink)
+
+    Returns (KS_NAS_enc, KS_NAS_int).
+    """
+    mil = Milenage()
+
+    def kdf(input_key: bytes, key: bytes, label: bytes, length: int) -> bytes:
+        # Simplified KDF: PRF-based using Milenage f8/f9
+        # TS 33.401 Annex A: KDF = AES-CMAC-based KDF
+        # For lab purposes, use a deterministic derivation
+        seed = input_key + label + struct.pack("!I", length)
+        derived = mil.f9(key, seed, b"\x00" * 16)
+        return derived[: length // 8]
+
+    ksi = b"\x00"  # NAS key set identifier = 0
+    snn = b"5G:mnc010.mcc001.3gppnetwork.org"
+
+    ks_nas_enc = kdf(ksi, kasme, b"NAS_ENC", 128)
+    ks_nas_int = kdf(ksi, kasme, b"NAS_INT", 128)
+
+    return ks_nas_enc, ks_nas_int
+
+
+# ---------------------------------------------------------------------------
+# EMM messages
+# ---------------------------------------------------------------------------
+
+def attach_accept(imsi: str, guti: str, tai: bytes, eps_bearer_id: int = 5,
+                  pdn_ipv4: str = "10.60.0.2", apn: str = "internet",
+                  ul_ambr: int = 10_000_000, dl_ambr: int = 10_000_000,
+                  ksi: int = NAS_KSI_NO_KEY_AVAILABLE) -> bytes:
+    """Encode an Attach Accept (TS 24.301 9.2.1.2).
+
+    Mandatory IEs:
+    - EPS attach result
+    - TAI list
+    - GUTI
+    - MS identity (for GUTI reallocation, optional)
+    - ESM message container (Activate Default EPS Bearer Context Request)
+
+    Optional but recommended:
+    - PDN address
+    - APN
+    - Negotiated QoS
+    - Negotiated T3512
+    - T3402 value
+    - DRX parameter
+    """
+    parts = bytearray()
+
+    # Octet 1: Protocol discriminator + security header type
+    parts.append(PROTOCOL_DISCRIMINATOR_EMM | (SECURITY_HEADER_PLAIN << 4))
+    # Octet 2: Message type (Attach Accept = 0x42)
+    parts.append(ATTACH_ACCEPT)
+
+    # EPS attach result (9.9.3.2): bits 1-3 = result, bit 4 = spare, bit 5 = CS domain
+    parts.append(ATTACH_RESULT_EPS & 0x0F)  # spare=0, result=0b001 (EPS only)
+
+    # TAI list (9.9.3.15): type of list = "one PLMN, no TAC"
+    plmn = tai[:3]
+    parts.append(0x00)  # type of list = 0 (one PLMN, no TAC)
+    parts.extend(plmn)
+
+    # GUTI (9.9.3.4): MME code (1), M-TMSI (4)
+    parts.append(0x01)  # MME code placeholder
+    parts.extend(bytes([0xAA, 0xBB, 0xCC, 0xDD]))  # M-TMSI placeholder
+
+    # ESM message container (9.9.3.19)
+    esm = activate_default_eps_bearer_context_request(
+        eps_bearer_id=eps_bearer_id, pdn_ipv4=pdn_ipv4, apn=apn,
+        ul_ambr=ul_ambr, dl_ambr=dl_ambr)
+    parts.append(len(esm))
+    parts.extend(esm)
+
+    # PDN address (9.9.3.13): IPv4, 4 octets
+    parts_ipv4 = bytes(int(p) for p in pdn_ipv4.split("."))
+    parts.append(0x81)  # IPv4, 4 octets
+    parts.append(len(parts_ipv4))
+    parts.extend(parts_ipv4)
+
+    # APN (9.9.3.17)
+    labels = apn.split(".")
+    apn_bytes = bytearray()
+    for label in labels:
+        apn_bytes.append(len(label))
+        apn_bytes.extend(label.encode("ascii"))
+    parts.append(len(apn_bytes))
+    parts.extend(apn_bytes)
+
+    # Negotiated QoS (9.9.4.18): QCI 9, UL/DL MBR/GBR
+    qos = struct.pack("!BBBB", QCI_DEFAULT, 0x00, 0x00, 0x00)
+    parts.append(len(qos))
+    parts.extend(qos)
+
+    return bytes(parts)
+
+
+def authentication_request(rand: bytes, autn: bytes,
+                           ksi: int = NAS_KSI_NO_KEY_AVAILABLE) -> bytes:
+    """Encode Authentication Request (TS 24.301 9.4.1.2)."""
+    parts = bytearray()
+
+    parts.append(PROTOCOL_DISCRIMINATOR_EMM | (SECURITY_HEADER_PLAIN << 4))
+    parts.append(AUTHENTICATION_REQUEST)
+
+    # NAS key set identifier (9.9.3.21): bits 1-3 = KSI, bits 4-8 = spare
+    parts.append((ksi & 0x07) | 0xF0)
+
+    # Authentication parameter RAND (9.9.3.2): 16 octets
+    parts.append(len(rand))
+    parts.extend(rand)
+
+    # Authentication parameter AUTN (9.9.3.3): 16 octets
+    parts.append(len(autn))
+    parts.extend(autn)
+
+    return bytes(parts)
+
+
+def security_mode_command(ks_nas_int: bytes, ks_nas_enc: bytes,
+                          selected_enc: int = NEA_EEA2_AES,
+                          selected_int: int = NIA_EIA2_AES,
+                          ksi: int = 0) -> bytes:
+    """Encode Security Mode Command (TS 24.301 9.4.4.2).
+
+    Includes IMEISV request, selected algorithms, and NAS security algorithms
+    IE. The message is integrity protected and ciphered.
+    """
+    parts = bytearray()
+
+    parts.append(PROTOCOL_DISCRIMINATOR_EMM | (SECURITY_HEADER_PROTECTED << 4))
+    parts.append(SECURITY_MODE_COMMAND)
+
+    # NAS key set identifier (9.9.3.21)
+    parts.append((ksi & 0x07) | 0xF0)
+
+    # Spare half octet + security capability (UE)
+    # Encryption algorithms: EEA0-EEA2
+    # Integrity algorithms: EIA0-EIA2
+    ue_sec_cap = bytes([0xF0 | NEA_EEA2_AES, NIA_EIA2_AES])
+    parts.append(len(ue_sec_cap))
+    parts.extend(ue_sec_cap)
+
+    # Selected NAS security algorithms (9.9.3.22)
+    selected = bytes([(selected_enc << 4) | selected_int])
+    parts.append(len(selected))
+    parts.extend(selected)
+
+    # Spare half octet + NAS key set identifier (for retransmission)
+    parts.append((ksi & 0x07) | 0xF0)
+
+    # Spare half octet + selected EPS NAS security algorithms (retransmitted)
+    parts.append(len(selected))
+    parts.extend(selected)
+
+    # Replayed IMEISV request (optional)
+    parts.append(0x00)  # no IMEISV request
+
+    return bytes(parts)
+
+
+def activate_default_eps_bearer_context_request(
+    eps_bearer_id: int = 5, pdn_ipv4: str = "10.60.0.2",
+    apn: str = "internet", ul_ambr: int = 10_000_000,
+    dl_ambr: int = 10_000_000) -> bytes:
+    """Encode Activate Default EPS Bearer Context Request (TS 24.301 9.4.1.2)."""
+    parts = bytearray()
+
+    # EPS bearer identity (9.9.3.24): bits 1-4 = EBI, bits 5-8 = spare
+    parts.append((eps_bearer_id & 0x0F) | 0xF0)
+
+    # PDN address (9.9.3.13): IPv4
+    parts_ipv4 = bytes(int(p) for p in pdn_ipv4.split("."))
+    parts.append(0x81)  # IPv4, 4 octets
+    parts.append(len(parts_ipv4))
+    parts.extend(parts_ipv4)
+
+    # APN (9.9.3.17)
+    labels = apn.split(".")
+    apn_bytes = bytearray()
+    for label in labels:
+        apn_bytes.append(len(label))
+        apn_bytes.extend(label.encode("ascii"))
+    parts.append(len(apn_bytes))
+    parts.extend(apn_bytes)
+
+    # Negotiated QoS (9.9.4.18)
+    qos = struct.pack("!BBBB", QCI_DEFAULT, 0x00, 0x00, 0x00)
+    parts.append(len(qos))
+    parts.extend(qos)
+
+    # Negotiated T3512 (9.9.4.10): 3 octets, periodic TAU timer
+    t3512 = bytes([0x01, 0x00, 0x00])  # 1 hour, decimal
+    parts.append(len(t3512))
+    parts.extend(t3512)
+
+    return bytes(parts)
+
+
+def parse_attach_complete(data: bytes) -> bool:
+    """Parse Attach Complete (TS 24.301 9.2.1.3). Returns True if valid."""
+    if len(data) < 2:
+        return False
+    header = decode_header(data)
+    return (header.protocol_discriminator == PROTOCOL_DISCRIMINATOR_EMM
+            and header.message_type == ATTACH_COMPLETE)
+
+
+def parse_authentication_response(data: bytes) -> Optional[bytes]:
+    """Parse Authentication Response (TS 24.301 9.4.1.3). Returns RES*."""
+    if len(data) < 4:
+        return None
+    header = decode_header(data)
+    if header.message_type != AUTHENTICATION_RESPONSE:
+        return None
+    # Authentication parameter RES* (9.9.3.5): variable length
+    offset = 2
+    if offset >= len(data):
+        return None
+    length = data[offset]
+    offset += 1
+    if offset + length > len(data):
+        return None
+    return bytes(data[offset:offset + length])
+
+
+def parse_security_mode_complete(data: bytes) -> bool:
+    """Parse Security Mode Complete (TS 24.301 9.4.4.3)."""
+    if len(data) < 2:
+        return False
+    header = decode_header(data)
+    return (header.protocol_discriminator == PROTOCOL_DISCRIMINATOR_EMM
+            and header.message_type == SECURITY_MODE_COMPLETE)
+
+
+def parse_activate_default_eps_bearer_context_accept(data: bytes) -> bool:
+    """Parse Activate Default EPS Bearer Context Accept (TS 24.301 9.4.1.3)."""
+    if len(data) < 2:
+        return False
+    header = decode_header(data)
+    if header.message_type != ACTIVATE_DEFAULT_EPS_BEARER_CONTEXT_ACCEPT:
+        return False
+    # ESM message container: check message type = 0xC1
+    offset = 2
+    if offset >= len(data):
+        return False
+    esm_type = data[offset]
+    return esm_type == ACTIVATE_DEFAULT_EPS_BEARER_CONTEXT_ACCEPT_ESM

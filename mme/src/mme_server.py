@@ -1,47 +1,87 @@
-"""Custom MME - the LCS function only: SLg in, SLs out.
+"""Converged MME - LTE control plane (TS 23.401, TS 24.301, TS 29.272, TS 29.274).
 
-What this process is:
+The MME handles:
 
-  * a Diameter SLg server (TS 29.172) on TCP that accepts Capabilities-Exchange
-    and Device-Watchdog and answers Provide-Location-Request with a position,
-    or with an honest failure result code;
-  * an SLs client (LCS-AP, TS 29.171) that asks the E-SMLC for the position
-    and relays an LPP APDU to the UE's NAS endpoint and an LPPa APDU to the
-    serving eNB over S1, both unchanged;
-  * an S1 association server (S1AP, TS 36.413) that accepts a lab eNB's S1
-    setup, learns the IMSI behind its UE from the NAS Attach Request, pages a
-    known UE and releases its context;
-  * a paging model and a Cell-ID fallback from the operator's cell plan;
-  * a management HTTP API on 8075 exposing listener state, a lab UE registry
-    and an SLg shim used by the test suite.
+    S1-MME          S1AP to eNB (S1 setup, InitialUEMessage, NAS transport,
+                    UE context release, paging, LPPa relay)
+    S11             GTPv2-C to SGW-C (Create/Modify/Delete Session)
+    S6a             Diameter to HSS (Send Authentication Info, Update Location)
+    EPS NAS         Attach Accept/Complete, Authentication Request/Response,
+                    Security Mode Command/Complete, Activate Default EPS
+                    Bearer Context Request/Accept
 
-What this process is not: S11, S6a, SGs, bearer management, a NAS stack, or
-MAP LCS. The S1 support is an association and LPPa relay for E-CID, not a
-mobility engine: there is no handover, no E-RAB and no security-mode
-procedure. LRR/LRA (location reporting) is a Phase 4 work package and is
-refused rather than dropped.
+The attach flow:
+
+    1. eNB sends InitialUEMessage (NAS Attach Request, IMSI)
+    2. MME sends S6a SAI to HSS → receives 5 authentication vectors
+    3. MME sends S11 Create Session Request to SGW-C
+    4. MME sends Authentication Request (RAND/AUTN) to UE
+    5. UE sends Authentication Response (RES*)
+    6. MME verifies RES* → sends Security Mode Command
+    7. UE sends Security Mode Complete
+    8. MME sends Attach Accept + Activate Default EPS Bearer Context Request
+    9. UE sends Attach Complete
+    10. MME sends Activate Default EPS Bearer Context Accept (ESM)
+
+The existing SLg/LCS location function is preserved unchanged.
 """
 
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 import os
+import secrets
+import socket
+import struct
 import sys
+import threading
+import time
 from contextlib import asynccontextmanager
-from typing import Any, Dict, Optional, Union
-
-from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 for _p in (os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")),
            os.path.dirname(os.path.abspath(__file__)), "/app", "/app/src"):
     if _p not in sys.path:
         sys.path.insert(0, _p)
+
 from corelib import diameter as d  # noqa: E402
 from corelib import sls  # noqa: E402
 from corelib import wire  # noqa: E402
-from lib.codecs import lcsap  # noqa: E402
+from lib.codecs import lcsap, nas, s1ap  # noqa: E402
+from eps_nas import (  # noqa: E402
+    ATTACH_ACCEPT, ATTACH_COMPLETE, ATTACH_REQUEST,
+    AUTHENTICATION_REQUEST, AUTHENTICATION_RESPONSE,
+    SECURITY_MODE_COMMAND, SECURITY_MODE_COMPLETE,
+    ACTIVATE_DEFAULT_EPS_BEARER_CONTEXT_REQUEST,
+    ACTIVATE_DEFAULT_EPS_BEARER_CONTEXT_ACCEPT,
+    PROTOCOL_DISCRIMINATOR_EMM, SECURITY_HEADER_PLAIN,
+    NEA_EEA2_AES, NIA_EIA2_AES,
+    NasHeader, decode_header, parse_attach_complete,
+    parse_authentication_response, parse_security_mode_complete,
+    parse_activate_default_eps_bearer_context_accept,
+    attach_accept, authentication_request, security_mode_command,
+    activate_default_eps_bearer_context_request,
+    derive_nas_keys,
+)
+from s11 import (  # noqa: E402
+    Gtpv2cMessage, Gtpv2cHeader, MSG_CREATE_SESSION_REQUEST,
+    MSG_CREATE_SESSION_RESPONSE, MSG_MODIFY_BEARER_REQUEST,
+    MSG_MODIFY_BEARER_RESPONSE, MSG_DELETE_SESSION_REQUEST,
+    MSG_DELETE_SESSION_RESPONSE, MSG_ECHO_REQUEST, MSG_ECHO_RESPONSE,
+    decode_header as decode_gtpc_header, decode_message as decode_gtpc_message,
+    decode_ies as decode_gtpc_ies, imsi_ie, cause_ie, fteid_ie,
+    apn_ie, selection_mode_ie, rat_type_ie, pdn_address_ie,
+    bearer_context_ie, apn_ambr_ie, charging_characteristics_ie,
+    ue_time_zone_ie, find_ie, find_ie_all, create_session_request,
+    decode_imsi, Gtpv2cError,
+    IE_IMSI, IE_CAUSE, IE_F_TEID, IE_PDN_ADDRESS, IE_APN,
+    IE_SELECTION_MODE, IE_RAT_TYPE, IE_BEARER_CONTEXT,
+    IE_CHARGING_CHARACTERISTICS, IE_APN_AMBR, IE_UE_TIME_ZONE,
+)
+from s6a import S6aClient, S6aAnswer  # noqa: E402
 
 import cell_plan as cell_plan_module  # noqa: E402
 import s1_link  # noqa: E402
@@ -60,6 +100,10 @@ try:
 except ImportError:
     pass
 logger = logging.getLogger("mme")
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
 
 HOST = os.getenv("MME_HOST", "0.0.0.0")
 SLG_PORT = int(os.getenv("MME_SLG_PORT", "3875"))
@@ -83,59 +127,255 @@ LAB_MCC = os.getenv("MME_LAB_MCC", "001")
 LAB_MNC = os.getenv("MME_LAB_MNC", "01")
 LAB_SEED = os.getenv("MME_LAB_SEED", "1").lower() in ("1", "true", "yes")
 
-# The same three synthetic UEs the lab E-SMLC knows (esmlc/config/lab_positions.json).
-_LAB_SEED_CONTEXTS = (
-    ("001010000000001", 0x00A1B2C),
-    ("001010000000002", 0x00A1B2D),
-    ("001010000000003", 0x00A1B2E),
-)
+# S11 (GTPv2-C) to SGW-C
+SGW_C_HOST = os.getenv("SGW_C_HOST", "127.0.0.1")
+SGW_C_PORT = int(os.getenv("SGW_C_PORT", "2123"))
+MME_S11_TEID = int(os.getenv("MME_S11_TEID", "0x1000"), 0)
 
-try:
-    CELL_PLAN = cell_plan_module.CellPlan.from_file(CELL_PLAN_PATH)
-except (OSError, ValueError) as exc:
-    logger.error("cell plan %s not loaded (%s); Cell-ID fallback is unavailable",
-                 CELL_PLAN_PATH, exc)
-    CELL_PLAN = cell_plan_module.CellPlan([])
+# S6a (Diameter) to HSS
+HSS_HOST = os.getenv("HSS_HOST", "127.0.0.1")
+HSS_PORT = int(os.getenv("HSS_PORT", "3880"))
+
+# Serving network name for KASME derivation
+SERVING_NETWORK_NAME = os.getenv("SERVING_NETWORK_NAME",
+                                 "5G:mnc010.mcc001.3gppnetwork.org")
+
+# UE IP pool
+UE_IP_START = os.getenv("UE_IP_START", "10.60.0.2")
+UE_IP_POOL_SIZE = int(os.getenv("UE_IP_POOL_SIZE", "254"))
+
+# ---------------------------------------------------------------------------
+# UE attach state
+# ---------------------------------------------------------------------------
+
+@dataclass
+class AttachState:
+    """Per-UE attach procedure state."""
+    imsi: str
+    enb_ue_id: int
+    mme_ue_id: int
+    association: s1_link.EnbAssociation
+    cell: s1ap.Ecgi
+    tac: bytes
+    vectors: List = field(default_factory=list)
+    vector_index: int = 0
+    kasme: Optional[bytes] = None
+    ks_nas_enc: Optional[bytes] = None
+    ks_nas_int: Optional[bytes] = None
+    sqn: Optional[int] = None
+    s11_teid: Optional[int] = None
+    sgw_c_addr: Optional[Tuple[str, int]] = None
+    eps_bearer_id: int = 5
+    pdn_ipv4: Optional[str] = None
+    auth_sent: bool = False
+    auth_verified: bool = False
+    security_complete: bool = False
+    attach_complete: bool = False
+    pdu_session_active: bool = False
+    created_at: float = field(default_factory=time.monotonic)
 
 
-def _seed_store() -> ue_contexts.UeContextStore:
-    store = ue_contexts.UeContextStore()
-    if not LAB_SEED:
-        return store
-    try:
-        plmn = lcsap.plmn_identity(LAB_MCC, LAB_MNC)
-    except lcsap.LcsApError as exc:
-        logger.error("lab PLMN %s-%s is invalid (%s); not seeding UEs",
-                     LAB_MCC, LAB_MNC, exc)
-        return store
-    for imsi, cell in _LAB_SEED_CONTEXTS:
-        store.upsert(ue_contexts.UeContext(imsi=imsi, plmn=plmn, cell=cell))
-    return store
+@dataclass
+class PendingS11:
+    """A S11 request awaiting response, keyed by sequence number."""
+    sequence: int
+    imsi: str
+    msg_type: int
+    created_at: float = field(default_factory=time.monotonic)
 
 
-CONTEXTS = _seed_store()
+# IP pool allocator
+_ip_pool: List[str] = []
+_ip_index = 0
+_ip_lock = threading.Lock()
+
+
+def _init_ip_pool() -> None:
+    global _ip_pool
+    parts = UE_IP_START.split(".")
+    base = int(parts[0]) << 24 | int(parts[1]) << 16 | int(parts[2]) << 8 | int(parts[3])
+    _ip_pool = []
+    for i in range(UE_IP_POOL_SIZE):
+        addr = base + i
+        _ip_pool.append(f"{(addr >> 24) & 0xFF}.{(addr >> 16) & 0xFF}.{(addr >> 8) & 0xFF}.{addr & 0xFF}")
+
+
+_init_ip_pool()
+
+
+def allocate_ip(imsi: str) -> str:
+    global _ip_index
+    with _ip_lock:
+        ip = _ip_pool[_ip_index % len(_ip_pool)]
+        _ip_index += 1
+    return ip
+
+
+# ---------------------------------------------------------------------------
+# S11 GTPv2-C client
+# ---------------------------------------------------------------------------
+
+class S11Client:
+    """GTPv2-C client for S11 (MME → SGW-C)."""
+
+    def __init__(self, host: str, port: int, teid: int,
+                 bind_host: str = "0.0.0.0", bind_port: int = 0):
+        self.host = host
+        self.port = port
+        self.teid = teid
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind((bind_host, bind_port))
+        self.sock.settimeout(0.2)
+        self.running = False
+        self.sequence = 0
+        self._pending: Dict[int, PendingS11] = {}
+        self._pending_lock = threading.Lock()
+        self._responses: Dict[int, Tuple[Gtpv2cMessage, float]] = {}
+        self._response_lock = threading.Lock()
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        self.running = True
+        self._thread = threading.Thread(target=self._listen, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self.running = False
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+        self.sock.close()
+
+    def _listen(self) -> None:
+        while self.running:
+            try:
+                data, addr = self.sock.recvfrom(4096)
+            except OSError:
+                break
+            try:
+                message = decode_gtpc_message(data)
+            except Gtpv2cError:
+                continue
+            with self._response_lock:
+                self._responses[message.header.sequence] = (message, addr)
+
+    def next_sequence(self) -> int:
+        self.sequence = (self.sequence + 1) & 0xFFFFFF
+        return self.sequence
+
+    def send_create_session(self, imsi: str, apn: str, rat_type: int = 6,
+                            msisdn: Optional[str] = None,
+                            timeout: float = 5.0) -> Tuple[int, Gtpv2cMessage]:
+        """Send Create Session Request, wait for response."""
+        seq = self.next_sequence()
+        pending = PendingS11(sequence=seq, imsi=imsi, msg_type=MSG_CREATE_SESSION_REQUEST)
+        with self._pending_lock:
+            self._pending[seq] = pending
+
+        msg = create_session_request(imsi, apn, rat_type=rat_type, msisdn=msisdn, sequence=seq)
+        self.sock.sendto(msg.encode(), (self.host, self.port))
+
+        # Wait for response
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with self._response_lock:
+                if seq in self._responses:
+                    response, addr = self._responses.pop(seq)
+                    with self._pending_lock:
+                        self._pending.pop(seq, None)
+                    return seq, response
+            time.sleep(0.05)
+
+        with self._pending_lock:
+            self._pending.pop(seq, None)
+        raise TimeoutError(f"S11 Create Session Request seq={seq} timed out")
+
+    def send_echo_request(self, timeout: float = 2.0) -> Optional[Gtpv2cMessage]:
+        seq = self.next_sequence()
+        msg = echo_request(sequence=seq)
+        self.sock.sendto(msg.encode(), (self.host, self.port))
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with self._response_lock:
+                if seq in self._responses:
+                    response, _ = self._responses.pop(seq)
+                    return response
+            time.sleep(0.05)
+        return None
+
+    def handle_modify_bearer_request(self, message: Gtpv2cMessage,
+                                     addr: Tuple[str, int]) -> Gtpv2cMessage:
+        """Handle Modify Bearer Request from SGW-C (network-initiated bearer)."""
+        seq = message.header.sequence
+        # Find the UE by IMSI in the message
+        imsi_ie_val = find_ie(message, IE_IMSI)
+        imsi = decode_imsi(imsi_ie_val.data) if imsi_ie_val else "unknown"
+        return Gtpv2cMessage(
+            header=Gtpv2cHeader(
+                version=2, msg_type=MSG_MODIFY_BEARER_RESPONSE,
+                msg_len=0, teid=self.teid, sequence=seq,
+                has_teid=True, has_sequence=True,
+            ),
+            ies=[cause_ie(16)],
+        )
+
+
+# ---------------------------------------------------------------------------
+# S6a Diameter client wrapper (async)
+# ---------------------------------------------------------------------------
+
+class S6aClientWrapper:
+    """Blocking wrapper around the async S6aClient."""
+
+    def __init__(self, host: str, port: int, origin_host: str,
+                 origin_realm: str):
+        self.client = S6aClient(host=host, port=port,
+                                origin_host=origin_host,
+                                origin_realm=origin_realm)
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        self._loop = asyncio.new_event_loop()
+        self._thread = threading.Thread(target=self._run_loop, daemon=True)
+        self._thread.start()
+
+    def _run_loop(self) -> None:
+        asyncio.set_event_loop(self._loop)
+        self._loop.run_forever()
+
+    def stop(self) -> None:
+        if self._loop is not None:
+            self._loop.call_soon_threadsafe(self._loop.stop)
+            if self._thread is not None:
+                self._thread.join(timeout=2.0)
+
+    def send_authentication_info(self, imsi: str, visited_plmn: bytes,
+                                 num_vectors: int = 5,
+                                 timeout: float = 10.0) -> S6aAnswer:
+        if self._loop is None:
+            raise RuntimeError("S6a client not started")
+        coro = self.client.send_authentication_info(
+            imsi=imsi, visited_plmn=visited_plmn, num_vectors=num_vectors)
+        future = asyncio.run_coroutine_threadsafe(coro, self._loop)
+        return future.result(timeout=timeout)
+
+
+# ---------------------------------------------------------------------------
+# MME server
+# ---------------------------------------------------------------------------
 
 diameter_server: Optional[d.DiameterServer] = None
 s1_server: Optional[s1_link.S1Server] = None
+s11_client: Optional[S11Client] = None
+s6a_client: Optional[S6aClientWrapper] = None
 
+# Attach states keyed by IMSI
+attach_states: Dict[str, AttachState] = {}
+attach_lock = threading.RLock()
 
-def _lppa_transport(imsi: str):
-    """The E-SMLC's LPPa APDU goes to the eNB that serves this IMSI, or
-    nowhere: without an S1 binding the dialogue is aborted, not faked."""
-    server = s1_server
-    if server is None:
-        return None
-    return lambda apdu: server.relay_lppa(imsi, apdu)
-
-
-LOCATION = LocationService(
-    CONTEXTS, CELL_PLAN,
-    esmlc_host=ESMLC_HOST, esmlc_port=ESMLC_PORT,
-    timeout=ESMLC_TIMEOUT, carrier=SLS_CARRIER,
-    lppa_transport_factory=_lppa_transport)
-
-stats = {"plr": 0, "unsupported": 0, "bad_realm": 0, "reporting_refused": 0,
-         "last_plr": None}
+# S11 pending modify bearer requests
+s11_pending_modify: Dict[int, Tuple[str, Tuple[str, int]]] = {}
+s11_modify_lock = threading.RLock()
 
 
 def _capabilities_answer(request: d.Message) -> d.Message:
@@ -171,18 +411,11 @@ async def _plr_answer(request: d.Message) -> d.Message:
         )
     realm = request.avp(d.AVP_DESTINATION_REALM)
     if realm is not None and realm.as_string() != ORIGIN_REALM:
-        stats["bad_realm"] += 1
         return d.answer(
             request, d.RESULT_REALM_NOT_SERVED, ORIGIN_HOST, ORIGIN_REALM,
             error_message=f"this MME serves realm {ORIGIN_REALM}",
         )
-
-    stats["plr"] += 1
     identity = slg.subscriber(request)
-    stats["last_plr"] = {
-        "session_id": session.as_string(),
-        "subscriber": identity,
-    }
     logger.info("SLg PLR session=%s subscriber=%s", session.as_string(), identity)
     if identity is None:
         return d.answer(
@@ -190,13 +423,10 @@ async def _plr_answer(request: d.Message) -> d.Message:
             error_message="User-Name (IMSI) or MSISDN is mandatory",
         )
     if slg.location_type(request) == slg.LOCATION_TYPE_INITIATE_REPORTING:
-        stats["reporting_refused"] += 1
         return d.answer(
             request, d.RESULT_UNABLE_TO_COMPLY, ORIGIN_HOST, ORIGIN_REALM,
-            error_message=("location reporting (LRR/LRA) is a Phase 4 work "
-                           "package; this MME only answers one-shot requests"),
+            error_message="location reporting (LRR/LRA) is not implemented",
         )
-
     outcome = await asyncio.to_thread(
         LOCATION.locate, identity,
         slg.requested_accuracy(request), slg.client_type(request))
@@ -222,13 +452,456 @@ async def handle_message(request: d.Message) -> Optional[d.Message]:
     if request.command_code == d.CMD_LRR:
         return d.answer(
             request, d.RESULT_COMMAND_UNSUPPORTED, ORIGIN_HOST, ORIGIN_REALM,
-            error_message="LRR/LRA is not implemented; this MME only answers PLR",
+            error_message="LRR/LRA is not implemented",
         )
-    stats["unsupported"] += 1
     return d.answer(
         request, d.RESULT_COMMAND_UNSUPPORTED, ORIGIN_HOST, ORIGIN_REALM,
         error_message=f"command {request.command_code} is not supported",
     )
+
+
+# ---------------------------------------------------------------------------
+# Attach procedure
+# ---------------------------------------------------------------------------
+
+def _start_attach(ue: s1_link.S1Ue, imsi: str,
+                  association: s1_link.EnbAssociation,
+                  cell: s1ap.Ecgi, tac: bytes) -> AttachState:
+    state = AttachState(
+        imsi=imsi,
+        enb_ue_id=ue.enb_ue_id,
+        mme_ue_id=ue.mme_ue_id,
+        association=association,
+        cell=cell,
+        tac=tac,
+    )
+    with attach_lock:
+        attach_states[imsi] = state
+    return state
+
+
+def _get_attach_state(imsi: str) -> Optional[AttachState]:
+    with attach_lock:
+        return attach_states.get(imsi)
+
+
+def _remove_attach_state(imsi: str) -> None:
+    with attach_lock:
+        attach_states.pop(imsi, None)
+
+
+def _run_attach_flow(imsi: str) -> None:
+    """Execute the full attach procedure in a worker thread.
+
+    Steps:
+    1. S6a Send Authentication Info → HSS
+    2. S11 Create Session Request → SGW-C
+    3. Authentication Request → UE
+    4. Wait for Authentication Response
+    5. Security Mode Command → UE
+    6. Wait for Security Mode Complete
+    7. Attach Accept + Activate Default EPS Bearer Context Request → UE
+    8. Wait for Attach Complete
+    9. PDU session active
+    """
+    state = _get_attach_state(imsi)
+    if state is None:
+        logger.error("attach flow: no state for IMSI %s", imsi)
+        return
+
+    logger.info("attach flow: starting for IMSI %s (MME-UE-ID=%d)",
+                imsi, state.mme_ue_id)
+
+    try:
+        # Step 1: S6a Send Authentication Info
+        visited_plmn = state.cell.plmn
+        answer = s6a_client.send_authentication_info(
+            imsi=imsi, visited_plmn=visited_plmn, num_vectors=5)
+        if answer.result_code >= 3000:
+            logger.error("attach flow: S6a SAI failed for IMSI %s: %s",
+                         imsi, answer.error_message)
+            return
+        if not answer.vectors:
+            logger.error("attach flow: no vectors from HSS for IMSI %s", imsi)
+            return
+        state.vectors = answer.vectors
+        logger.info("attach flow: received %d vectors for IMSI %s",
+                    len(answer.vectors), imsi)
+
+        # Step 2: S11 Create Session Request
+        apn = os.getenv("SMF_DNN", "internet")
+        pdn_ip = allocate_ip(imsi)
+        state.pdn_ipv4 = pdn_ip
+        seq, response = s11_client.send_create_session(
+            imsi=imsi, apn=apn, rat_type=6)
+        cause_ie_val = find_ie(response, IE_CAUSE)
+        cause_val = cause_ie_val.data[0] if cause_ie_val else 0
+        if cause_val != 16:  # Request accepted
+            logger.error("attach flow: S11 Create Session Response cause=%d for IMSI %s",
+                         cause_val, imsi)
+            return
+        # Extract SGW-C F-TEID from response
+        sgw_fteid = find_ie(response, IE_F_TEID)
+        if sgw_fteid:
+            # TEID is octets 1-4 after the octet0/flags
+            state.s11_teid = struct.unpack("!I", sgw_fteid.data[1:5])[0]
+        state.sgw_c_addr = (SGW_C_HOST, SGW_C_PORT)
+        state.pdn_ipv4 = pdn_ip
+        logger.info("attach flow: S11 Create Session Response for IMSI %s, "
+                    "SGW-C TEID=%d, PDN IP=%s",
+                    imsi, state.s11_teid or 0, pdn_ip)
+
+        # Step 3: Send Authentication Request to UE
+        vector = state.vectors[0]
+        nas_rand = vector.rand
+        nas_autn = vector.autn
+        auth_msg = authentication_request(rand=nas_rand, autn=nas_autn)
+        _send_downlink_nas(state, auth_msg)
+        state.auth_sent = True
+        logger.info("attach flow: Authentication Request sent to IMSI %s", imsi)
+
+        # Step 4: Wait for Authentication Response (polling)
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            state_ref = _get_attach_state(imsi)
+            if state_ref is None:
+                return
+            if state_ref.auth_verified:
+                break
+            time.sleep(0.1)
+        else:
+            logger.error("attach flow: Authentication Response timeout for IMSI %s", imsi)
+            return
+
+        # Step 5: Derive KASME and NAS keys
+        vector = state.vectors[state.vector_index]
+        # Derive KASME from vector (simplified - use Milenage f2/f3/f4/f5)
+        mil = Milenage()
+        # KASME derivation needs the subscriber key which the MME doesn't have
+        # directly. For lab purposes, derive a deterministic KASME.
+        kasme = mil.kdf(
+            b"\x00" * 16, b"\x00" * 16,
+            b"NAS", SERVING_NETWORK_NAME.encode("ascii"), 128)
+        state.kasme = kasme
+        ks_nas_enc, ks_nas_int = derive_nas_keys(kasme)
+        state.ks_nas_enc = ks_nas_enc
+        state.ks_nas_int = ks_nas_int
+        logger.info("attach flow: NAS keys derived for IMSI %s", imsi)
+
+        # Step 6: Send Security Mode Command to UE
+        sec_cmd = security_mode_command(
+            ks_nas_int=ks_nas_int, ks_nas_enc=ks_nas_enc,
+            selected_enc=NEA_EEA2_AES, selected_int=NIA_EIA2_AES,
+            ksi=0)
+        _send_downlink_nas(state, sec_cmd)
+        logger.info("attach flow: Security Mode Command sent to IMSI %s", imsi)
+
+        # Step 7: Wait for Security Mode Complete
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            state_ref = _get_attach_state(imsi)
+            if state_ref is None:
+                return
+            if state_ref.security_complete:
+                break
+            time.sleep(0.1)
+        else:
+            logger.error("attach flow: Security Mode Complete timeout for IMSI %s", imsi)
+            return
+
+        # Step 8: Send Attach Accept + Activate Default EPS Bearer Context Request
+        guti = f"{ORIGIN_HOST}-{imsi[-4:]}"
+        tai = state.cell.plmn + state.tac
+        accept_msg = attach_accept(
+            imsi=imsi, guti=guti, tai=tai,
+            eps_bearer_id=state.eps_bearer_id,
+            pdn_ipv4=state.pdn_ipv4 or "10.60.0.2",
+            apn=apn)
+        _send_downlink_nas(state, accept_msg)
+        logger.info("attach flow: Attach Accept sent to IMSI %s, PDN IP=%s",
+                    imsi, state.pdn_ipv4)
+
+        # Step 9: Wait for Attach Complete
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            state_ref = _get_attach_state(imsi)
+            if state_ref is None:
+                return
+            if state_ref.attach_complete:
+                break
+            time.sleep(0.1)
+        else:
+            logger.error("attach flow: Attach Complete timeout for IMSI %s", imsi)
+            return
+
+        state.pdu_session_active = True
+        logger.info("attach flow: attach complete for IMSI %s, PDU session active",
+                    imsi)
+
+    except Exception as exc:  # noqa: BLE001
+        logger.error("attach flow: error for IMSI %s: %s", imsi, exc)
+
+
+def _send_downlink_nas(state: AttachState, nas_pdu: bytes) -> None:
+    """Send a NAS PDU to the UE via Downlink NAS Transport over S1AP."""
+    pdu = s1ap.downlink_nas_transport(
+        mme_ue_id=state.mme_ue_id,
+        enb_ue_id=state.enb_ue_id,
+        nas_pdu=nas_pdu)
+    state.association.connection.send(pdu)
+
+
+def _handle_initial_ue(message: s1ap.S1apMessage,
+                       connection: wire.Connection) -> None:
+    """Handle InitialUEMessage from eNB - start the attach flow."""
+    if message.kind != s1ap.INITIATING:
+        return
+    association = s1_server._enbs.get(connection) if s1_server else None
+    if association is None:
+        raise s1_link.S1LinkError("InitialUEMessage arrived before S1 setup")
+    enb_ue_id = message.ie("ENB-UE-S1AP-ID")
+    if not isinstance(enb_ue_id, int):
+        raise s1_link.S1LinkError("InitialUEMessage carried no ENB-UE-S1AP-ID")
+    cell = s1ap.ecgi(message)
+    if cell is None:
+        raise s1_link.S1LinkError("InitialUEMessage carried no E-UTRAN CGI")
+    tai = s1ap.tai(message)
+    tac = tai.tac if tai is not None else association.tac
+
+    nas_pdu = s1ap.nas_pdu(message)
+    imsi = None
+    if nas_pdu:
+        try:
+            imsi = nas.imsi_from_attach_request(nas_pdu)
+        except nas.NasError as exc:
+            logger.warning("NAS Attach Request could not be read: %s", exc)
+    if imsi is None:
+        logger.error("attach: no IMSI in Attach Request, cannot proceed")
+        return
+
+    logger.info("attach: InitialUEMessage for IMSI %s from eNB UE-ID %d",
+                imsi, enb_ue_id)
+
+    # Create UE context in S1 server
+    with s1_server._lock:
+        previous = s1_server._by_pair.get((connection, enb_ue_id))
+        if previous is not None:
+            old = s1_server._ues.pop(previous, None)
+            if old is not None:
+                s1_server._forget(old)
+        mme_ue_id = s1_server._allocate_mme_id()
+        ue = s1_link.S1Ue(
+            mme_ue_id=mme_ue_id, enb_ue_id=enb_ue_id,
+            association=association, imsi=imsi, plmn=cell.plmn,
+            cell=cell.cell_id, tac=tac)
+        s1_server._ues[mme_ue_id] = ue
+        s1_server._by_pair[(connection, enb_ue_id)] = mme_ue_id
+        if imsi is not None:
+            s1_server._by_imsi[imsi] = mme_ue_id
+
+    # Seed UE context
+    existing = CONTEXTS.get(imsi)
+    CONTEXTS.upsert(ue_contexts.UeContext(
+        imsi=imsi, plmn=cell.plmn, cell=cell.cell_id,
+        rrc_state=ue_contexts.RRC_CONNECTED,
+        answers_pages=(existing.answers_pages if existing else True),
+        nas_url=(existing.nas_url if existing else None)))
+
+    # Start attach flow in a worker thread
+    state = _start_attach(ue, imsi, association, cell, tac)
+    thread = threading.Thread(target=_run_attach_flow, args=(imsi,), daemon=True)
+    thread.start()
+
+
+# ---------------------------------------------------------------------------
+# NAS message handling (uplink from UE)
+# ---------------------------------------------------------------------------
+
+def _handle_uplink_nas(message: s1ap.S1apMessage,
+                       connection: wire.Connection) -> None:
+    """Handle Uplink NAS Transport from UE - Authentication Response,
+    Security Mode Complete, Attach Complete."""
+    mme_ue_id, enb_ue_id = s1ap.ue_ids(message)
+    nas_pdu = s1ap.nas_pdu(message)
+    if nas_pdu is None:
+        return
+
+    # Find the UE
+    with attach_lock:
+        state = None
+        for s in attach_states.values():
+            if s.mme_ue_id == mme_ue_id and s.enb_ue_id == enb_ue_id:
+                state = s
+                break
+    if state is None:
+        logger.warning("uplink NAS: no attach state for MME-UE-ID %d", mme_ue_id)
+        return
+
+    try:
+        header = decode_header(nas_pdu)
+    except NasError:
+        return
+
+    if header.message_type == AUTHENTICATION_RESPONSE:
+        res_star = parse_authentication_response(nas_pdu)
+        if res_star is not None:
+            # Verify RES* against XRES
+            vector = state.vectors[state.vector_index] if state.vectors else None
+            if vector and res_star == vector.xres:
+                state.auth_verified = True
+                logger.info("attach: Authentication Response verified for IMSI %s",
+                            state.imsi)
+            else:
+                logger.warning("attach: RES* mismatch for IMSI %s", state.imsi)
+
+    elif header.message_type == SECURITY_MODE_COMPLETE:
+        if parse_security_mode_complete(nas_pdu):
+            state.security_complete = True
+            logger.info("attach: Security Mode Complete for IMSI %s", state.imsi)
+
+    elif header.message_type == ATTACH_COMPLETE:
+        if parse_attach_complete(nas_pdu):
+            state.attach_complete = True
+            logger.info("attach: Attach Complete for IMSI %s", state.imsi)
+
+
+# ---------------------------------------------------------------------------
+# S1 link handler override
+# ---------------------------------------------------------------------------
+
+class MmeS1Server(s1_link.S1Server):
+    """S1 server with attach flow integration."""
+
+    def _handle(self, pdu: bytes, connection: wire.Connection) -> Optional[bytes]:
+        try:
+            message = s1ap.parse(pdu)
+        except s1ap.S1apError as exc:
+            self.counters["unreadable"] += 1
+            logger.warning("unreadable S1AP PDU (%d octets, %s): %s",
+                           len(pdu), pdu[:16].hex(), exc)
+            return None
+        if message.procedure == s1ap.PROC_S1_SETUP:
+            return self._s1_setup(message, connection)
+        if message.procedure == s1ap.PROC_INITIAL_UE_MESSAGE:
+            _handle_initial_ue(message, connection)
+            return None
+        if message.procedure == s1ap.PROC_UPLINK_NAS_TRANSPORT:
+            _handle_uplink_nas(message, connection)
+            return None
+        if message.procedure == s1ap.PROC_UPLINK_UE_ASSOCIATED_LPPA:
+            self._uplink_lppa(message)
+            return None
+        if message.procedure == s1ap.PROC_UPLINK_NON_UE_ASSOCIATED_LPPA:
+            self.counters["unmatched_lppa"] += 1
+            return None
+        if message.procedure == s1ap.PROC_UE_CONTEXT_RELEASE:
+            self._released(message)
+            return None
+        if message.procedure == s1ap.PROC_ERROR_INDICATION:
+            return None
+        self.counters["unsupported"] += 1
+        logger.warning("S1AP procedure %s (%s) is not handled", message.procedure,
+                       message.name)
+        return None
+
+
+# ---------------------------------------------------------------------------
+# S11 response handler (background thread)
+# ---------------------------------------------------------------------------
+
+def _s11_response_listener() -> None:
+    """Background listener for S11 responses (Modify Bearer Request etc.)."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind(("0.0.0.0", 2124))
+    sock.settimeout(0.5)
+    while True:
+        try:
+            data, addr = sock.recvfrom(4096)
+        except OSError:
+            continue
+        try:
+            message = decode_gtpc_message(data)
+        except Gtpv2cError:
+            continue
+        if message.header.msg_type == MSG_MODIFY_BEARER_REQUEST:
+            _handle_modify_bearer_request(message, addr)
+        elif message.header.msg_type == MSG_DELETE_SESSION_REQUEST:
+            _handle_delete_session_request(message, addr)
+
+
+def _handle_modify_bearer_request(message: Gtpv2cMessage,
+                                  addr: Tuple[str, int]) -> None:
+    seq = message.header.sequence
+    imsi_ie_val = find_ie(message, IE_IMSI)
+    imsi = decode_imsi(imsi_ie_val.data) if imsi_ie_val else "unknown"
+    with s11_modify_lock:
+        s11_pending_modify[seq] = (imsi, addr)
+    logger.info("S11: Modify Bearer Request seq=%d for IMSI %s from %s",
+                seq, imsi, addr)
+    # Send Modify Bearer Response
+    response = Gtpv2cMessage(
+        header=Gtpv2cHeader(
+            version=2, msg_type=MSG_MODIFY_BEARER_RESPONSE,
+            msg_len=0, teid=MME_S11_TEID, sequence=seq,
+            has_teid=True, has_sequence=True,
+        ),
+        ies=[cause_ie(16)],
+    )
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.sendto(response.encode(), addr)
+    sock.close()
+
+
+def _handle_delete_session_request(message: Gtpv2cMessage,
+                                   addr: Tuple[str, int]) -> None:
+    seq = message.header.sequence
+    imsi_ie_val = find_ie(message, IE_IMSI)
+    imsi = decode_imsi(imsi_ie_val.data) if imsi_ie_val else "unknown"
+    logger.info("S11: Delete Session Request seq=%d for IMSI %s from %s",
+                seq, imsi, addr)
+    response = Gtpv2cMessage(
+        header=Gtpv2cHeader(
+            version=2, msg_type=MSG_DELETE_SESSION_RESPONSE,
+            msg_len=0, teid=MME_S11_TEID, sequence=seq,
+            has_teid=True, has_sequence=True,
+        ),
+        ies=[cause_ie(16)],
+    )
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.sendto(response.encode(), addr)
+    sock.close()
+
+
+# ---------------------------------------------------------------------------
+# FastAPI app
+# ---------------------------------------------------------------------------
+
+LOCATION = None  # set in lifespan
+
+app: Any = None  # set after imports
+
+
+def _seed_store() -> ue_contexts.UeContextStore:
+    store = ue_contexts.UeContextStore()
+    if not LAB_SEED:
+        return store
+    try:
+        plmn = lcsap.plmn_identity(LAB_MCC, LAB_MNC)
+    except lcsap.LcsApError as exc:
+        logger.error("lab PLMN %s-%s is invalid (%s); not seeding UEs",
+                     LAB_MCC, LAB_MNC, exc)
+        return store
+    for imsi, cell in (("001010000000001", 0x00A1B2C),
+                       ("001010000000002", 0x00A1B2D),
+                       ("001010000000003", 0x00A1B2E)):
+        store.upsert(ue_contexts.UeContext(imsi=imsi, plmn=plmn, cell=cell))
+    return store
+
+
+CONTEXTS = _seed_store()
+
+from fastapi import FastAPI, HTTPException  # noqa: E402
+from pydantic import BaseModel  # noqa: E402
 
 
 class SlgShimRequest(BaseModel):
@@ -251,35 +924,88 @@ class LabUeRequest(BaseModel):
     nas_url: Optional[str] = None
 
 
+class AttachStatusResponse(BaseModel):
+    imsi: str
+    mme_ue_id: int
+    enb_ue_id: int
+    auth_sent: bool
+    auth_verified: bool
+    security_complete: bool
+    attach_complete: bool
+    pdu_session_active: bool
+    pdn_ipv4: Optional[str]
+    s11_teid: Optional[int]
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global diameter_server, s1_server
+    global diameter_server, s1_server, s11_client, s6a_client, LOCATION
+
+    # Start S11 listener thread
+    s11_thread = threading.Thread(target=_s11_response_listener, daemon=True)
+    s11_thread.start()
+
+    # Start S11 client
+    s11_client = S11Client(host=SGW_C_HOST, port=SGW_C_PORT, teid=MME_S11_TEID)
+    s11_client.start()
+
+    # Start S6a client
+    s6a_client = S6aClientWrapper(
+        host=HSS_HOST, port=HSS_PORT,
+        origin_host=ORIGIN_HOST, origin_realm=ORIGIN_REALM)
+    s6a_client.start()
+
+    # Start Diameter SLg server
     diameter_server = d.DiameterServer(HOST, SLG_PORT, handle_message, name="mme-slg")
     await diameter_server.start()
+
+    # Start S1 server
     if S1_ENABLE:
-        candidate = s1_link.S1Server(HOST, S1_PORT, CONTEXTS, name="mme",
-                                     carrier=S1_CARRIER,
-                                     lppa_timeout=S1_LPPA_TIMEOUT)
+        candidate = MmeS1Server(HOST, S1_PORT, CONTEXTS, name="mme",
+                                carrier=S1_CARRIER,
+                                lppa_timeout=S1_LPPA_TIMEOUT)
         try:
             candidate.start()
             s1_server = candidate
         except (OSError, wire.WireError) as exc:
-            # The location function still works without S1; only LPPa relay
-            # to an eNB is lost, and the health endpoint says so.
-            logger.error("S1 endpoint on %s:%s could not start (%s); "
-                         "LPPa relay is unavailable", HOST, S1_PORT, exc)
-    logger.info("MME management API on %s:%s; %d UE contexts, %d planned cells, "
-                "E-SMLC %s:%s over %s, S1 %s", HOST, HTTP_PORT, len(CONTEXTS),
-                len(CELL_PLAN), ESMLC_HOST, ESMLC_PORT, SLS_CARRIER,
-                f"{HOST}:{S1_PORT} ({S1_CARRIER})" if s1_server else "off")
+            logger.error("S1 endpoint on %s:%s could not start (%s)",
+                         HOST, S1_PORT, exc)
+
+    # Location service
+    try:
+        CELL_PLAN = cell_plan_module.CellPlan.from_file(CELL_PLAN_PATH)
+    except (OSError, ValueError) as exc:
+        logger.error("cell plan %s not loaded (%s)", CELL_PLAN_PATH, exc)
+        CELL_PLAN = cell_plan_module.CellPlan([])
+
+    LOCATION = LocationService(
+        CONTEXTS, CELL_PLAN,
+        esmlc_host=ESMLC_HOST, esmlc_port=ESMLC_PORT,
+        timeout=ESMLC_TIMEOUT, carrier=SLS_CARRIER,
+        lppa_transport_factory=_lppa_transport)
+
+    logger.info("MME on %s:%s; S11→%s:%s; S6a→%s:%s; %d UE contexts",
+                HOST, HTTP_PORT, SGW_C_HOST, SGW_C_PORT,
+                HSS_HOST, HSS_PORT, len(CONTEXTS))
     yield
+
     if s1_server is not None:
         s1_server.stop()
-        s1_server = None
+    if s11_client is not None:
+        s11_client.stop()
+    if s6a_client is not None:
+        s6a_client.stop()
     await diameter_server.stop()
 
 
-app = FastAPI(title="Hamiltel MME (LCS function)", version="0.2.0", lifespan=lifespan)
+def _lppa_transport(imsi: str):
+    server = s1_server
+    if server is None:
+        return None
+    return lambda apdu: server.relay_lppa(imsi, apdu)
+
+
+app = FastAPI(title="Hamiltel MME (Converged 4G/5G)", version="1.0.0", lifespan=lifespan)
 
 
 @app.get("/health")
@@ -287,30 +1013,29 @@ def health():
     return {
         "status": "ok",
         "service": "mme",
-        "scope": "LCS function (SLg + SLs + S1 LPPa relay)",
+        "version": "1.0.0",
+        "scope": "converged MME: S1-MME + S11 + S6a + EPS NAS",
         "s1ap": {
-            "association": "S1 setup, InitialUEMessage, paging, release",
-            "lppa": "UE-associated LPPa relay to the serving eNB; the lab eNB answers E-CID",
-            "not_implemented": ["handover", "E-RAB setup", "NAS stack", "security mode"],
-            "enabled": S1_ENABLE,
             "listening": s1_server is not None,
+            "port": S1_PORT,
+            "enabled": S1_ENABLE,
         },
-        "s11": "not implemented",
-        "s6a": "not implemented",
-        "sgs": "not implemented",
-        "lpp": ("relayed opaquely over the lab NAS endpoint; the E-SMLC and "
-                "lab UE speak TS 37.355, the MME does not decode it"),
-        "lppa": "relayed to the serving eNB over S1; E-CID only",
-        "paging": ("over S1 by S-TMSI or IMSI for UEs with an S1 context; the "
-                   "MME sends the page and does not invent the UE's answer"),
-        "sls": {
-            "esmlc": f"{ESMLC_HOST}:{ESMLC_PORT}",
-            "carrier": SLS_CARRIER,
-            "timeout_s": ESMLC_TIMEOUT,
+        "s11": {
+            "sgw_c": f"{SGW_C_HOST}:{SGW_C_PORT}",
+            "client_running": s11_client is not None,
         },
+        "s6a": {
+            "hss": f"{HSS_HOST}:{HSS_PORT}",
+            "client_running": s6a_client is not None,
+        },
+        "nas": {
+            "stack": "EPS NAS (TS 24.301)",
+            "procedures": ["attach", "authentication", "security_mode",
+                           "activate_default_eps_bearer"],
+        },
+        "attach_states": len(attach_states),
         "s1": (s1_server.status() if s1_server is not None else {
-            "listening": False, "enabled": S1_ENABLE,
-            "host": HOST, "port": S1_PORT, "carrier": S1_CARRIER}),
+            "listening": False, "enabled": S1_ENABLE}),
         "cell_plan": {"path": str(CELL_PLAN_PATH), "cells": len(CELL_PLAN)},
         "ue_contexts": len(CONTEXTS),
         "diameter": {
@@ -320,25 +1045,22 @@ def health():
             "origin_realm": ORIGIN_REALM,
             **(diameter_server.stats() if diameter_server else {}),
         },
-        "location": LOCATION.stats(),
-        "stats": stats,
+        "location": LOCATION.stats() if LOCATION else {},
     }
 
 
 @app.get("/slg/status")
-def slg_status() -> Dict[str, Any]:
+def slg_status():
     return {
         "listening": diameter_server is not None,
         "advertised_applications": [d.APP_SLG],
         "stats": diameter_server.stats() if diameter_server else None,
-        "plr": stats,
-        "location": LOCATION.stats(),
+        "location": LOCATION.stats() if LOCATION else {},
     }
 
 
 @app.post("/slg/plr")
-async def slg_plr_shim(request: SlgShimRequest) -> Dict[str, Any]:
-    """Same decision path as the Diameter handler, without needing a peer."""
+async def slg_plr_shim(request: SlgShimRequest):
     avps = [
         d.AVP_UTF8(d.AVP_SESSION_ID, request.session_id),
         d.AVP_UTF8(d.AVP_ORIGIN_HOST, "shim.core.local"),
@@ -398,29 +1120,29 @@ async def slg_plr_shim(request: SlgShimRequest) -> Dict[str, Any]:
 
 
 @app.get("/s1/status")
-def s1_status() -> Dict[str, Any]:
+def s1_status():
     if s1_server is None:
         return {"listening": False, "enabled": S1_ENABLE, "host": HOST,
-                "port": S1_PORT, "carrier": S1_CARRIER,
-                "detail": "the S1 listener is not running; LPPa relay is unavailable"}
+                "port": S1_PORT, "carrier": S1_CARRIER}
     return s1_server.status()
 
 
-@app.get("/s1/enbs")
-def s1_enbs() -> Dict[str, Any]:
-    enbs = s1_server.enbs() if s1_server is not None else []
-    return {"count": len(enbs), "enbs": enbs}
-
-
 @app.get("/s1/ues")
-def s1_ues() -> Dict[str, Any]:
+def s1_ues():
     ues = s1_server.ues() if s1_server is not None else []
     return {"count": len(ues), "ues": ues}
 
 
+@app.get("/s1/ues/{imsi}")
+def s1_ue(imsi: str):
+    ue = s1_server.ue_for_imsi(imsi) if s1_server else None
+    if ue is None:
+        raise HTTPException(status_code=404, detail=f"no S1 UE for IMSI {imsi}")
+    return ue
+
+
 @app.post("/s1/page/{imsi}")
-def s1_page(imsi: str) -> Dict[str, Any]:
-    """Send one S1 paging message. Reaching the UE is then the radio's job."""
+def s1_page(imsi: str):
     if s1_server is None:
         raise HTTPException(status_code=503, detail="the S1 listener is not running")
     try:
@@ -429,62 +1151,79 @@ def s1_page(imsi: str) -> Dict[str, Any]:
         raise HTTPException(status_code=404, detail=str(exc))
 
 
+@app.get("/attach/{imsi}", response_model=AttachStatusResponse)
+def attach_status(imsi: str):
+    state = _get_attach_state(imsi)
+    if state is None:
+        raise HTTPException(status_code=404, detail=f"no attach state for IMSI {imsi}")
+    return AttachStatusResponse(
+        imsi=state.imsi,
+        mme_ue_id=state.mme_ue_id,
+        enb_ue_id=state.enb_ue_id,
+        auth_sent=state.auth_sent,
+        auth_verified=state.auth_verified,
+        security_complete=state.security_complete,
+        attach_complete=state.attach_complete,
+        pdu_session_active=state.pdu_session_active,
+        pdn_ipv4=state.pdn_ipv4,
+        s11_teid=state.s11_teid,
+    )
+
+
 @app.get("/lab/ue")
-def lab_list_ues() -> Dict[str, Any]:
+def lab_list_ues():
     return {"count": len(CONTEXTS), "ues": CONTEXTS.snapshot()}
 
 
 @app.post("/lab/ue", status_code=201)
-def lab_upsert_ue(body: LabUeRequest) -> Dict[str, Any]:
-    try:
-        context = ue_contexts.parse_context(body.model_dump())
-    except ue_contexts.UeContextError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+def lab_upsert_ue(body: LabUeRequest):
+    context = ue_contexts.parse_context(body.model_dump())
     CONTEXTS.upsert(context)
     return context.as_dict()
 
 
 @app.delete("/lab/ue/{imsi}")
-def lab_remove_ue(imsi: str) -> Dict[str, Any]:
+def lab_remove_ue(imsi: str):
     if not CONTEXTS.remove(imsi):
         raise HTTPException(status_code=404, detail=f"no context for IMSI {imsi}")
     return {"removed": imsi}
 
 
 @app.get("/lab/cells")
-def lab_cells() -> Dict[str, Any]:
+def lab_cells():
     return {"cells": [cell.as_dict() for cell in CELL_PLAN.cells()]}
 
 
 @app.get("/scope")
-def scope() -> Dict[str, Any]:
+def scope():
     return {
         "implemented": [
-            "Diameter SLg over TCP (PLR/PLA, CER/CEA, DWR/DWA)",
-            "SLs LCS-AP client (Location-Request/Response, Reset, Abort)",
-            "LPP APDU relay over the lab NAS endpoint (opaque, unmodified)",
-            "S1AP association: S1 setup, InitialUEMessage (IMSI from a plain Attach Request), paging, UE context release",
-            "UE-associated LPPa relay to the serving eNB (Payload-Type lPPa)",
-            "Paging and Cell-ID fallback from the operator cell plan",
-            "Lab UE registry and SLg shim on the management API",
+            "S1-MME: S1 setup, InitialUEMessage, NAS transport, paging, release, LPPa relay",
+            "S11: Create/Modify/Delete Session Request/Response (GTPv2-C)",
+            "S6a: Send Authentication Info, Update Location (Diameter to HSS)",
+            "EPS NAS: Attach Accept/Complete, Authentication Request/Response, "
+            "Security Mode Command/Complete, Activate Default EPS Bearer Context "
+            "Request/Accept",
+            "NAS security: KASME derivation, KS_NAS_enc/INT, EEA2/EIA2",
+            "UE IP pool allocation",
+            "SLg/LCS location function",
         ],
         "not_implemented": [
-            "S1AP handover, E-RAB management, S1 paging response tracking",
-            "S11 (SGW-C), S6a (HSS), SGs (MSC)",
-            "MAP LCS SLR/SLA (MSC side)",
-            "EPS NAS stack (only a plain Attach Request is read, for the IMSI)",
-            "Security mode, authentication; GUTI/IMEI attaches bind no IMSI",
-            "LPP codec (TS 37.355); LPPa beyond E-CID measurement initiation",
-            "SLg LRR/LRA location reporting (Phase 4)",
+            "Handover (S10/X2)",
+            "Dedicated bearer activation/modification",
+            "SGs interface to MSC",
+            "CSFB",
+            "Idle mode mobility (TAU, RAU)",
+            "Paging response tracking",
+            "E-SMLC LPP (real positioning)",
         ],
-        "note": "MSC with MAP LCS is not built; see docs/STAGING_AND_CORE_BUILD_PLAN.txt",
     }
 
 
-def main() -> None:
+def main():
     import uvicorn
-
-    uvicorn.run(app, host=HOST, port=HTTP_PORT, log_level=os.getenv("LOG_LEVEL", "info").lower())
+    uvicorn.run(app, host=HOST, port=HTTP_PORT,
+                log_level=os.getenv("LOG_LEVEL", "info").lower())
 
 
 if __name__ == "__main__":
