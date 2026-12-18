@@ -302,7 +302,8 @@ class S5S8CClient:
     """GTPv2-C client on S5/S8-C (SGW -> PGW-C)."""
 
     def __init__(self, host: str, port: int, teid: int,
-                 bind_host: str = "0.0.0.0", bind_port: int = 0):
+                 bind_host: str = "0.0.0.0", bind_port: int = 0,
+                 on_message=None):
         self.host = host
         self.port = port
         self.teid = teid
@@ -314,6 +315,7 @@ class S5S8CClient:
         self._thread: Optional[threading.Thread] = None
         self._responses: Dict[int, Tuple[Gtpv2cMessage, Tuple[str, int]]] = {}
         self._response_lock = threading.RLock()
+        self.on_message = on_message
 
     def start(self) -> None:
         self.running = True
@@ -341,6 +343,11 @@ class S5S8CClient:
             seq = message.header.sequence
             with self._response_lock:
                 self._responses[seq] = (message, addr)
+            if self.on_message is not None:
+                try:
+                    self.on_message(message, addr)
+                except Exception as exc:  # noqa: BLE001
+                    logger.error("SGW S5/S8-C on_message callback error: %s", exc)
 
     def next_sequence(self) -> int:
         self.sequence = (self.sequence + 1) & 0xFFFFFF
@@ -600,33 +607,6 @@ def _handle_pgw_create_session_response(
 
 
 # ---------------------------------------------------------------------------
-# S5/S8-C response listener (background)
-# ---------------------------------------------------------------------------
-
-def _s5s8_c_response_listener() -> None:
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.bind(("0.0.0.0", SGW_S5S8_C_PORT))
-    sock.settimeout(0.5)
-    while True:
-        try:
-            data, addr = sock.recvfrom(4096)
-        except OSError:
-            continue
-        try:
-            message = decode_gtpc_message(data)
-        except Gtpv2cError:
-            continue
-        if message.header.msg_type == MSG_CREATE_SESSION_RESPONSE:
-            _handle_pgw_create_session_response(message, addr)
-        elif message.header.msg_type == MSG_MODIFY_BEARER_RESPONSE:
-            logger.info("SGW: Modify Bearer Response from PGW-C (seq=%d)",
-                        message.header.sequence)
-        elif message.header.msg_type == MSG_DELETE_SESSION_RESPONSE:
-            logger.info("SGW: Delete Session Response from PGW-C (seq=%d)",
-                        message.header.sequence)
-
-
-# ---------------------------------------------------------------------------
 # FastAPI app
 # ---------------------------------------------------------------------------
 
@@ -719,16 +699,13 @@ def main():
 
 
 if __name__ == "__main__":
-    # Start background threads before the HTTP server
-    listener_thread = threading.Thread(target=_s5s8_c_response_listener, daemon=True)
-    listener_thread.start()
-
     s11_server = S11Server(host=HOST, port=SGW_S11_PORT, teid=SGW_TEID)
     s11_server.start()
 
     s5s8_c_client = S5S8CClient(
         host=PGW_C_HOST, port=PGW_C_PORT, teid=SGW_TEID,
-        bind_port=SGW_S5S8_C_PORT)
+        bind_port=SGW_S5S8_C_PORT,
+        on_message=_handle_pgw_create_session_response)
     s5s8_c_client.start()
 
     sgw_s1u_ip = os.getenv("SGW_S1U_IP", "172.30.0.2")

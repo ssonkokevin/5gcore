@@ -52,6 +52,8 @@ from corelib.milenage import Milenage, plmn_id  # noqa: E402
 # ---------------------------------------------------------------------------
 
 CMD_SAI = 318  # Send-Authentication-Info / Answer
+CMD_ISD = 319  # Insert-Subscriber-Data / Answer
+CMD_PUR = 321  # Purge-UE / Answer
 CMD_ULA = 316  # Update-Location-Answer
 CMD_ISD_ANSWER = 319
 CMD_PUR_ANSWER = 321
