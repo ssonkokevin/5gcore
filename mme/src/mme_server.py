@@ -877,6 +877,7 @@ def _handle_delete_session_request(message: Gtpv2cMessage,
 # ---------------------------------------------------------------------------
 
 LOCATION = None  # set in lifespan
+CELL_PLAN = None  # set in lifespan
 
 app: Any = None  # set after imports
 
@@ -972,6 +973,7 @@ async def lifespan(app: FastAPI):
                          HOST, S1_PORT, exc)
 
     # Location service
+    global CELL_PLAN
     try:
         CELL_PLAN = cell_plan_module.CellPlan.from_file(CELL_PLAN_PATH)
     except (OSError, ValueError) as exc:
