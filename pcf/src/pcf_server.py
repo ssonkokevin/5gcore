@@ -19,6 +19,8 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
+from gx_server import GxServer  # noqa: E402
+
 import requests
 import yaml
 
@@ -1005,6 +1007,32 @@ def main():
     host = config.get("host", "0.0.0.0")
     port = config.get("port", 7777)
     
+    # Start the Gx Diameter server in a background thread alongside the HTTP N7.
+    gx_port = int(os.getenv("GX_PORT", "3870"))
+    gx_origin_host = os.getenv("GX_ORIGIN_HOST", "pcf.core.local")
+    gx_origin_realm = os.getenv("GX_ORIGIN_REALM", "core.local")
+    gx_server = GxServer(host="0.0.0.0", port=gx_port, engine=PCFHandler.engine,
+                         origin_host=gx_origin_host, origin_realm=gx_origin_realm)
+
+    def _run_gx():
+        asyncio_run_gx(gx_server)
+
+    import asyncio as _asyncio
+
+    def asyncio_run_gx(srv: GxServer) -> None:
+        loop = _asyncio.new_event_loop()
+        _asyncio.set_event_loop(loop)
+        try:
+            loop.run_until_complete(srv.start())
+            loop.run_forever()
+        finally:
+            loop.run_until_complete(srv.stop())
+            loop.close()
+
+    gx_thread = threading.Thread(target=_run_gx, daemon=True)
+    gx_thread.start()
+    log.info("Gx server starting on port %d", gx_port)
+
     log.info("Starting PCF on %s:%s", host, port)
     log.info("PCC rules loaded: %d", len(PCFHandler.engine.pcc_rules))
     log.info("QoS profiles: %d", len(PCFHandler.engine.qos_profiles))

@@ -41,6 +41,8 @@ from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Dict, List, Optional, Tuple
 
+import asyncio
+
 for _p in (
     os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")),
     os.path.dirname(os.path.abspath(__file__)),
@@ -52,6 +54,8 @@ for _p in (
 ):
     if _p not in sys.path:
         sys.path.insert(0, _p)
+
+from corelib import diameter as d  # noqa: E402
 
 from s11 import (  # noqa: E402
     Gtpv2cMessage, Gtpv2cHeader,
@@ -95,6 +99,267 @@ PGW_TUN_NAME = os.getenv("PGW_TUN_NAME", "pgw-tun0")
 PGW_GATEWAY = os.getenv("PGW_GATEWAY", "10.60.0.1")
 HTTP_PORT = int(os.getenv("PGW_HTTP_PORT", "8077"))
 LOG_LEVEL = os.getenv("LOG_LEVEL", "info")
+
+# ---------------------------------------------------------------------------
+# Gx client configuration (PCF/PCRF Diameter peer)
+# ---------------------------------------------------------------------------
+PCF_HOST = os.getenv("PCF_HOST", "s3c-pcf")
+PCF_GX_PORT = int(os.getenv("PCF_GX_PORT", "3870"))
+PGW_GX_ORIGIN_HOST = os.getenv("PGW_GX_ORIGIN_HOST", "pgw.core.local")
+PGW_GX_ORIGIN_REALM = os.getenv("PGW_GX_ORIGIN_REALM", "core.local")
+GX_REQUEST_TIMEOUT = float(os.getenv("GX_REQUEST_TIMEOUT", "5.0"))
+
+# ---------------------------------------------------------------------------
+# Gx client Diameter encoding helpers (self-contained, RFC 6733)
+# ---------------------------------------------------------------------------
+
+def _gx_encode_avp(code: int, flags: int, vendor_id: int, data: bytes) -> bytes:
+    has_vendor = bool(vendor_id)
+    avp_len = (12 if has_vendor else 8) + len(data)
+    header = (
+        struct.pack("!I", code)
+        + struct.pack("!B", flags)
+        + avp_len.to_bytes(3, "big")
+    )
+    if has_vendor:
+        header += struct.pack("!I", vendor_id)
+    return header + data + b"\x00" * (-len(data) % 4)
+
+
+def _gx_u32(code: int, value: int, vendor: bool = True) -> bytes:
+    flags = (0x80 if vendor else 0x00) | 0x40
+    return _gx_encode_avp(code, flags, d.VENDOR_3GPP if vendor else 0,
+                          struct.pack("!I", value))
+
+
+def _gx_utf8(code: int, value: str, vendor: bool = True) -> bytes:
+    flags = (0x80 if vendor else 0x00) | 0x40
+    return _gx_encode_avp(code, flags, d.VENDOR_3GPP if vendor else 0,
+                          value.encode("utf-8"))
+
+
+def _gx_grouped(code: int, sub_avps: bytes, vendor: bool = True) -> bytes:
+    flags = (0x80 if vendor else 0x00) | 0x40
+    return _gx_encode_avp(code, flags, d.VENDOR_3GPP if vendor else 0, sub_avps)
+
+
+def _gx_plain(code: int, value: bytes, mandatory: bool = True) -> bytes:
+    flags = 0x40 if mandatory else 0x00
+    return _gx_encode_avp(code, flags, 0, value)
+
+
+# ---------------------------------------------------------------------------
+# Gx client (asyncio Diameter credit-control client, runs in its own thread)
+# ---------------------------------------------------------------------------
+
+class GxClient:
+    """Diameter Gx client: sends CCR-I/U/T to the PCF and collects CCA."""
+
+    def __init__(self, host: str, port: int,
+                 origin_host: str, origin_realm: str,
+                 timeout: float = 5.0):
+        self.host = host
+        self.port = port
+        self.origin_host = origin_host
+        self.origin_realm = origin_realm
+        self.timeout = timeout
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._thread: Optional[threading.Thread] = None
+        self._ready = asyncio.Event()
+        self._reader: Optional[asyncio.StreamReader] = None
+        self._writer: Optional[asyncio.StreamWriter] = None
+        self._pending: Dict[int, asyncio.Future] = {}
+        self._e2e_counter = 0
+        self.connected = False
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._run_loop, daemon=True)
+        self._thread.start()
+
+    def _run_loop(self) -> None:
+        self._loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(self._loop)
+        try:
+            self._loop.run_until_complete(self._connect())
+            self._ready.set()
+            self._loop.run_forever()
+        finally:
+            self._loop.close()
+
+    async def _connect(self) -> None:
+        while True:
+            try:
+                self._reader, self._writer = await asyncio.open_connection(
+                    self.host, self.port)
+                self.connected = True
+                logger.info("Gx client connected to %s:%d", self.host, self.port)
+                await self._send_cer()
+                self._loop.create_task(self._read_loop())
+                return
+            except (OSError, ConnectionRefusedError) as exc:
+                logger.warning("Gx connect failed (%s), retrying in 2s", exc)
+                await asyncio.sleep(2)
+
+    async def _send_cer(self) -> None:
+        avps: List[bytes] = [
+            _gx_u32(d.AVP_RESULT_CODE, d.RESULT_SUCCESS, vendor=False),
+            _gx_u32(d.AVP_AUTH_APPLICATION_ID, d.APP_GX, vendor=False),
+            _gx_u32(d.AVP_VENDOR_ID, d.VENDOR_3GPP, vendor=False),
+            _gx_utf8(d.AVP_ORIGIN_HOST, self.origin_host),
+            _gx_utf8(d.AVP_ORIGIN_REALM, self.origin_realm),
+        ]
+        body = b"".join(avps)
+        msg = self._build_message(d.CMD_CAPABILITIES_EXCHANGE, 0x80,
+                                  d.APP_GX, body)
+        self._writer.write(msg)
+        await self._writer.drain()
+
+    async def _read_loop(self) -> None:
+        while self.connected:
+            raw = await _read_diameter_message(self._reader)
+            if raw is None:
+                break
+            try:
+                msg = d.decode_message(raw)
+            except Exception as exc:
+                logger.warning("Gx: malformed message: %s", exc)
+                break
+            e2e = msg.end_to_end
+            fut = self._pending.pop(e2e, None)
+            if fut is not None and not fut.done():
+                fut.set_result(msg)
+
+    def _next_e2e(self) -> int:
+        self._e2e_counter = (self._e2e_counter + 1) & 0xFFFFFFFF
+        return self._e2e_counter
+
+    def _build_message(self, command_code: int, flags: int, app_id: int,
+                       body: bytes) -> bytes:
+        length = d.HEADER_LEN + len(body)
+        header = (
+            struct.pack("!B", d.VERSION)
+            + length.to_bytes(3, "big")
+            + struct.pack("!B", flags)
+            + (command_code & 0xFFFFFF).to_bytes(3, "big")
+            + struct.pack("!III", app_id, 0, 0)
+        )
+        return header + body
+
+    def send_ccr_initial(self, imsi: str, session_id: str,
+                         rat_type: str = "LTE",
+                         access_type: str = "3GPP_ACCESS") -> Optional[Dict]:
+        """Send CCR-I and block until CCA arrives (or timeout)."""
+        if self._loop is None:
+            return None
+
+        e2e = self._next_e2e()
+        fut: asyncio.Future = self._loop.create_future()
+        self._pending[e2e] = fut
+
+        avps: List[bytes] = [
+            _gx_utf8(d.AVP_SESSION_ID, session_id),
+            _gx_utf8(d.AVP_ORIGIN_HOST, self.origin_host),
+            _gx_utf8(d.AVP_ORIGIN_REALM, self.origin_realm),
+            _gx_utf8(d.AVP_DESTINATION_HOST, "pcf.core.local"),
+            _gx_utf8(d.AVP_DESTINATION_REALM, self.origin_realm),
+            _gx_u32(d.AVP_AUTH_APPLICATION_ID, d.APP_GX, vendor=False),
+            _gx_u32(d.AVP_CC_REQUEST_TYPE, 1, vendor=True),  # INITIAL
+            _gx_u32(d.AVP_CC_REQUEST_NUMBER, 0, vendor=True),
+            _gx_utf8(d.AVP_USER_NAME, imsi),
+            _gx_utf8(d.AVP_CC_SERVICE_CONTEXT_ID, "internet@3gpp.org", vendor=True),
+            _gx_u32(d.AVP_RAT_TYPE, 0 if rat_type == "LTE" else 6, vendor=True),
+        ]
+
+        body = b"".join(avps)
+        msg = self._build_message(d.CMD_CCR, 0x80, d.APP_GX, body)
+        # Patch hop-by-hop and end-to-end into the header
+        h2h = 0
+        msg = msg[:12] + struct.pack("!II", h2h, e2e) + msg[20:]
+
+        asyncio.run_coroutine_threadsafe(self._write(msg), self._loop)
+
+        try:
+            result = asyncio.run_coroutine_threadsafe(
+                self._await_cca(fut), self._loop).result(timeout=self.timeout)
+        except Exception as exc:
+            logger.error("Gx CCR-I timed out or failed: %s", exc)
+            self._pending.pop(e2e, None)
+            return None
+
+        return self._parse_cca(result)
+
+    async def _write(self, data: bytes) -> None:
+        if self._writer:
+            self._writer.write(data)
+            await self._writer.drain()
+
+    async def _await_cca(self, fut: asyncio.Future) -> Optional[d.Message]:
+        return await fut
+
+    def _parse_cca(self, msg: Optional[d.Message]) -> Optional[Dict]:
+        if msg is None:
+            return None
+        result_code = None
+        pcc_rules: List[Dict] = []
+        qos_rules: List[Dict] = []
+        event_triggers: List[str] = []
+        rating_groups: List[int] = []
+        service_ids: List[int] = []
+
+        for avp in msg.avps:
+            if avp.code == d.AVP_RESULT_CODE:
+                result_code = avp.as_uint32()
+            elif avp.code == d.AVP_PCC_RULE_INSTALL or avp.code == 1221:
+                for child in avp.as_grouped():
+                    if child.code == d.AVP_PCC_RULE_NAME:
+                        pcc_rules.append({"pcc_rule_name": child.as_string()})
+            elif avp.code == d.AVP_QOS_RULE or avp.code == 1227:
+                qos_inner: Dict[str, Any] = {}
+                for child in avp.as_grouped():
+                    if child.code == d.AVP_QOS_RULE_NAME:
+                        qos_inner["qos_rule_name"] = child.as_string()
+                    elif child.code == d.AVP_QOS_CLASS_IDENTIFIER:
+                        qos_inner["qci"] = child.as_uint32()
+                qos_rules.append(qos_inner)
+            elif avp.code == d.AVP_EVENT_TRIGGER or avp.code == 1422:
+                event_triggers.append(avp.as_string())
+            elif avp.code == d.AVP_CC_RATING_GROUP or avp.code == 432:
+                rating_groups.append(avp.as_uint32())
+            elif avp.code == d.AVP_CC_SERVICE_IDENTIFIER or avp.code == 439:
+                service_ids.append(avp.as_uint32())
+
+        return {
+            "result_code": result_code,
+            "pcc_rules": pcc_rules,
+            "qos_rules": qos_rules,
+            "event_triggers": event_triggers,
+            "rating_groups": rating_groups,
+            "service_ids": service_ids,
+        }
+
+    def stop(self) -> None:
+        if self._loop and self._writer:
+            self._writer.close()
+
+
+async def _read_diameter_message(reader: asyncio.StreamReader) -> Optional[bytes]:
+    try:
+        header = await reader.readexactly(d.HEADER_LEN)
+    except asyncio.IncompleteReadError:
+        return None
+    length = int.from_bytes(header[1:4], "big")
+    if length < d.HEADER_LEN or length > 65535:
+        raise ValueError(f"invalid message length {length}")
+    body = b""
+    remaining = length - d.HEADER_LEN
+    while remaining:
+        chunk = await reader.read(remaining)
+        if not chunk:
+            return None
+        body += chunk
+        remaining -= len(chunk)
+    return header + body
+
 
 # ---------------------------------------------------------------------------
 # Bearer context and IP allocation
@@ -153,6 +418,10 @@ class BearerCtx:
     ip: str
     pgw_teid: int          # PGW S5/S8-U TEID carried in DL GTP-U header
     sgw_s5s8_c_teid: int   # SGW S5/S8-C TEID (echoed in Create Session Response)
+    gx_session_id: str = ""       # Gx session ID from CCR-I
+    pcc_rules: List[Dict] = field(default_factory=list)  # PCC rules from Gx CCA
+    qos_rules: List[Dict] = field(default_factory=list)  # QoS rules from Gx CCA
+    gx_result_code: Optional[int] = None  # Gx CCA result code
 
 
 bearers: Dict[str, BearerCtx] = {}
@@ -290,12 +559,34 @@ class S5S8CServer:
         sgw_s5s8_c_teid = message.header.teid or 0
         pgw_teid = allocate_teid()
 
+        # Gx: request policy from the PCF before anchoring the bearer.
+        gx_session_id = f"gx-{imsi}-{pgw_teid:x}"
+        gx_decision: Optional[Dict] = None
+        if gx_client is not None and gx_client.connected:
+            try:
+                gx_decision = gx_client.send_ccr_initial(
+                    imsi=imsi, session_id=gx_session_id,
+                    rat_type="LTE", access_type="3GPP_ACCESS",
+                )
+            except Exception as exc:  # pragma: no cover - Gx is best-effort
+                logger.warning("Gx CCR-I failed for IMSI %s: %s", imsi, exc)
+
         bearer = BearerCtx(
             imsi=imsi,
             ip=pdn_ipv4,
             pgw_teid=pgw_teid,
             sgw_s5s8_c_teid=sgw_s5s8_c_teid,
+            gx_session_id=gx_session_id,
         )
+        if gx_decision:
+            bearer.gx_result_code = gx_decision.get("result_code")
+            bearer.pcc_rules = gx_decision.get("pcc_rules", [])
+            bearer.qos_rules = gx_decision.get("qos_rules", [])
+            logger.info(
+                "PGW: Gx CCA for IMSI %s result=%s pcc_rules=%d qos_rules=%d",
+                imsi, bearer.gx_result_code, len(bearer.pcc_rules),
+                len(bearer.qos_rules),
+            )
         register_bearer(bearer)
 
         # SGW F-TEID echoes the SGW's S5/S8-C endpoint; PGW F-TEID is our S5/S8-U.
@@ -474,14 +765,26 @@ class _Handler(BaseHTTPRequestHandler):
 
 s5s8_c_server: Optional[S5S8CServer] = None
 gtu_plane: Optional[GtuPlane] = None
+gx_client: Optional[GxClient] = None
 
 
 def main() -> None:
-    global s5s8_c_server, gtu_plane
+    global s5s8_c_server, gtu_plane, gx_client
 
     tun = TunDevice(PGW_TUN_NAME)
     gtu_plane = GtuPlane(tun)
     s5s8_c_server = S5S8CServer(tun_write=gtu_plane.tun.write)
+
+    # Start Gx client to the PCF (best-effort; sessions proceed without Gx).
+    gx_client = GxClient(
+        host=PCF_HOST,
+        port=PCF_GX_PORT,
+        origin_host=PGW_GX_ORIGIN_HOST,
+        origin_realm=PGW_GX_ORIGIN_REALM,
+        timeout=GX_REQUEST_TIMEOUT,
+    )
+    gx_client.start()
+    logger.info("Gx client starting to %s:%d", PCF_HOST, PCF_GX_PORT)
 
     s5s8_c_server.start()
     gtu_plane.start()
@@ -502,6 +805,8 @@ def main() -> None:
             gtu_plane.stop()
         if s5s8_c_server is not None:
             s5s8_c_server.stop()
+        if gx_client is not None:
+            gx_client.stop()
 
 
 if __name__ == "__main__":
