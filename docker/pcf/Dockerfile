@@ -10,6 +10,7 @@ COPY pcf/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY pcf/src/ ./src/
+COPY corelib/ ./corelib/
 COPY pcf/config/ ./config/
 
 EXPOSE 7777
