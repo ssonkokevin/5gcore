@@ -327,7 +327,7 @@ services:
       - OCS_FAILURE_HANDLING=${OCS_FAILURE_HANDLING:-2}
       - OCS_SESSION_TIMEOUT=${OCS_SESSION_TIMEOUT:-300}
       - LOG_LEVEL=${LOG_LEVEL:-info}
-    command: ["python", "/app/src/ocs_client.py"]
+    command: ["python", "/app/src/ocs_server.py"]
     networks:
       - core-net
 

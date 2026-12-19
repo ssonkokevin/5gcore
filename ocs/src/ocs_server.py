@@ -16,7 +16,14 @@ import asyncio
 import logging
 import os
 import struct
+import sys
 from typing import Any, Dict, List, Optional
+
+# Make the repo root importable so `corelib` resolves in-container (/app/corelib)
+# and on the host (<repo>/corelib), regardless of cwd.
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 from corelib.diameter import (  # noqa: E402
     APP_GX, APP_CX,
