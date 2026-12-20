@@ -668,6 +668,7 @@ class GtuPlane:
         self.sgw_s5s8_u_port = sgw_s5s8_u_port
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind(("0.0.0.0", pgw_u_port))
+        self.pgw_u_port = pgw_u_port
         self.sock.settimeout(0.5)
         self.running = False
         self._thread_ul: Optional[threading.Thread] = None
@@ -682,7 +683,7 @@ class GtuPlane:
         self._thread_ul.start()
         self._thread_dl.start()
         logger.info("PGW S5/S8-U: UL on %d, DL via TUN %s -> SGW %s:%d",
-                    pgw_u_port, self.tun.name, self.sgw_host, self.sgw_s5s8_u_port)
+                    self.pgw_u_port, self.tun.name, self.sgw_host, self.sgw_s5s8_u_port)
 
     def stop(self) -> None:
         self.running = False
