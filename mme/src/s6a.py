@@ -44,7 +44,7 @@ from corelib.diameter import (  # noqa: E402
     FLAG_REQUEST, FLAG_PROXYABLE, VENDOR_3GPP,
     decode_message, Message, decode_avps,
 )
-from corelib.milenage import Milenage, plmn_id  # noqa: E402
+from corelib.milenage import Milenage  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # S6a command codes (already defined in corelib.diameter but re-exported
@@ -166,7 +166,7 @@ class S6aClient:
             AVP_U32(AVP_NODE_FUNCTIONALITY, 1, vendor_id=self.vendor_id),
         ]
 
-        plmn = plmn_id(visited_plmn) if visited_plmn else None
+        plmn = visited_plmn if visited_plmn else None
         if plmn:
             avps.append(
                 AVP_GROUPED(
@@ -216,7 +216,7 @@ class S6aClient:
             AVP_U32(AVP_NODE_FUNCTIONALITY, 1, vendor_id=self.vendor_id),
         ]
 
-        plmn = plmn_id(visited_plmn) if visited_plmn else None
+        plmn = visited_plmn if visited_plmn else None
         if plmn:
             avps.append(
                 AVP_GROUPED(
