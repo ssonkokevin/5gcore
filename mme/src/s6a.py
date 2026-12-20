@@ -41,6 +41,8 @@ for _p in (os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")),
 from corelib.diameter import (  # noqa: E402
     AVP, AVP_GROUPED, AVP_U32, AVP_UTF8,
     APP_S6A,
+    AVP_AUTHENTICATION_INFO, AVP_EUTRAN_AUTH_INFO,
+    AVP_ITEM_NUMBER, AVP_RAND, AVP_XRES, AVP_AUTN, AVP_KASME,
     FLAG_REQUEST, FLAG_PROXYABLE, VENDOR_3GPP,
     decode_message, Message, decode_avps,
 )
@@ -68,10 +70,6 @@ AVP_NODE_FUNCTIONALITY = 537
 AVP_NUMBER_OF_REQUESTED_VECTORS = 538
 AVP_IMMEDIATE_RESPONSE_PREFERRED = 2763
 AVP_RESYNC_INFO = 576
-AVP_EUTRAN_VECTOR = 539
-AVP_RAND = 540
-AVP_AUTN = 541
-AVP_XRES = 542
 AVP_USER_NAME = 1
 AVP_RESULT_CODE = 268
 AVP_SESSION_ID = 263
@@ -288,20 +286,25 @@ class S6aClient:
             error_message = error_avp.as_string()
 
         vectors: List[UtranVector] = []
-        for grouped in message.all_avps(AVP_EUTRAN_VECTOR):
-            inner_avps = grouped.as_grouped()
-            rand = None
-            autn = None
-            xres = None
-            for inner in inner_avps:
-                if inner.code == AVP_RAND:
-                    rand = inner.as_octets()
-                elif inner.code == AVP_AUTN:
-                    autn = inner.as_octets()
-                elif inner.code == AVP_XRES:
-                    xres = inner.as_octets()
-            if rand is not None and autn is not None and xres is not None:
-                vectors.append(UtranVector(rand=rand, autn=autn, xres=xres))
+        # TS 29.272: Authentication-Info (1413) contains E-UTRAN-Vector (1414)
+        # groups, each carrying ITEM_NUMBER/RAND/XRES/AUTN/KASME.
+        for auth_info in message.all_avps(AVP_AUTHENTICATION_INFO):
+            for grouped in auth_info.as_grouped():
+                if grouped.code != AVP_EUTRAN_AUTH_INFO:
+                    continue
+                vec_avps = grouped.as_grouped()
+                rand = autn = xres = kasme = None
+                for avp in vec_avps:
+                    if avp.code == AVP_RAND:
+                        rand = avp.as_octets()
+                    elif avp.code == AVP_AUTN:
+                        autn = avp.as_octets()
+                    elif avp.code == AVP_XRES:
+                        xres = avp.as_octets()
+                    elif avp.code == AVP_KASME:
+                        kasme = avp.as_octets()
+                if rand is not None and autn is not None and xres is not None:
+                    vectors.append(UtranVector(rand=rand, autn=autn, xres=xres, kasme=kasme))
 
         return S6aAnswer(
             result_code=result_code,
