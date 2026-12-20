@@ -577,6 +577,23 @@ VALUES
     ('001', '01', 'Test', 'Test PLMN 1', 'Test', NULL, NULL, 1),
     ('001', '02', 'Test', 'Test PLMN 2', 'Test', NULL, NULL, 1);
 
+-- ============================================================================
+-- SEED: Lab subscribers (4G/5G E2E lab, MCC=001 MNC=01)
+-- Ki 465B5CE8B199B49FAA5F7A28DA232EF5, OPc E8ED289DEBA952E4283B54E88E6183CA
+-- ============================================================================
+
+INSERT IGNORE INTO tbl_subscriber (imsi, ki, opc, sqn, amf, network_access_mode, subscriber_status) VALUES
+    ('001010000000191', '465B5CE8B199B49FAA5F7A28DA232EF5', 'E8ED289DEBA952E4283B54E88E6183CA', 0, '8000', 2, 0),
+    ('001010000000192', '465B5CE8B199B49FAA5F7A28DA232EF5', 'E8ED289DEBA952E4283B54E88E6183CA', 0, '8000', 2, 0),
+    ('001010000000193', '465B5CE8B199B49FAA5F7A28DA232EF5', 'E8ED289DEBA952E4283B54E88E6183CA', 0, '8000', 2, 0);
+
+INSERT IGNORE INTO tbl_eps_subscription (imsi, default_apn, ue_ambr_ul, ue_ambr_dl, apn_config) VALUES
+    ('001010000000191', 'internet', 100000000, 100000000, '[{"apn":"internet","qci":9}]'),
+    ('001010000000192', 'internet', 100000000, 100000000, '[{"apn":"internet","qci":9}]'),
+    ('001010000000193', 'internet', 100000000, 100000000, '[{"apn":"internet","qci":9}]');
+
+-- ============================================================================
+
 INSERT IGNORE INTO tbl_plmn_profile (plmn_id, plmn_name, eps_supported, fiveg_supported, redcap_supported, ntn_supported, fiveg_advanced_supported, hplmn_allowed, vplmn_allowed, diameter_realm)
 VALUES 
     ('20801', 'Orange France', 1, 1, 1, 1, 1, 1, 1, 'mnc01.mcc208.3gppnetwork.org'),
