@@ -486,7 +486,10 @@ class S5S8CServer:
                 message = decode_gtpc_message(data)
             except Gtpv2cError:
                 continue
-            self._handle(message, addr)
+            try:
+                self._handle(message, addr)
+            except Exception:
+                logger.exception("PGW S5S8-C _handle failed from %s", addr)
 
     def _send(self, message: Gtpv2cMessage, addr: Tuple[str, int]) -> None:
         try:
