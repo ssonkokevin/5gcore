@@ -1262,9 +1262,9 @@ services:
       - SGW_S5S8_C_PORT=2124
       - SGW_S5S8_U_PORT=2153
       - SGW_TEID=0x2000
-      - PGW_C_HOST=s3c-pgw
+      - PGW_C_HOST=127.0.0.1
       - PGW_C_PORT=2125
-      - PGW_U_HOST=s3c-pgw
+      - PGW_U_HOST=127.0.0.1
       - PGW_U_PORT=2154
       - MME_HOST=127.0.0.1
       - MME_S11_PORT=2123
