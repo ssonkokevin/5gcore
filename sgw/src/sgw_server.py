@@ -368,10 +368,20 @@ class S5S8CClient:
                 continue
             except OSError:
                 break
+            logger.info(
+                "SGW S5/S8-C recv %d bytes from %s: %s",
+                len(data), addr, data[:48].hex(),
+            )
             try:
                 message = decode_gtpc_message(data)
-            except Gtpv2cError:
+            except Gtpv2cError as exc:
+                logger.info("SGW S5/S8-C decode failed from %s: %s", addr, exc)
                 continue
+            logger.info(
+                "SGW S5/S8-C decoded type=%d seq=%d teid=%s from %s",
+                message.header.msg_type, message.header.sequence,
+                message.header.teid, addr,
+            )
             seq = message.header.sequence
             with self._response_lock:
                 self._responses[seq] = (message, addr)
