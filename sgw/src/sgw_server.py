@@ -115,7 +115,8 @@ class BearerContext:
 @dataclass
 class PendingCreateSession:
     """A Create Session Request awaiting PGW response."""
-    sequence: int
+    mme_seq: int          # sequence from MME (echoed back in response to MME)
+    pgw_seq: int          # sequence used when forwarding to PGW (echoed back by PGW)
     imsi: str
     mme_addr: Tuple[str, int]
     mme_teid: int
@@ -262,31 +263,31 @@ class S11Server:
         sgw_s5s8_c_teid = allocate_teid()
         sgw_s1u_teid = allocate_teid()
 
-        # Store pending session (awaiting PGW response)
-        pending = PendingCreateSession(
-            sequence=seq, imsi=imsi,
-            mme_addr=addr, mme_teid=message.header.teid or 0)
-        with pending_lock:
-            pending_sessions[seq] = pending
-
         # Forward to PGW-C via S5/S8-C
+        pgw_seq = self.next_sequence()
         forward = create_session_request(
             imsi=imsi, apn=apn, rat_type=6,
-            sequence=self.next_sequence(), pdn_ip=pdn_ipv4)
+            sequence=pgw_seq, pdn_ip=pdn_ipv4)
         forward.header.teid = sgw_s5s8_c_teid
         forward.header.has_teid = True
+
+        # Store pending session (awaiting PGW response), keyed by PGW seq
+        # so PGW's echo response can be matched back.
+        pending = PendingCreateSession(
+            mme_seq=seq, pgw_seq=pgw_seq, imsi=imsi,
+            mme_addr=addr, mme_teid=message.header.teid or 0)
+        with pending_lock:
+            pending_sessions[pgw_seq] = pending
 
         send_sock = self.forward_sock or self.sock
         try:
             send_sock.sendto(forward.encode(), (PGW_C_HOST, PGW_C_PORT))
-            logger.info("SGW: Create Session Request forwarded to PGW-C for IMSI %s (seq=%d)",
-                        imsi, forward.header.sequence)
+            logger.info("SGW: Create Session Request forwarded to PGW-C for IMSI %s (pgw_seq=%d)",
+                        imsi, pgw_seq)
         except OSError as exc:
             logger.error("SGW: failed to forward Create Session Request to PGW-C: %s", exc)
             with pending_lock:
-                pending_sessions.pop(seq, None)
-        finally:
-            sock.close()
+                pending_sessions.pop(pgw_seq, None)
 
     def _handle_modify_bearer(self, message: Gtpv2cMessage,
                               addr: Tuple[str, int], seq: int) -> None:
@@ -574,7 +575,7 @@ def _handle_pgw_create_session_response(
         response = Gtpv2cMessage(
             header=Gtpv2cHeader(
                 version=2, msg_type=MSG_CREATE_SESSION_RESPONSE,
-                msg_len=0, teid=mme_teid, sequence=pending.sequence,
+                msg_len=0, teid=mme_teid, sequence=pending.mme_seq,
                 has_teid=True, has_sequence=True,
             ),
             ies=[cause_ie(cause_val)],
