@@ -249,6 +249,8 @@ class S11Client:
         while self.running:
             try:
                 data, addr = self.sock.recvfrom(4096)
+            except socket.timeout:
+                continue
             except OSError:
                 break
             try:
