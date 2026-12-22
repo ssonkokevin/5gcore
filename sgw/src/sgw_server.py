@@ -155,13 +155,15 @@ pending_lock = threading.RLock()
 class S11Server:
     """GTPv2-C server on S11 (port 2123). The SGW is the server here."""
 
-    def __init__(self, host: str, port: int, teid: int):
+    def __init__(self, host: str, port: int, teid: int,
+                 forward_sock: Optional[socket.socket] = None):
         self.host = host
         self.port = port
         self.teid = teid
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind((host, port))
         self.sock.settimeout(0.2)
+        self.forward_sock = forward_sock
         self.running = False
         self.sequence = 0
         self._thread: Optional[threading.Thread] = None
@@ -274,11 +276,15 @@ class S11Server:
         forward.header.teid = sgw_s5s8_c_teid
         forward.header.has_teid = True
 
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        send_sock = self.forward_sock or self.sock
         try:
-            sock.sendto(forward.encode(), (PGW_C_HOST, PGW_C_PORT))
+            send_sock.sendto(forward.encode(), (PGW_C_HOST, PGW_C_PORT))
             logger.info("SGW: Create Session Request forwarded to PGW-C for IMSI %s (seq=%d)",
                         imsi, forward.header.sequence)
+        except OSError as exc:
+            logger.error("SGW: failed to forward Create Session Request to PGW-C: %s", exc)
+            with pending_lock:
+                pending_sessions.pop(seq, None)
         finally:
             sock.close()
 
@@ -724,14 +730,15 @@ def main():
 
 
 if __name__ == "__main__":
-    s11_server = S11Server(host=HOST, port=SGW_S11_PORT, teid=SGW_TEID)
-    s11_server.start()
-
     s5s8_c_client = S5S8CClient(
         host=PGW_C_HOST, port=PGW_C_PORT, teid=SGW_TEID,
         bind_port=SGW_S5S8_C_PORT,
         on_message=_handle_pgw_create_session_response)
     s5s8_c_client.start()
+
+    s11_server = S11Server(host=HOST, port=SGW_S11_PORT, teid=SGW_TEID,
+                           forward_sock=s5s8_c_client.sock)
+    s11_server.start()
 
     sgw_s1u_ip = os.getenv("SGW_S1U_IP", "172.30.0.2")
     sgw_s5s8_u_ip = os.getenv("SGW_S5S8_U_IP", "172.30.0.3")
