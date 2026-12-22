@@ -188,7 +188,10 @@ class S11Server:
                 message = decode_gtpc_message(data)
             except Gtpv2cError:
                 continue
-            self._handle(message, addr)
+            try:
+                self._handle(message, addr)
+            except Exception:
+                logger.exception("SGW S11-C _handle failed from %s", addr)
 
     def next_sequence(self) -> int:
         self.sequence = (self.sequence + 1) & 0xFFFFFF
