@@ -184,10 +184,20 @@ class S11Server:
                 data, addr = self.sock.recvfrom(4096)
             except OSError:
                 break
+            logger.info(
+                "SGW S11-C recv %d bytes from %s: %s",
+                len(data), addr, data[:48].hex(),
+            )
             try:
                 message = decode_gtpc_message(data)
-            except Gtpv2cError:
+            except Gtpv2cError as exc:
+                logger.info("SGW S11-C decode failed from %s: %s", addr, exc)
                 continue
+            logger.info(
+                "SGW S11-C decoded type=%d seq=%d teid=%s from %s",
+                message.header.msg_type, message.header.sequence,
+                message.header.teid, addr,
+            )
             try:
                 self._handle(message, addr)
             except Exception:
