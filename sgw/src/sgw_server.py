@@ -572,9 +572,17 @@ def _handle_pgw_create_session_response(
     mme_addr = pending.mme_addr
     mme_teid = pending.mme_teid
 
-    # Extract PGW F-TEID and PDN address from response
-    pgw_fteid = find_ie(message, IE_F_TEID)
-    pdn_ie_val = find_ie(message, IE_PDN_ADDRESS)
+    # Extract PGW F-TEID and PDN address from the Bearer Context (TS 29.274).
+    # The top-level F-TEID is the sender's S5/S8-C F-TEID, not the PGW S5/S8-U.
+    bearer_ie = find_ie(message, IE_BEARER_CONTEXT)
+    inner_ies = decode_gtpc_ies(bearer_ie.data) if bearer_ie is not None else []
+    pgw_fteid = next((ie for ie in inner_ies if ie.type == IE_F_TEID), None)
+    if pgw_fteid is None:
+        pgw_fteid = find_ie(message, IE_F_TEID)
+    pdn_ie_val = next((ie for ie in inner_ies if ie.type == IE_PDN_ADDRESS), None)
+    if pdn_ie_val is None:
+        pdn_ie_val = find_ie(message, IE_PDN_ADDRESS)
+
     cause_ie_val = find_ie(message, IE_CAUSE)
     cause_val = cause_ie_val.data[0] if cause_ie_val else 0
 
@@ -634,7 +642,7 @@ def _handle_pgw_create_session_response(
     response = Gtpv2cMessage(
         header=Gtpv2cHeader(
             version=2, msg_type=MSG_CREATE_SESSION_RESPONSE,
-            msg_len=0, teid=sgw_s11_teid, sequence=pending.sequence,
+            msg_len=0, teid=sgw_s11_teid, sequence=pending.mme_seq,
             has_teid=True, has_sequence=True,
         ),
         ies=[
