@@ -494,6 +494,10 @@ class S5S8CServer:
                 logger.exception("PGW S5S8-C _handle failed from %s", addr)
 
     def _send(self, message: Gtpv2cMessage, addr: Tuple[str, int]) -> None:
+        logger.info(
+            "PGW S5S8-C sendto %s msg_type=%d seq=%d",
+            addr, message.header.msg_type, message.header.sequence,
+        )
         try:
             self.sock.sendto(message.encode(), addr)
         except OSError:
@@ -550,6 +554,7 @@ class S5S8CServer:
             logger.warning("PGW: Create Session Request without IMSI from %s", addr)
             return
         imsi = decode_imsi(imsi_ie_val.data)
+        logger.info("PGW: received Create Session Request from %s IMSI=%s", addr, imsi)
 
         apn_ie_val = find_ie(message, IE_APN)
         apn = apn_ie_val.data.decode("ascii", "replace") if apn_ie_val else "internet"
