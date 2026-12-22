@@ -182,6 +182,8 @@ class S11Server:
         while self.running:
             try:
                 data, addr = self.sock.recvfrom(4096)
+            except socket.timeout:
+                continue
             except OSError:
                 break
             logger.info(
@@ -355,6 +357,8 @@ class S5S8CClient:
         while self.running:
             try:
                 data, addr = self.sock.recvfrom(4096)
+            except socket.timeout:
+                continue
             except OSError:
                 break
             try:

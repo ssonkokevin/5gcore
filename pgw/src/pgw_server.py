@@ -480,6 +480,8 @@ class S5S8CServer:
         while self.running:
             try:
                 data, addr = self.sock.recvfrom(65535)
+            except socket.timeout:
+                continue
             except OSError:
                 break
             try:
@@ -700,6 +702,8 @@ class GtuPlane:
         while self.running:
             try:
                 data, _addr = self.sock.recvfrom(65535)
+            except socket.timeout:
+                continue
             except OSError:
                 break
             # data is the inner IP packet (SGW stripped the GTP-U header)
