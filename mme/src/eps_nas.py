@@ -70,7 +70,7 @@ for _p in (os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")),
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from corelib.milenage import Milenage  # noqa: E402
+from corelib.milenage import Milenage, kdf  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # NAS constants (TS 24.301)
@@ -164,34 +164,18 @@ def decode_header(data: bytes) -> NasHeader:
 
 def derive_nas_keys(kasme: bytes, count: int = 0, bearer: int = 0,
                     direction: int = 0) -> Tuple[bytes, bytes]:
-    """Derive NAS ciphering and integrity keys from KASME.
+    """Derive KS_NAS_enc/KS_NAS_int from KASME per TS 33.401 A.7.
 
-    KDF(input, key, label, length) where:
-    KASME is the input key (128 bits)
-    NAS_KEY_SET_IDENTIFIER = 0
-    NAS_COUNT = 0 (initial)
-    NAS_BEARER = 0
-    NAS_DIRECTION = 0 (downlink)
-
-    Returns (KS_NAS_enc, KS_NAS_int).
+    The KDF is TS 33.220 Annex B.2. FC=0x15, P0 is the algorithm type
+    distinguisher (0x01 NAS-enc-alg / 0x02 NAS-int-alg), P1 is the algorithm
+    identity (EEA2/EIA2 = 0x02), and the 128 least significant bits of the
+    256-bit KDF output form the key. The NAS COUNT/bearer/direction are not
+    inputs to A.7; they are part of the MAC/cipher input, not the key. The
+    extra arguments are accepted for call-site compatibility.
     """
-    mil = Milenage()
-
-    def kdf(input_key: bytes, key: bytes, label: bytes, length: int) -> bytes:
-        # Simplified KDF: PRF-based using Milenage f8/f9
-        # TS 33.401 Annex A: KDF = AES-CMAC-based KDF
-        # For lab purposes, use a deterministic derivation
-        seed = input_key + label + struct.pack("!I", length)
-        derived = mil.f9(key, seed, b"\x00" * 16)
-        return derived[: length // 8]
-
-    ksi = b"\x00"  # NAS key set identifier = 0
-    snn = b"5G:mnc010.mcc001.3gppnetwork.org"
-
-    ks_nas_enc = kdf(ksi, kasme, b"NAS_ENC", 128)
-    ks_nas_int = kdf(ksi, kasme, b"NAS_INT", 128)
-
-    return ks_nas_enc, ks_nas_int
+    enc = kdf(kasme, 0x15, b"\x01", b"\x02")[16:]
+    int_key = kdf(kasme, 0x15, b"\x02", b"\x02")[16:]
+    return enc, int_key
 
 
 # ---------------------------------------------------------------------------

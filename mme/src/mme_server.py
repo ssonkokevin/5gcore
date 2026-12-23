@@ -53,7 +53,7 @@ from corelib import wire  # noqa: E402
 from lib.codecs import lcsap, nas, s1ap  # noqa: E402
 from eps_nas import (  # noqa: E402
     ATTACH_ACCEPT, ATTACH_COMPLETE, ATTACH_REQUEST,
-    AUTHENTICATION_REQUEST, AUTHENTICATION_RESPONSE,
+    AUTHENTICATION_REQUEST, AUTHENTICATION_RESPONSE, AUTHENTICATION_REJECT,
     SECURITY_MODE_COMMAND, SECURITY_MODE_COMPLETE,
     ACTIVATE_DEFAULT_EPS_BEARER_CONTEXT_REQUEST,
     ACTIVATE_DEFAULT_EPS_BEARER_CONTEXT_ACCEPT,
@@ -531,6 +531,11 @@ def _run_attach_flow(imsi: str) -> None:
         state.vectors = answer.vectors
         logger.info("attach flow: received %d vectors for IMSI %s",
                     len(answer.vectors), imsi)
+        if answer.vectors:
+            first = answer.vectors[0]
+            logger.info("attach flow: vector 0 RAND=%s AUTN=%s XRES=%s KASME=%s",
+                        first.rand.hex(), first.autn.hex(), first.xres.hex(),
+                        first.kasme.hex() if first.kasme else None)
 
         # Step 2: S11 Create Session Request
         apn = os.getenv("SMF_DNN", "internet")
@@ -584,20 +589,22 @@ def _run_attach_flow(imsi: str) -> None:
             logger.error("attach flow: Authentication Response timeout for IMSI %s", imsi)
             return
 
-        # Step 5: Derive KASME and NAS keys
+        # Step 5: Use the HSS-provided KASME and derive NAS keys
         vector = state.vectors[state.vector_index]
-        # Derive KASME from vector (simplified - use Milenage f2/f3/f4/f5)
-        mil = Milenage()
-        # KASME derivation needs the subscriber key which the MME doesn't have
-        # directly. For lab purposes, derive a deterministic KASME.
-        kasme = mil.kdf(
-            b"\x00" * 16, b"\x00" * 16,
-            b"NAS", SERVING_NETWORK_NAME.encode("ascii"), 128)
+        kasme = vector.kasme
+        if kasme is None:
+            logger.warning("attach flow: HSS vector has no KASME for IMSI %s; "
+                           "using lab placeholder", imsi)
+            mil = Milenage()
+            kasme = mil.kdf(
+                b"\x00" * 16, b"\x00" * 16,
+                b"NAS", SERVING_NETWORK_NAME.encode("ascii"), 128)
         state.kasme = kasme
         ks_nas_enc, ks_nas_int = derive_nas_keys(kasme)
         state.ks_nas_enc = ks_nas_enc
         state.ks_nas_int = ks_nas_int
-        logger.info("attach flow: NAS keys derived for IMSI %s", imsi)
+        logger.info("attach flow: NAS keys derived for IMSI %s (KASME=%s)",
+                    imsi, kasme.hex())
 
         # Step 6: Send Security Mode Command to UE
         sec_cmd = security_mode_command(
@@ -728,10 +735,21 @@ def _handle_initial_ue(message: s1ap.S1apMessage,
 # NAS message handling (uplink from UE)
 # ---------------------------------------------------------------------------
 
+def _res_matches(res_star: bytes, xres: bytes) -> bool:
+    """Compare RES* to XRES, accepting the truncated RES* some UEs send.
+
+    srsRAN's MILENAGE implementation returns 8 bytes while the HSS vector
+    carries the full 16-byte f2 output; compare the available prefix.
+    """
+    if not res_star or not xres:
+        return False
+    return res_star == xres[:len(res_star)]
+
+
 def _handle_uplink_nas(message: s1ap.S1apMessage,
                        connection: wire.Connection) -> None:
     """Handle Uplink NAS Transport from UE - Authentication Response,
-    Security Mode Complete, Attach Complete."""
+    Authentication Failure, Security Mode Complete, Attach Complete."""
     mme_ue_id, enb_ue_id = s1ap.ue_ids(message)
     nas_pdu = s1ap.nas_pdu(message)
     if nas_pdu is None:
@@ -751,19 +769,33 @@ def _handle_uplink_nas(message: s1ap.S1apMessage,
     try:
         header = decode_header(nas_pdu)
     except NasError:
+        logger.warning("uplink NAS: undecodable PDU for IMSI %s (%d octets): %s",
+                       state.imsi, len(nas_pdu), nas_pdu.hex())
         return
+
+    logger.info("uplink NAS: IMSI %s type=0x%02X len=%d hex=%s",
+                state.imsi, header.message_type, len(nas_pdu), nas_pdu.hex())
 
     if header.message_type == AUTHENTICATION_RESPONSE:
         res_star = parse_authentication_response(nas_pdu)
         if res_star is not None:
-            # Verify RES* against XRES
             vector = state.vectors[state.vector_index] if state.vectors else None
-            if vector and res_star == vector.xres:
+            if vector is None:
+                logger.warning("attach: no authentication vector for IMSI %s", state.imsi)
+            elif _res_matches(res_star, vector.xres):
                 state.auth_verified = True
-                logger.info("attach: Authentication Response verified for IMSI %s",
-                            state.imsi)
+                logger.info("attach: Authentication Response verified for IMSI %s "
+                            "(RES*=%s XRES=%s)", state.imsi,
+                            res_star.hex(), vector.xres.hex())
             else:
-                logger.warning("attach: RES* mismatch for IMSI %s", state.imsi)
+                logger.warning("attach: RES* mismatch for IMSI %s "
+                               "(RES*=%s XRES=%s)", state.imsi,
+                               res_star.hex(), vector.xres.hex())
+
+    elif header.message_type == AUTHENTICATION_REJECT:
+        logger.warning("attach: Authentication Failure received for IMSI %s "
+                       "(%d octets): %s", state.imsi, len(nas_pdu), nas_pdu.hex())
+        _remove_attach_state(state.imsi)
 
     elif header.message_type == SECURITY_MODE_COMPLETE:
         if parse_security_mode_complete(nas_pdu):

@@ -286,6 +286,7 @@ class S6aClient:
             error_message = error_avp.as_string()
 
         vectors: List[UtranVector] = []
+        seen = set()
         # TS 29.272: Authentication-Info (1413) contains E-UTRAN-Vector (1414)
         # groups, each carrying ITEM_NUMBER/RAND/XRES/AUTN/KASME.
         for auth_info in message.all_avps(AVP_AUTHENTICATION_INFO):
@@ -304,6 +305,10 @@ class S6aClient:
                     elif avp.code == AVP_KASME:
                         kasme = avp.as_octets()
                 if rand is not None and autn is not None and xres is not None:
+                    key = (rand, autn)
+                    if key in seen:
+                        continue
+                    seen.add(key)
                     vectors.append(UtranVector(rand=rand, autn=autn, xres=xres, kasme=kasme))
 
         return S6aAnswer(
