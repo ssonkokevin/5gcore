@@ -73,6 +73,7 @@ CMD_RT = 305  # Registration Termination (Cx)
 
 # Application IDs
 APP_3GPP_S6a = APP_S6A
+S6A_SQN_ADVANCE = os.getenv("S6A_SQN_ADVANCE", "1") == "1"
 APP_3GPP_Cx = 16777216   # Cx (TS 29.228 6.1.1)
 APP_3GPP_Sh = APP_SH    # Sh (TS 29.328 5.1), not the S6a value
 
@@ -533,8 +534,10 @@ def handle_sai(avps: List[Dict]) -> bytes:
 
     Vectors are real EPS-AKA vectors from the shared Milenage implementation:
     KASME = KDF(CK||IK, FC=0x10, SN id, SQN xor AK) per TS 33.401 Annex A.2.
-    The SQN advance is a compare-and-set so the S6a, MAP and Nudm faces cannot
-    issue the same SQN twice.
+    By default the stored SQN advances with a compare-and-set so the S6a, MAP
+    and Nudm faces cannot issue the same SQN twice. Set
+    S6A_SQN_ADVANCE=0 to serve the stored SQN without advancing for lab UEs
+    whose USIM keeps a fixed SQN.
     """
     imsi, count, resync = _sai_request(avps)
 
@@ -574,6 +577,8 @@ def handle_sai(avps: List[Dict]) -> bytes:
                 f"Unusable authentication credentials: {exc}",
             )
 
+        if not S6A_SQN_ADVANCE:
+            return _sai_answer(vectors)
         if _advance_sqn(imsi, sqn, sqn + count):
             return _sai_answer(vectors)
         logger.warning("SQN contention for %s on S6a (attempt %d)", imsi, attempt)

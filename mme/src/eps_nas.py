@@ -141,7 +141,7 @@ class NasHeader:
 
     def encode(self) -> bytes:
         octet0 = (self.protocol_discriminator & 0x0F) | ((self.security_header_type << 4) & 0xF0)
-        octet1 = (self.spare << 4) | self.message_type
+        octet1 = self.message_type
         return bytes([octet0, octet1])
 
 
@@ -153,8 +153,8 @@ def decode_header(data: bytes) -> NasHeader:
     return NasHeader(
         protocol_discriminator=octet0 & 0x0F,
         security_header_type=(octet0 >> 4) & 0x0F,
-        spare=(octet1 >> 4) & 0x0F,
-        message_type=octet1 & 0x0F,
+        spare=0,
+        message_type=octet1,
     )
 
 
