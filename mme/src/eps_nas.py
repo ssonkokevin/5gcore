@@ -256,23 +256,23 @@ def attach_accept(imsi: str, guti: str, tai: bytes, eps_bearer_id: int = 5,
 
 
 def authentication_request(rand: bytes, autn: bytes,
-                           ksi: int = NAS_KSI_NO_KEY_AVAILABLE) -> bytes:
+                           ksi: int = 0) -> bytes:
     """Encode Authentication Request (TS 24.301 9.4.1.2)."""
     parts = bytearray()
 
     parts.append(PROTOCOL_DISCRIMINATOR_EMM | (SECURITY_HEADER_PLAIN << 4))
     parts.append(AUTHENTICATION_REQUEST)
 
-    # NAS key set identifier (9.9.3.21): bits 1-3 = KSI, bits 4-8 = spare
+    # NAS key set identifier (9.9.3.21): bits 1-3 = KSI, bits 4-8 = spare.
+    # KSI=0 must match the Security Mode Command KSI so the UE accepts it.
     parts.append((ksi & 0x07) | 0xF0)
 
     # Authentication parameter RAND (9.9.3.2): 16 octets (fixed-length, no length octet per srsRAN packing)
     parts.extend(rand)
 
-    # Spare octet required by srsRAN 26.10 liblte Authentication Request unpacking.
-    # TS 24.301 9.4.1.2 does not define this byte, but srsRAN reads one octet between
-    # RAND and AUTN; without it AUTN is shifted by one byte and MAC fails.
-    parts.append(0x00)
+    # Authentication parameter AUTN length (9.9.3.3): 0x10 = 16 octets.
+    # srsRAN reads this octet between RAND and AUTN.
+    parts.append(len(autn))
 
     # Authentication parameter AUTN (9.9.3.3): 16 octets (fixed-length, no length octet per srsRAN packing)
     parts.extend(autn)

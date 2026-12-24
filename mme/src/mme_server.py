@@ -57,6 +57,7 @@ from eps_nas import (  # noqa: E402
     AUTHENTICATION_REQUEST, AUTHENTICATION_RESPONSE, AUTHENTICATION_REJECT,
     AUTHENTICATION_FAILURE,
     SECURITY_MODE_COMMAND, SECURITY_MODE_COMPLETE,
+    SECURITY_MODE_REJECT,
     ACTIVATE_DEFAULT_EPS_BEARER_CONTEXT_REQUEST,
     ACTIVATE_DEFAULT_EPS_BEARER_CONTEXT_ACCEPT,
     PROTOCOL_DISCRIMINATOR_EMM, SECURITY_HEADER_PLAIN,
@@ -671,8 +672,8 @@ def _run_attach_flow(imsi: str) -> None:
         logger.info("attach flow: attach complete for IMSI %s, PDU session active",
                     imsi)
 
-    except Exception as exc:  # noqa: BLE001
-        logger.error("attach flow: error for IMSI %s: %s", imsi, exc)
+    except Exception:
+        logger.exception("attach flow: error for IMSI %s", imsi)
 
 
 def _send_downlink_nas(state: AttachState, nas_pdu: bytes) -> None:
@@ -875,6 +876,17 @@ def _handle_uplink_nas(message: s1ap.S1apMessage,
         if parse_security_mode_complete(nas_pdu):
             state.security_complete = True
             logger.info("attach: Security Mode Complete for IMSI %s", state.imsi)
+
+    elif header.message_type == SECURITY_MODE_REJECT:
+        emm_cause = None
+        if len(nas_pdu) > 2:
+            emm_cause = nas_pdu[2]
+        logger.warning("attach: Security Mode Reject for IMSI %s (EMM cause=0x%02X)",
+                       state.imsi, emm_cause if emm_cause is not None else 0)
+        state.auth_sent = False
+        state.auth_verified = False
+        state.vector_index = 0
+        _remove_attach_state(state.imsi)
 
     elif header.message_type == ATTACH_COMPLETE:
         if parse_attach_complete(nas_pdu):
