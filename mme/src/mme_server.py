@@ -614,7 +614,7 @@ def _run_attach_flow(imsi: str) -> None:
         # Step 6: Send Security Mode Command to UE
         sec_cmd = security_mode_command(
             ks_nas_int=ks_nas_int, ks_nas_enc=ks_nas_enc,
-            selected_enc=NEA_EEA0_NULL, selected_int=NIA_EIA0_NULL,
+            selected_enc=NEA_EEA2_AES, selected_int=NIA_EIA2_AES,
             ksi=0, replayed_ue_security_capabilities=state.ue_network_capability)
         _send_downlink_nas(state, sec_cmd)
         logger.info("attach flow: Security Mode Command sent to IMSI %s", imsi)

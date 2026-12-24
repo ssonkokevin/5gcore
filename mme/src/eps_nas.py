@@ -450,23 +450,18 @@ def parse_ue_network_capability(data: bytes) -> bytes:
         return b""
     id_len = data[idx]
     idx += 1 + id_len
-    # Walk trailing IEs looking for UE network capability (IEI 0x58, TLV)
-    while idx + 1 < len(data):
-        iei = data[idx]
-        if iei == 0x58:  # UE network capability
-            ie_len = data[idx + 1]
-            if idx + 2 + ie_len <= len(data):
-                return bytes(data[idx + 2:idx + 2 + ie_len])
-            return b""
-        # Type-1 TV IEs (half-octet IEI, single octet value) have no length
-        if iei >> 4 in (0xC, 0xB, 0x9) and iei not in (
-                0x58, 0x52, 0x50, 0x40):
-            idx += 1
-            continue
+    # UE network capability: LV format (length + value) without IEI,
+    # or TLV with IEI 0x58.
+    if idx >= len(data):
+        return b""
+    if data[idx] == 0x58 and idx + 2 < len(data):
         ie_len = data[idx + 1]
-        idx += 2 + ie_len
-        if idx > len(data):
-            break
+        if idx + 2 + ie_len <= len(data):
+            return bytes(data[idx + 2:idx + 2 + ie_len])
+    # LV format: first byte is length
+    ie_len = data[idx]
+    if ie_len > 0 and idx + 1 + ie_len <= len(data):
+        return bytes(data[idx + 1:idx + 1 + ie_len])
     return b""
 def parse_activate_default_eps_bearer_context_accept(data: bytes) -> bool:
     """Parse Activate Default EPS Bearer Context Accept (TS 24.301 9.4.1.3)."""
