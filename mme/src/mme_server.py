@@ -140,7 +140,7 @@ SGW_C_PORT = int(os.getenv("SGW_C_PORT", "2123"))
 # the docker bridge). If srsenb cannot reach 172.30.0.2:2152 from the host,
 # set SGW_S1U_IP=127.0.0.1 and publish the SGW S1-U port as
 # 127.0.0.1:2152->2152 (docker-proxy), and bind srsenb's S1-U to 172.30.0.1.
-SGW_S1U_IP = os.getenv("SGW_S1U_IP", "172.30.0.2")
+SGW_S1U_IP = os.getenv("SGW_S1U_IP", "127.0.0.1")
 MME_S11_TEID = int(os.getenv("MME_S11_TEID", "0x1000"), 0)
 
 # S6a (Diameter) to HSS

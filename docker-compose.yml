@@ -1280,7 +1280,7 @@ services:
       - s3c-mme
     ports:
       - "${LAB_BIND_IP:-127.0.0.1}:${SGW_S11_HOST_PORT:-2123}:2123/udp"
-      - "${LAB_BIND_IP:-127.0.0.1}:${SGW_S1U_HOST_PORT:-21522}:2152/udp"
+      - "${LAB_BIND_IP:-127.0.0.1}:${SGW_S1U_HOST_PORT:-2152}:2152/udp"
       - "${LAB_BIND_IP:-127.0.0.1}:${SGW_S5S8_C_HOST_PORT:-2124}:2124/udp"
       - "${LAB_BIND_IP:-127.0.0.1}:${SGW_S5S8_U_HOST_PORT:-2153}:2153/udp"
       - "${LAB_BIND_IP:-127.0.0.1}:${SGW_HTTP_HOST_PORT:-8076}:8076/tcp"
