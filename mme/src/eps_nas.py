@@ -306,7 +306,6 @@ def security_mode_command(ks_nas_int: bytes, ks_nas_enc: bytes,
     inner.append((0 << 3) | (ksi & 0x07))  # NAS KSI & spare (tsc_flag=0)
     inner.append(len(replayed_ue_security_capabilities))
     inner.extend(replayed_ue_security_capabilities)
-    inner.append(0x00)  # IMEISV not requested
 
     # MAC input: sequence number (0x00) + inner message
     seq_num = 0x00

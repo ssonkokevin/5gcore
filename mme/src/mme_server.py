@@ -620,6 +620,7 @@ def _run_attach_flow(imsi: str) -> None:
                     NEA_EEA2_AES, NIA_EIA2_AES,
                     len(state.ue_network_capability),
                     state.ue_network_capability.hex())
+        logger.info("SMC full hex=%s", sec_cmd.hex())
         _send_downlink_nas(state, sec_cmd)
         logger.info("attach flow: Security Mode Command sent to IMSI %s", imsi)
 
