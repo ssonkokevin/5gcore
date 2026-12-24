@@ -347,22 +347,23 @@ IE identifiers (TS 24.301 9.9, ESM):
 """
     parts = bytearray()
 
-    # EPS bearer identity (9.9.3.24)
+    # EPS bearer identity (9.9.3.24): IEI 0xF1, len 1, value EBI
     parts.append(0xF1)
+    parts.append(0x01)
     parts.append(eps_bearer_id & 0x0F)
 
-    # PDN type (9.9.5.1): IPv4 = 0x01
+    # PDN type (9.9.5.1): IEI 0x2B, len 1, IPv4 = 0x01
     parts.append(0x2B)
     parts.append(0x01)
     parts.append(0x01)
 
-    # PDN address/length (9.9.3.13): IPv4, 4 octets
+    # PDN address/length (9.9.3.13): IEI 0x4B, len 4, IPv4
     parts_ipv4 = bytes(int(p) for p in pdn_ipv4.split("."))
     parts.append(0x4B)
     parts.append(len(parts_ipv4))
     parts.extend(parts_ipv4)
 
-    # Access point name (9.9.3.17)
+    # Access point name (9.9.3.17): IEI 0x07, label-encoded value
     labels = apn.split(".")
     apn_bytes = bytearray()
     for label in labels:
