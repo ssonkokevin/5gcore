@@ -313,7 +313,10 @@ def security_mode_command(ks_nas_int: bytes, ks_nas_enc: bytes,
     mac_input = bytes([seq_num]) + bytes(inner)
 
     # Compute 4-byte EIA2 MAC over seq_num || inner_message
-    mac = nia2_mac(ks_nas_int, count=0, bearer=0, direction=0, data=mac_input)
+    if selected_int == NIA_EIA0_NULL:
+        mac = bytes(4)
+    else:
+        mac = nia2_mac(ks_nas_int, count=0, bearer=0, direction=0, data=mac_input)
 
     # Outer message: PD|sec_hdr_type | MAC(4) | seq_num(1) | inner_message
     parts = bytearray()
