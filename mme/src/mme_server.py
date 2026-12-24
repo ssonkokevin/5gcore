@@ -169,6 +169,7 @@ class AttachState:
     sgw_c_addr: Optional[Tuple[str, int]] = None
     eps_bearer_id: int = 5
     pdn_ipv4: Optional[str] = None
+    ue_network_capability: bytes = field(default_factory=bytes)
     auth_sent: bool = False
     auth_verified: bool = False
     security_complete: bool = False
@@ -614,7 +615,7 @@ def _run_attach_flow(imsi: str) -> None:
         sec_cmd = security_mode_command(
             ks_nas_int=ks_nas_int, ks_nas_enc=ks_nas_enc,
             selected_enc=NEA_EEA2_AES, selected_int=NIA_EIA2_AES,
-            ksi=0)
+            ksi=0, replayed_ue_security_capabilities=state.ue_network_capability)
         _send_downlink_nas(state, sec_cmd)
         logger.info("attach flow: Security Mode Command sent to IMSI %s", imsi)
 
@@ -731,6 +732,11 @@ def _handle_initial_ue(message: s1ap.S1apMessage,
 
     # Start attach flow in a worker thread
     state = _start_attach(ue, imsi, association, cell, tac)
+    try:
+        from eps_nas import parse_ue_network_capability
+        state.ue_network_capability = parse_ue_network_capability(nas_pdu)
+    except Exception:
+        pass
     thread = threading.Thread(target=_run_attach_flow, args=(imsi,), daemon=True)
     thread.start()
 
@@ -858,6 +864,9 @@ class MmeS1Server(s1_link.S1Server):
             return None
         if message.procedure == s1ap.PROC_UE_CONTEXT_RELEASE:
             self._released(message)
+            return None
+        if message.procedure == 18:  # UEContextReleaseRequest
+            logger.info("S1AP: UEContextReleaseRequest received, releasing UE context")
             return None
         if message.procedure == s1ap.PROC_ERROR_INDICATION:
             return None

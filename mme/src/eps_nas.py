@@ -283,7 +283,8 @@ def authentication_request(rand: bytes, autn: bytes,
 def security_mode_command(ks_nas_int: bytes, ks_nas_enc: bytes,
                           selected_enc: int = NEA_EEA2_AES,
                           selected_int: int = NIA_EIA2_AES,
-                          ksi: int = 0) -> bytes:
+                          ksi: int = 0,
+                          replayed_ue_security_capabilities: bytes = b"") -> bytes:
     """Encode Security Mode Command (TS 24.301 9.4.4.2).
 
     srsUE requires INTEGRITY_WITH_NEW_EPS_SECURITY_CONTEXT (0x04) header for
@@ -294,17 +295,17 @@ def security_mode_command(ks_nas_int: bytes, ks_nas_enc: bytes,
     """
     from corelib.milenage import nia2_mac
 
+    if not replayed_ue_security_capabilities:
+        replayed_ue_security_capabilities = bytes([1 << 5, 1 << 5, 1 << 5, 1 << 5])
+
     # Build inner message (PLAIN_NAS header inside integrity protection)
     inner = bytearray()
     inner.append(PROTOCOL_DISCRIMINATOR_EMM | (SECURITY_HEADER_PLAIN << 4))  # 0x70
     inner.append(SECURITY_MODE_COMMAND)  # 0x5D
     inner.append((selected_enc << 4) | selected_int)  # Selected NAS algs
     inner.append((0 << 3) | (ksi & 0x07))  # NAS KSI & spare (tsc_flag=0)
-    inner.append(4)  # UE sec cap length (uea+uia present)
-    inner.append(1 << 5)  # EEA2 bitmap
-    inner.append(1 << 5)  # EIA2 bitmap
-    inner.append(1 << 5)  # UEA2 bitmap
-    inner.append(1 << 5)  # UIA2 bitmap
+    inner.append(len(replayed_ue_security_capabilities))
+    inner.extend(replayed_ue_security_capabilities)
     inner.append(0x00)  # IMEISV not requested
 
     # MAC input: sequence number (0x00) + inner message
@@ -425,6 +426,45 @@ def parse_security_mode_complete(data: bytes) -> bool:
             and header.message_type == SECURITY_MODE_COMPLETE)
 
 
+def parse_ue_network_capability(data: bytes) -> bytes:
+    """Extract the UE network capability IE value from an Attach Request.
+
+    Returns the raw capability bytes (EEA/EIA/UEA/UIA bitmaps) or empty
+    bytes if not present.
+    """
+    if len(data) < 4:
+        return b""
+    if data[0] & 0x0F != PROTOCOL_DISCRIMINATOR_EMM:
+        return b""
+    if data[1] != ATTACH_REQUEST:
+        return b""
+    # Skip EPS attach type + KSI (1 octet) + EPS mobile identity (LV)
+    idx = 2
+    if idx >= len(data):
+        return b""
+    # EPS mobile identity: length octet + value
+    if idx + 1 > len(data):
+        return b""
+    id_len = data[idx]
+    idx += 1 + id_len
+    # Walk trailing IEs looking for UE network capability (IEI 0x58, TLV)
+    while idx + 1 < len(data):
+        iei = data[idx]
+        if iei == 0x58:  # UE network capability
+            ie_len = data[idx + 1]
+            if idx + 2 + ie_len <= len(data):
+                return bytes(data[idx + 2:idx + 2 + ie_len])
+            return b""
+        # Type-1 TV IEs (half-octet IEI, single octet value) have no length
+        if iei >> 4 in (0xC, 0xB, 0x9) and iei not in (
+                0x58, 0x52, 0x50, 0x40):
+            idx += 1
+            continue
+        ie_len = data[idx + 1]
+        idx += 2 + ie_len
+        if idx > len(data):
+            break
+    return b""
 def parse_activate_default_eps_bearer_context_accept(data: bytes) -> bool:
     """Parse Activate Default EPS Bearer Context Accept (TS 24.301 9.4.1.3)."""
     if len(data) < 2:
