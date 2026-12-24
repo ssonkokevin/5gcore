@@ -637,7 +637,7 @@ def _handle_pgw_create_session_response(
     bearer = BearerContext(
         imsi=imsi,
         eps_bearer_id=5,
-        enb_teid=sgw_s11_teid,  # eNB sends uplink GTP-U to the SGW S1-U TEID
+        enb_teid=sgw_s1u_teid,  # eNB sends uplink GTP-U to the SGW S1-U TEID
         enb_ip="0.0.0.0",
         enb_port=0,
         enb_dl_teid=0,  # set by S11 Modify Bearer (eNB downlink endpoint)
@@ -665,6 +665,11 @@ def _handle_pgw_create_session_response(
             cause_ie(16),
             fteid_ie(sgw_s11_teid, "172.30.0.2"),
             pdn_address_ie(pdn_ipv4),
+            bearer_context_ie([
+                # SGW S1-U F-TEID: tells the MME where the eNB sends uplink
+                # user-plane packets (TS 29.274, bearer context).
+                fteid_ie(sgw_s1u_teid, sgw_s1u_ip),
+            ]),
         ],
     )
     s11_server._send(response, mme_addr) if s11_server else None

@@ -171,6 +171,7 @@ class AttachState:
     s11_teid: Optional[int] = None
     sgw_c_addr: Optional[Tuple[str, int]] = None
     sgw_s1u_ip: Optional[str] = None
+    sgw_s1u_teid: Optional[int] = None
     enb_dl_teid: Optional[int] = None
     enb_dl_ip: Optional[str] = None
     eps_bearer_id: int = 5
@@ -596,6 +597,15 @@ def _run_attach_flow(imsi: str) -> None:
             state.s11_teid = struct.unpack("!I", sgw_fteid.data[1:5])[0]
             if len(sgw_fteid.data) >= 9:
                 state.sgw_s1u_ip = f"{sgw_fteid.data[5]}.{sgw_fteid.data[6]}.{sgw_fteid.data[7]}.{sgw_fteid.data[8]}"
+        # Extract SGW S1-U F-TEID from the bearer context (TS 29.274): this is
+        # where the eNB must send uplink user-plane packets.
+        bearer_ie = find_ie(response, IE_BEARER_CONTEXT)
+        if bearer_ie is not None and bearer_ie.data:
+            inner = decode_gtpc_ies(bearer_ie.data)
+            s1u_fteid = next((ie for ie in inner if ie.type == IE_F_TEID), None)
+            if s1u_fteid is not None and len(s1u_fteid.data) >= 9:
+                state.sgw_s1u_teid = struct.unpack("!I", s1u_fteid.data[1:5])[0]
+                state.sgw_s1u_ip = f"{s1u_fteid.data[5]}.{s1u_fteid.data[6]}.{s1u_fteid.data[7]}.{s1u_fteid.data[8]}"
         state.sgw_c_addr = (SGW_C_HOST, SGW_C_PORT)
         # Prefer the PDN address returned by the SGW/PGW so the UE IP matches the
         # bearer the PGW actually anchored; fall back to the MME's allocation.
@@ -750,7 +760,7 @@ def _setup_default_bearer(state: AttachState) -> None:
     """Set up the default EPS bearer: S1AP Initial Context Setup + S11 Modify Bearer."""
     imsi = state.imsi
     s1u_ip = state.sgw_s1u_ip or "172.30.0.2"
-    s1u_teid = state.s11_teid or 0
+    s1u_teid = state.sgw_s1u_teid or 0
     kasme = state.kasme or b"\x00" * 32
     pdu = s1ap.initial_context_setup_request(
         mme_ue_id=state.mme_ue_id,
