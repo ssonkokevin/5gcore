@@ -485,6 +485,9 @@ def protect_downlink(plain_nas: bytes, ks_nas_int: bytes, ks_nas_enc: bytes,
     parts.append(seq_num)
     parts.extend(ciphertext)
     return bytes(parts)
+
+
+def parse_activate_default_eps_bearer_context_accept(data: bytes) -> bool:
     """Parse Activate Default EPS Bearer Context Accept (TS 24.301 9.4.1.3)."""
     if len(data) < 2:
         return False

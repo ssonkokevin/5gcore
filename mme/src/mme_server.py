@@ -52,6 +52,7 @@ from corelib import sls  # noqa: E402
 from corelib import wire  # noqa: E402
 from lib.codecs import lcsap, nas, s1ap  # noqa: E402
 from corelib.milenage import nea2_decrypt, nia2_mac  # noqa: E402
+from eps_nas import (  # noqa: E402
     ATTACH_ACCEPT, ATTACH_COMPLETE, ATTACH_REQUEST,
     AUTHENTICATION_REQUEST, AUTHENTICATION_RESPONSE, AUTHENTICATION_REJECT,
     AUTHENTICATION_FAILURE,
@@ -793,14 +794,11 @@ def _unwrap_uplink_nas(nas_pdu: bytes, ks_nas_int: bytes, ks_nas_enc: bytes) -> 
     if sec_hdr in (0x02, 0x04):
         payload = nea2_decrypt(ks_nas_enc, count=count, bearer=0, direction=0,
                                data=payload)
-    # Rebuild as plain NAS: 0x07 | msg_type | ...
-    inner = bytearray()
-    inner.append(PROTOCOL_DISCRIMINATOR_EMM | (SECURITY_HEADER_PLAIN << 4))
-    inner.extend(payload)
-    return bytes(inner)
+    # payload is already a complete plain NAS message (07 <type> ...)
+    return payload
 
 
-def _handle_uplink_nas(message: s1ap.S1apMessage,"
+def _handle_uplink_nas(message: s1ap.S1apMessage,
                        connection: wire.Connection) -> None:
     """Handle Uplink NAS Transport from UE - Authentication Response,
     Authentication Failure, Security Mode Complete, Attach Complete."""
