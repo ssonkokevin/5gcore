@@ -97,9 +97,10 @@ class BearerContext:
     """One EPS bearer for a UE."""
     imsi: str
     eps_bearer_id: int
-    enb_teid: int          # S1-U TEID from eNB (UL)
-    enb_ip: str            # eNB S1-U IP
+    enb_teid: int          # S1-U TEID the eNB uses in uplink GTP-U (SGW S1-U TEID)
+    enb_ip: str            # eNB S1-U IP (learned from first UL packet / Modify Bearer)
     enb_port: int          # eNB S1-U UDP port
+    enb_dl_teid: int       # eNB downlink GTP-U TEID (from Modify Bearer)
     sgw_s1u_teid: int      # SGW S1-U TEID (DL to eNB)
     sgw_s1u_ip: str        # SGW S1-U IP
     pgw_s5s8_u_teid: int   # S5/S8-U TEID to PGW
@@ -294,6 +295,20 @@ class S11Server:
         imsi_ie_val = find_ie(message, IE_IMSI)
         imsi = decode_imsi(imsi_ie_val.data) if imsi_ie_val else "unknown"
         logger.info("SGW: Modify Bearer Request for IMSI %s (seq=%d)", imsi, seq)
+        bearer = None
+        with bearers_lock:
+            bearer = bearers.get(imsi)
+        if bearer is not None:
+            bearer_ie = find_ie(message, IE_BEARER_CONTEXT)
+            if bearer_ie is not None and bearer_ie.data:
+                inner = decode_gtpc_ies(bearer_ie.data)
+                fteid = next((ie for ie in inner if ie.type == IE_F_TEID), None)
+                if fteid is not None and len(fteid.data) >= 9:
+                    bearer.enb_dl_teid = struct.unpack("!I", fteid.data[1:5])[0]
+                    bearer.enb_ip = f"{fteid.data[5]}.{fteid.data[6]}.{fteid.data[7]}.{fteid.data[8]}"
+                    bearer.enb_port = SGW_S1U_PORT
+                    logger.info("SGW: updated bearer for IMSI %s: eNB DL TEID=%d, IP=%s",
+                                imsi, bearer.enb_dl_teid, bearer.enb_ip)
         response = Gtpv2cMessage(
             header=Gtpv2cHeader(
                 version=2, msg_type=MSG_MODIFY_BEARER_RESPONSE,
@@ -539,10 +554,10 @@ class GtuForwarder:
         if bearer is None:
             self.stats["unknown_teid"] += 1
             return
-        # Re-encapsulate with SGW S1-U TEID for the eNB
+        # Re-encapsulate with the eNB downlink GTP-U TEID (from Modify Bearer)
         inner = packet[8:]
         gtpu_header = struct.pack("!BBH", 0x30, 255, len(inner))
-        gtpu_header += struct.pack("!I", bearer.sgw_s1u_teid)
+        gtpu_header += struct.pack("!I", bearer.enb_dl_teid)
         gtpu_header += b"\x00\x00\x00"  # sequence + N-PDU + spare
         self.s1u_sock.sendto(gtpu_header + inner, (bearer.enb_ip, bearer.enb_port or SGW_S1U_PORT))
         self.stats["downlink_packets"] += 1
@@ -622,9 +637,10 @@ def _handle_pgw_create_session_response(
     bearer = BearerContext(
         imsi=imsi,
         eps_bearer_id=5,
-        enb_teid=0,  # will be set when eNB sends first UL packet
+        enb_teid=sgw_s11_teid,  # eNB sends uplink GTP-U to the SGW S1-U TEID
         enb_ip="0.0.0.0",
         enb_port=0,
+        enb_dl_teid=0,  # set by S11 Modify Bearer (eNB downlink endpoint)
         sgw_s1u_teid=sgw_s1u_teid,
         sgw_s1u_ip="172.30.0.2",  # SGW S1-U IP
         pgw_s5s8_u_teid=pgw_s5s8_u_teid,

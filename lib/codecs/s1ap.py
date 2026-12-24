@@ -24,6 +24,8 @@ component that owns the association.
 
 from __future__ import annotations
 
+import socket
+import struct
 import threading
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
@@ -46,6 +48,7 @@ PROC_DOWNLINK_UE_ASSOCIATED_LPPA = 44
 PROC_UPLINK_UE_ASSOCIATED_LPPA = 45
 PROC_DOWNLINK_NON_UE_ASSOCIATED_LPPA = 46
 PROC_UPLINK_NON_UE_ASSOCIATED_LPPA = 47
+PROC_INITIAL_CONTEXT_SETUP = 9
 
 IE_MME_UE_S1AP_ID = 0
 IE_CAUSE = 2
@@ -72,6 +75,14 @@ IE_RRC_ESTABLISHMENT_CAUSE = 134
 IE_DEFAULT_PAGING_DRX = 137
 IE_LPPA_PDU = 147
 IE_ROUTING_ID = 148
+# Initial Context Setup Request / Response IEs (TS 36.413, lab ASN.1 numbering)
+IE_UE_AGGREGATE_MAX_BITRATE = 66
+IE_UE_SECURITY_CAPABILITIES = 107
+IE_SECURITY_KEY = 73
+IE_E_RAB_TO_BE_SETUP_LIST_CTXT_SU_REQ = 24
+IE_E_RAB_TO_BE_SETUP_ITEM_CTXT_SU_REQ = 52
+IE_E_RAB_SETUP_LIST_CTXT_SU_RES = 51
+IE_E_RAB_SETUP_ITEM_CTXT_SU_RES = 50
 
 INITIATING = "initiatingMessage"
 SUCCESSFUL = "successfulOutcome"
@@ -296,6 +307,118 @@ def initial_ue_message(enb_ue_id: int, nas_pdu: bytes,
         ies.append(_ie(IE_S_TMSI, CRITICALITY_REJECT, "S-TMSI",
                        _check_s_tmsi(s_tmsi)))
     return _pdu(INITIATING, PROC_INITIAL_UE_MESSAGE, "InitialUEMessage", ies)
+
+
+def _ipv4_to_bits(ip: str) -> Tuple[int, int]:
+    return int.from_bytes(bytes(int(p) for p in ip.split(".")), "big"), 32
+
+
+def _bits_to_ipv4(value: int) -> str:
+    return ".".join(str((value >> shift) & 0xFF) for shift in (24, 16, 8, 0))
+
+
+def initial_context_setup_request(
+    mme_ue_id: int,
+    enb_ue_id: int,
+    e_rab_id: int,
+    qci: int,
+    s1u_ip: str,
+    s1u_teid: int,
+    kasme: bytes,
+    ue_sec_cap: Optional[Tuple[Tuple[int, int], Tuple[int, int]]] = None,
+) -> bytes:
+    """Build an InitialContextSetupRequest carrying one default E-RAB.
+
+    The E-RAB to be setup list tells the eNB the SGW S1-U endpoint (transport
+    layer address + GTP-TEID) to use for uplink user plane packets toward the
+    SGW, and the QoS (QCI) for the bearer.
+    """
+    _check_id(mme_ue_id, MAX_MME_UE_S1AP_ID, "an MME UE S1AP identity")
+    _check_id(enb_ue_id, MAX_ENB_UE_S1AP_ID, "an eNB UE S1AP identity")
+    _check_id(e_rab_id, 0xF, "an E-RAB identity")
+    _check_id(qci, 255, "a QCI")
+    s1u_ip_int, s1u_bits = _ipv4_to_bits(s1u_ip)
+    teid_bytes = struct.pack("!I", s1u_teid)
+    kasme = _check_octets(kasme, "a KASME", 32, 32)
+    if ue_sec_cap is None:
+        ue_sec_cap = ((1 << 1, 16), (1 << 1, 16))
+    (enc_val, enc_bits), (int_val, int_bits) = ue_sec_cap
+    ies = [
+        _ie(IE_MME_UE_S1AP_ID, CRITICALITY_REJECT, "MME-UE-S1AP-ID", mme_ue_id),
+        _ie(IE_ENB_UE_S1AP_ID, CRITICALITY_REJECT, "ENB-UE-S1AP-ID", enb_ue_id),
+        _ie(IE_UE_AGGREGATE_MAX_BITRATE, CRITICALITY_REJECT,
+            "UEAggregateMaximumBitrate", {
+                "uEaggregateMaximumBitRateDL": 10000,
+                "uEaggregateMaximumBitRateUL": 10000,
+            }),
+        _ie(IE_E_RAB_TO_BE_SETUP_LIST_CTXT_SU_REQ, CRITICALITY_REJECT,
+            "E-RABToBeSetupListCtxtSUReq", [
+                _ie(IE_E_RAB_TO_BE_SETUP_ITEM_CTXT_SU_REQ, CRITICALITY_REJECT,
+                    "E-RABToBeSetupItemCtxtSUReq", {
+                        "e-RAB-ID": e_rab_id,
+                        "e-RABlevelQoSParameters": {
+                            "qCI": qci,
+                            "allocationRetentionPriority": {
+                                "priorityLevel": 8,
+                                "pre-emptionCapability": "may-trigger-pre-emption",
+                                "pre-emptionVulnerability": "pre-emptable",
+                            },
+                        },
+                        "transportLayerAddress": (s1u_ip_int, s1u_bits),
+                        "gTP-TEID": teid_bytes,
+                    }),
+            ]),
+        _ie(IE_UE_SECURITY_CAPABILITIES, CRITICALITY_REJECT,
+            "UESecurityCapabilities", {
+                "encryptionAlgorithms": (enc_val, enc_bits),
+                "integrityProtectionAlgorithms": (int_val, int_bits),
+            }),
+        _ie(IE_SECURITY_KEY, CRITICALITY_REJECT, "SecurityKey",
+            (int.from_bytes(kasme, "big"), 256)),
+    ]
+    return _pdu(INITIATING, PROC_INITIAL_CONTEXT_SETUP,
+                "InitialContextSetupRequest", ies)
+
+
+def initial_context_setup_response_erabs(
+    message: S1apMessage,
+) -> List[Tuple[int, int, str]]:
+    """Extract [(e_rab_id, dl_teid, dl_ip)] from an InitialContextSetupResponse.
+
+    Each entry is the eNB's downlink S1-U endpoint for one bearer: the GTP-TEID
+    and transport layer address the MME must signal to the SGW (Modify Bearer)
+    so downlink user plane reaches the eNB.
+    """
+    out: List[Tuple[int, int, str]] = []
+    items = message.ie("E-RABSetupListCtxtSURes")
+    if not items:
+        return out
+    for item in items:
+        container = item if isinstance(item, dict) else {}
+        value = container.get("value", container)
+        if isinstance(value, tuple) and len(value) == 2:
+            _type_name, value = value
+        if not isinstance(value, dict):
+            continue
+        e_rab_id = value.get("e-RAB-ID")
+        tla = value.get("transportLayerAddress")
+        gtpu = value.get("gTP-TEID")
+        if e_rab_id is None or tla is None or gtpu is None:
+            continue
+        if isinstance(tla, tuple):
+            tla_val = tla[0]
+        else:
+            tla_val = tla
+        try:
+            dl_ip = _bits_to_ipv4(int(tla_val))
+        except (TypeError, ValueError):
+            continue
+        try:
+            dl_teid = int.from_bytes(bytes(gtpu), "big")
+        except (TypeError, ValueError):
+            continue
+        out.append((int(e_rab_id), dl_teid, dl_ip))
+    return out
 
 
 def _nas_transport(procedure: int, name: str, mme_ue_id: int, enb_ue_id: int,

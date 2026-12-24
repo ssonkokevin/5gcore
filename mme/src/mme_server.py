@@ -170,6 +170,9 @@ class AttachState:
     sqn: Optional[int] = None
     s11_teid: Optional[int] = None
     sgw_c_addr: Optional[Tuple[str, int]] = None
+    sgw_s1u_ip: Optional[str] = None
+    enb_dl_teid: Optional[int] = None
+    enb_dl_ip: Optional[str] = None
     eps_bearer_id: int = 5
     pdn_ipv4: Optional[str] = None
     ue_network_capability: bytes = field(default_factory=bytes)
@@ -310,6 +313,37 @@ class S11Client:
                     response, _ = self._responses.pop(seq)
                     return response
             time.sleep(0.05)
+        return None
+
+    def send_modify_bearer_request(self, imsi: str, bearer_ies: List,
+                                   remote_teid: int, timeout: float = 5.0
+                                   ) -> Optional[Gtpv2cMessage]:
+        """Send a Modify Bearer Request, wait for the response."""
+        seq = self.next_sequence()
+        pending = PendingS11(sequence=seq, imsi=imsi,
+                             msg_type=MSG_MODIFY_BEARER_REQUEST)
+        with self._pending_lock:
+            self._pending[seq] = pending
+        msg = Gtpv2cMessage(
+            header=Gtpv2cHeader(
+                version=2, msg_type=MSG_MODIFY_BEARER_REQUEST,
+                msg_len=0, teid=remote_teid, sequence=seq,
+                has_teid=True, has_sequence=True,
+            ),
+            ies=bearer_ies,
+        )
+        self.sock.sendto(msg.encode(), (self.host, self.port))
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with self._response_lock:
+                if seq in self._responses:
+                    response, _ = self._responses.pop(seq)
+                    with self._pending_lock:
+                        self._pending.pop(seq, None)
+                    return response
+            time.sleep(0.05)
+        with self._pending_lock:
+            self._pending.pop(seq, None)
         return None
 
     def handle_modify_bearer_request(self, message: Gtpv2cMessage,
@@ -558,8 +592,10 @@ def _run_attach_flow(imsi: str) -> None:
         # Extract SGW-C F-TEID from response
         sgw_fteid = find_ie(response, IE_F_TEID)
         if sgw_fteid:
-            # TEID is octets 1-4 after the octet0/flags
+            # F-TEID IE: octet0 flags, TEID (octets 1-4), IPv4 (octets 5-8)
             state.s11_teid = struct.unpack("!I", sgw_fteid.data[1:5])[0]
+            if len(sgw_fteid.data) >= 9:
+                state.sgw_s1u_ip = f"{sgw_fteid.data[5]}.{sgw_fteid.data[6]}.{sgw_fteid.data[7]}.{sgw_fteid.data[8]}"
         state.sgw_c_addr = (SGW_C_HOST, SGW_C_PORT)
         # Prefer the PDN address returned by the SGW/PGW so the UE IP matches the
         # bearer the PGW actually anchored; fall back to the MME's allocation.
@@ -671,6 +707,9 @@ def _run_attach_flow(imsi: str) -> None:
         logger.info("attach flow: attach complete for IMSI %s, PDU session active",
                     imsi)
 
+        # Step 10: S1AP Initial Context Setup (radio bearer) + S11 Modify Bearer
+        _setup_default_bearer(state)
+
     except Exception:
         logger.exception("attach flow: error for IMSI %s", imsi)
 
@@ -682,6 +721,85 @@ def _send_downlink_nas(state: AttachState, nas_pdu: bytes) -> None:
         enb_ue_id=state.enb_ue_id,
         nas_pdu=nas_pdu)
     state.association.connection.send(pdu)
+
+
+def _get_attach_state_by_mme_id(mme_ue_id: int) -> Optional[AttachState]:
+    with attach_lock:
+        for state in attach_states.values():
+            if state.mme_ue_id == mme_ue_id:
+                return state
+    return None
+
+
+def _handle_initial_context_setup_response(message: s1ap.S1apMessage) -> None:
+    """Store the eNB downlink S1-U endpoint from an InitialContextSetupResponse."""
+    mme_ue_id, _enb_ue_id = s1ap.ue_ids(message)
+    if mme_ue_id is None:
+        return
+    state = _get_attach_state_by_mme_id(mme_ue_id)
+    if state is None:
+        return
+    for e_rab_id, dl_teid, dl_ip in s1ap.initial_context_setup_response_erabs(message):
+        state.enb_dl_teid = dl_teid
+        state.enb_dl_ip = dl_ip
+        logger.info("bearer setup: ICS response for IMSI %s e-RAB=%d, eNB DL TEID=%d, IP=%s",
+                    state.imsi, e_rab_id, dl_teid, dl_ip)
+
+
+def _setup_default_bearer(state: AttachState) -> None:
+    """Set up the default EPS bearer: S1AP Initial Context Setup + S11 Modify Bearer."""
+    imsi = state.imsi
+    s1u_ip = state.sgw_s1u_ip or "172.30.0.2"
+    s1u_teid = state.s11_teid or 0
+    kasme = state.kasme or b"\x00" * 32
+    pdu = s1ap.initial_context_setup_request(
+        mme_ue_id=state.mme_ue_id,
+        enb_ue_id=state.enb_ue_id,
+        e_rab_id=state.eps_bearer_id,
+        qci=9,
+        s1u_ip=s1u_ip,
+        s1u_teid=s1u_teid,
+        kasme=kasme,
+    )
+    state.association.connection.send(pdu)
+    logger.info("bearer setup: InitialContextSetupRequest sent for IMSI %s, "
+                "SGW S1-U %s TEID=%d, e-RAB=%d",
+                imsi, s1u_ip, s1u_teid, state.eps_bearer_id)
+
+    # Wait for the eNB's InitialContextSetupResponse (eNB downlink endpoint).
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        state_ref = _get_attach_state(imsi)
+        if state_ref is None:
+            return
+        if state_ref.enb_dl_teid:
+            break
+        time.sleep(0.1)
+    else:
+        logger.error("bearer setup: InitialContextSetupResponse timeout for IMSI %s", imsi)
+        return
+
+    state_ref = _get_attach_state(imsi)
+    if state_ref is None or not state_ref.enb_dl_teid:
+        return
+
+    # Signal the SGW where downlink user plane reaches the eNB.
+    bearer_ies = [
+        imsi_ie(state_ref.imsi),
+        bearer_context_ie([
+            fteid_ie(state_ref.enb_dl_teid, state_ref.enb_dl_ip or "172.30.0.2"),
+        ]),
+    ]
+    response = s11_client.send_modify_bearer_request(
+        imsi=state_ref.imsi, bearer_ies=bearer_ies,
+        remote_teid=state_ref.s11_teid or 0)
+    if response is None:
+        logger.error("bearer setup: Modify Bearer Request timeout for IMSI %s", imsi)
+        return
+    cause = find_ie(response, IE_CAUSE)
+    cause_val = cause.data[0] if cause else 0
+    logger.info("bearer setup: Modify Bearer Response for IMSI %s, cause=%d",
+                imsi, cause_val)
 
 
 def _handle_initial_ue(message: s1ap.S1apMessage,
@@ -915,6 +1033,10 @@ class MmeS1Server(s1_link.S1Server):
             return None
         if message.procedure == s1ap.PROC_UPLINK_NAS_TRANSPORT:
             _handle_uplink_nas(message, connection)
+            return None
+        if message.procedure == s1ap.PROC_INITIAL_CONTEXT_SETUP:
+            if message.kind == s1ap.SUCCESSFUL:
+                _handle_initial_context_setup_response(message)
             return None
         if message.procedure == s1ap.PROC_UPLINK_UE_ASSOCIATED_LPPA:
             self._uplink_lppa(message)
