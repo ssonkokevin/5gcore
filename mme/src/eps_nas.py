@@ -463,7 +463,28 @@ def parse_ue_network_capability(data: bytes) -> bytes:
     if ie_len > 0 and idx + 1 + ie_len <= len(data):
         return bytes(data[idx + 1:idx + 1 + ie_len])
     return b""
-def parse_activate_default_eps_bearer_context_accept(data: bytes) -> bool:
+def protect_downlink(plain_nas: bytes, ks_nas_int: bytes, ks_nas_enc: bytes,
+                    count: int = 1, bearer: int = 0) -> bytes:
+    """Protect a downlink NAS message: cipher with EEA2, MAC with EIA2.
+
+    Returns: header(0x27) | MAC(4) | SN(1) | ciphertext
+    """
+    from corelib.milenage import nea2_encrypt, nia2_mac
+
+    seq_num = count & 0xFF
+    # Cipher the plain NAS with EEA2 (downlink, direction=1)
+    ciphertext = nea2_encrypt(ks_nas_enc, count=count, bearer=bearer,
+                              direction=1, data=plain_nas)
+    # MAC over seq_num || ciphertext (downlink, direction=1)
+    mac_input = bytes([seq_num]) + ciphertext
+    mac = nia2_mac(ks_nas_int, count=count, bearer=bearer, direction=1,
+                   data=mac_input)
+    parts = bytearray()
+    parts.append(PROTOCOL_DISCRIMINATOR_EMM | (0x02 << 4))  # 0x27
+    parts.extend(mac[:4])
+    parts.append(seq_num)
+    parts.extend(ciphertext)
+    return bytes(parts)
     """Parse Activate Default EPS Bearer Context Accept (TS 24.301 9.4.1.3)."""
     if len(data) < 2:
         return False

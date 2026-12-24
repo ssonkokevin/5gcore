@@ -51,7 +51,7 @@ from corelib import diameter as d  # noqa: E402
 from corelib import sls  # noqa: E402
 from corelib import wire  # noqa: E402
 from lib.codecs import lcsap, nas, s1ap  # noqa: E402
-from eps_nas import (  # noqa: E402
+from corelib.milenage import nea2_decrypt, nia2_mac  # noqa: E402
     ATTACH_ACCEPT, ATTACH_COMPLETE, ATTACH_REQUEST,
     AUTHENTICATION_REQUEST, AUTHENTICATION_RESPONSE, AUTHENTICATION_REJECT,
     AUTHENTICATION_FAILURE,
@@ -66,6 +66,7 @@ from eps_nas import (  # noqa: E402
     parse_activate_default_eps_bearer_context_accept,
     attach_accept, authentication_request, security_mode_command,
     activate_default_eps_bearer_context_request,
+    protect_downlink,
     derive_nas_keys,
 )
 from s11 import (  # noqa: E402
@@ -645,6 +646,9 @@ def _run_attach_flow(imsi: str) -> None:
             eps_bearer_id=state.eps_bearer_id,
             pdn_ipv4=state.pdn_ipv4 or "10.60.0.2",
             apn=apn)
+        # Protect Attach Accept: cipher + integrity (downlink COUNT 1)
+        accept_msg = protect_downlink(accept_msg, state.ks_nas_int,
+                                     state.ks_nas_enc, count=1)
         _send_downlink_nas(state, accept_msg)
         logger.info("attach flow: Attach Accept sent to IMSI %s, PDN IP=%s",
                     imsi, state.pdn_ipv4)
@@ -761,13 +765,48 @@ def _res_matches(res_star: bytes, xres: bytes) -> bool:
     return res_star == xres[:len(res_star)]
 
 
-def _handle_uplink_nas(message: s1ap.S1apMessage,
+def _unwrap_uplink_nas(nas_pdu: bytes, ks_nas_int: bytes, ks_nas_enc: bytes) -> Optional[bytes]:
+    """Unwrap a protected uplink NAS PDU. Returns the inner (plain) NAS PDU
+    or None on MAC failure. Plain PDUs are returned as-is."""
+    if len(nas_pdu) < 2:
+        return None
+    header_byte = nas_pdu[0]
+    sec_hdr = (header_byte >> 4) & 0x0F
+    # Plain NAS (0x00) — no protection
+    if sec_hdr == SECURITY_HEADER_PLAIN:
+        return nas_pdu
+    # Protected: header(1) | MAC(4) | SN(1) | payload
+    if len(nas_pdu) < 7:
+        return None
+    mac = nas_pdu[1:5]
+    seq_num = nas_pdu[5]
+    payload = nas_pdu[6:]
+    count = seq_num  # overflow=0 for first SMC
+    # Verify EIA2 MAC (uplink, direction=0)
+    expected_mac = nia2_mac(ks_nas_int, count=count, bearer=0, direction=0,
+                            data=bytes([seq_num]) + payload)
+    if mac != expected_mac[:4]:
+        logger.warning("uplink NAS: MAC mismatch (got %s, expected %s)",
+                       mac.hex(), expected_mac[:4].hex())
+        return None
+    # Decrypt if ciphered (0x27, 0x47)
+    if sec_hdr in (0x02, 0x04):
+        payload = nea2_decrypt(ks_nas_enc, count=count, bearer=0, direction=0,
+                               data=payload)
+    # Rebuild as plain NAS: 0x07 | msg_type | ...
+    inner = bytearray()
+    inner.append(PROTOCOL_DISCRIMINATOR_EMM | (SECURITY_HEADER_PLAIN << 4))
+    inner.extend(payload)
+    return bytes(inner)
+
+
+def _handle_uplink_nas(message: s1ap.S1apMessage,"
                        connection: wire.Connection) -> None:
     """Handle Uplink NAS Transport from UE - Authentication Response,
     Authentication Failure, Security Mode Complete, Attach Complete."""
     mme_ue_id, enb_ue_id = s1ap.ue_ids(message)
-    nas_pdu = s1ap.nas_pdu(message)
-    if nas_pdu is None:
+    nas_pdu_raw = s1ap.nas_pdu(message)
+    if nas_pdu_raw is None:
         return
 
     # Find the UE
@@ -779,6 +818,13 @@ def _handle_uplink_nas(message: s1ap.S1apMessage,
                 break
     if state is None:
         logger.warning("uplink NAS: no attach state for MME-UE-ID %d", mme_ue_id)
+        return
+
+    # Unwrap protected uplink NAS if needed
+    nas_pdu = _unwrap_uplink_nas(nas_pdu_raw, state.ks_nas_int, state.ks_nas_enc)
+    if nas_pdu is None:
+        logger.warning("uplink NAS: MAC verification failed for IMSI %s (%d octets): %s",
+                       state.imsi, len(nas_pdu_raw), nas_pdu_raw.hex())
         return
 
     try:
