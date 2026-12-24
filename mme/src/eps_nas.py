@@ -335,36 +335,42 @@ def activate_default_eps_bearer_context_request(
     eps_bearer_id: int = 5, pdn_ipv4: str = "10.60.0.2",
     apn: str = "internet", ul_ambr: int = 10_000_000,
     dl_ambr: int = 10_000_000) -> bytes:
-    """Encode Activate Default EPS Bearer Context Request (TS 24.301 9.4.1.2)."""
+    """Encode Activate Default EPS Bearer Context Request (TS 24.301 9.4.1.2).
+
+IE identifiers (TS 24.301 9.9, ESM):
+    EPS bearer identity   0xF1  (1 octet EBI)
+    PDN type              0x2B  (1 octet: 0x01 IPv4, 0x02 IPv6, 0x03 IPv4v6)
+    PDN address/length    0x4B  (IPv4: 4 octets)
+    Access point name     0x07  (label-encoded)
+    Negotiated QoS        0x21  (optional)
+    Negotiated T3512      0x03  (optional, 3 octets)
+"""
     parts = bytearray()
 
-    # EPS bearer identity (9.9.3.24): bits 1-4 = EBI, bits 5-8 = spare
-    parts.append((eps_bearer_id & 0x0F) | 0xF0)
+    # EPS bearer identity (9.9.3.24)
+    parts.append(0xF1)
+    parts.append(eps_bearer_id & 0x0F)
 
-    # PDN address (9.9.3.13): IPv4
+    # PDN type (9.9.5.1): IPv4 = 0x01
+    parts.append(0x2B)
+    parts.append(0x01)
+    parts.append(0x01)
+
+    # PDN address/length (9.9.3.13): IPv4, 4 octets
     parts_ipv4 = bytes(int(p) for p in pdn_ipv4.split("."))
-    parts.append(0x81)  # IPv4, 4 octets
+    parts.append(0x4B)
     parts.append(len(parts_ipv4))
     parts.extend(parts_ipv4)
 
-    # APN (9.9.3.17)
+    # Access point name (9.9.3.17)
     labels = apn.split(".")
     apn_bytes = bytearray()
     for label in labels:
         apn_bytes.append(len(label))
         apn_bytes.extend(label.encode("ascii"))
+    parts.append(0x07)
     parts.append(len(apn_bytes))
     parts.extend(apn_bytes)
-
-    # Negotiated QoS (9.9.4.18)
-    qos = struct.pack("!BBBB", QCI_DEFAULT, 0x00, 0x00, 0x00)
-    parts.append(len(qos))
-    parts.extend(qos)
-
-    # Negotiated T3512 (9.9.4.10): 3 octets, periodic TAU timer
-    t3512 = bytes([0x01, 0x00, 0x00])  # 1 hour, decimal
-    parts.append(len(t3512))
-    parts.extend(t3512)
 
     return bytes(parts)
 
