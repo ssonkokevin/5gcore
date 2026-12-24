@@ -188,74 +188,20 @@ def derive_nas_keys(kasme: bytes, count: int = 0, bearer: int = 0,
 # EMM messages
 # ---------------------------------------------------------------------------
 
-def attach_accept(imsi: str, guti: str, tai: bytes, eps_bearer_id: int = 5,
-                  pdn_ipv4: str = "10.60.0.2", apn: str = "internet",
-                  ul_ambr: int = 10_000_000, dl_ambr: int = 10_000_000,
-                  ksi: int = NAS_KSI_NO_KEY_AVAILABLE) -> bytes:
-    """Encode an Attach Accept (TS 24.301 9.2.1.2).
-
-    Mandatory IEs:
-    - EPS attach result
-    - TAI list
-    - GUTI
-    - MS identity (for GUTI reallocation, optional)
-    - ESM message container (Activate Default EPS Bearer Context Request)
-
-    Optional but recommended:
-    - PDN address
-    - APN
-    - Negotiated QoS
-    - Negotiated T3512
-    - T3402 value
-    - DRX parameter
-    """
-    parts = bytearray()
-
-    # Octet 1: Protocol discriminator + security header type
-    parts.append(PROTOCOL_DISCRIMINATOR_EMM | (SECURITY_HEADER_PLAIN << 4))
-    # Octet 2: Message type (Attach Accept = 0x42)
-    parts.append(ATTACH_ACCEPT)
-
-    # EPS attach result (9.9.3.2): bits 1-3 = result, bit 4 = spare, bit 5 = CS domain
-    parts.append(ATTACH_RESULT_EPS & 0x0F)  # spare=0, result=0b001 (EPS only)
-
-    # TAI list (9.9.3.15): type of list = "one PLMN, no TAC"
-    plmn = tai[:3]
-    parts.append(0x00)  # type of list = 0 (one PLMN, no TAC)
-    parts.extend(plmn)
-
-    # GUTI (9.9.3.4): MME code (1), M-TMSI (4)
-    parts.append(0x01)  # MME code placeholder
-    parts.extend(bytes([0xAA, 0xBB, 0xCC, 0xDD]))  # M-TMSI placeholder
-
-    # ESM message container (9.9.3.19)
+def attach_accept(tai: bytes, eps_bearer_id: int = 5, pdn_ipv4: str = "10.60.0.2",
+                  apn: str = "internet", pti: int = 1,
+                  m_tmsi: bytes = b"\x00\x00\x00\x01") -> bytes:
+    """Attach Accept, TS 24.301 8.2.1. tai is PLMN (3 octets) + TAC (2 octets)."""
     esm = activate_default_eps_bearer_context_request(
-        eps_bearer_id=eps_bearer_id, pdn_ipv4=pdn_ipv4, apn=apn,
-        ul_ambr=ul_ambr, dl_ambr=dl_ambr)
-    parts.append(len(esm))
-    parts.extend(esm)
-
-    # PDN address (9.9.3.13): IPv4, 4 octets
-    parts_ipv4 = bytes(int(p) for p in pdn_ipv4.split("."))
-    parts.append(0x81)  # IPv4, 4 octets
-    parts.append(len(parts_ipv4))
-    parts.extend(parts_ipv4)
-
-    # APN (9.9.3.17)
-    labels = apn.split(".")
-    apn_bytes = bytearray()
-    for label in labels:
-        apn_bytes.append(len(label))
-        apn_bytes.extend(label.encode("ascii"))
-    parts.append(len(apn_bytes))
-    parts.extend(apn_bytes)
-
-    # Negotiated QoS (9.9.4.18): QCI 9, UL/DL MBR/GBR
-    qos = struct.pack("!BBBB", QCI_DEFAULT, 0x00, 0x00, 0x00)
-    parts.append(len(qos))
-    parts.extend(qos)
-
-    return bytes(parts)
+        eps_bearer_id=eps_bearer_id, pdn_ipv4=pdn_ipv4, apn=apn, pti=pti)
+    plmn = tai[:3]
+    guti = b"\xf6" + plmn + b"\x00\x01" + b"\x01" + m_tmsi   # MMEGI 1, MMEC 1
+    return (bytes([PROTOCOL_DISCRIMINATOR_EMM, ATTACH_ACCEPT,
+                   ATTACH_RESULT_EPS,            # EPS only
+                   0x49])                        # T3412 = 54 minutes
+            + bytes([6, 0x00]) + tai             # TAI list: one TAI
+            + len(esm).to_bytes(2, "big") + esm  # ESM message container (LV-E)
+            + bytes([0x50, len(guti)]) + guti)   # GUTI
 
 
 def authentication_request(rand: bytes, autn: bytes,
@@ -333,47 +279,19 @@ def security_mode_command(ks_nas_int: bytes, ks_nas_enc: bytes,
 
 def activate_default_eps_bearer_context_request(
     eps_bearer_id: int = 5, pdn_ipv4: str = "10.60.0.2",
-    apn: str = "internet", ul_ambr: int = 10_000_000,
-    dl_ambr: int = 10_000_000) -> bytes:
-    """Encode Activate Default EPS Bearer Context Request (TS 24.301 9.4.1.2).
+    apn: str = "internet", pti: int = 1) -> bytes:
+    """Activate Default EPS Bearer Context Request, TS 24.301 8.3.6.
 
-IE identifiers (TS 24.301 9.9, ESM):
-    EPS bearer identity   0xF1  (1 octet EBI)
-    PDN type              0x2B  (1 octet: 0x01 IPv4, 0x02 IPv6, 0x03 IPv4v6)
-    PDN address/length    0x4B  (IPv4: 4 octets)
-    Access point name     0x07  (label-encoded)
-    Negotiated QoS        0x21  (optional)
-    Negotiated T3512      0x03  (optional, 3 octets)
-"""
-    parts = bytearray()
-
-    # EPS bearer identity (9.9.3.24): IEI 0xF1, len 1, value EBI
-    parts.append(0xF1)
-    parts.append(0x01)
-    parts.append(eps_bearer_id & 0x0F)
-
-    # PDN type (9.9.5.1): IEI 0x2B, len 1, IPv4 = 0x01
-    parts.append(0x2B)
-    parts.append(0x01)
-    parts.append(0x01)
-
-    # PDN address/length (9.9.3.13): IEI 0x4B, len 4, IPv4
-    parts_ipv4 = bytes(int(p) for p in pdn_ipv4.split("."))
-    parts.append(0x4B)
-    parts.append(len(parts_ipv4))
-    parts.extend(parts_ipv4)
-
-    # Access point name (9.9.3.17): IEI 0x07, label-encoded value
-    labels = apn.split(".")
-    apn_bytes = bytearray()
-    for label in labels:
-        apn_bytes.append(len(label))
-        apn_bytes.extend(label.encode("ascii"))
-    parts.append(0x07)
-    parts.append(len(apn_bytes))
-    parts.extend(apn_bytes)
-
-    return bytes(parts)
+    Packed per srsRAN's ESM container expectation (validated against srsUE's
+    decoder): EBI (high nibble, low nibble = 0x02 ESM PD), PTI, ESM type 0xC1,
+    EPS QoS (len, QCI), APN (len, label-encoded), PDN address (len, type 1, addr).
+    """
+    name = b"".join(bytes([len(x)]) + x.encode("ascii") for x in apn.split("."))
+    addr = bytes(int(x) for x in pdn_ipv4.split("."))
+    return (bytes([(eps_bearer_id << 4) | 0x02, pti, 0xC1])  # EBI | ESM PD, PTI, type
+            + bytes([1, 9])                                  # EPS QoS: QCI 9
+            + bytes([len(name)]) + name                      # APN
+            + bytes([5, 0x01]) + addr)                       # PDN address: IPv4
 
 
 def parse_attach_complete(data: bytes) -> bool:

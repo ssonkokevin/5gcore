@@ -641,10 +641,9 @@ def _run_attach_flow(imsi: str) -> None:
             return
 
         # Step 8: Send Attach Accept + Activate Default EPS Bearer Context Request
-        guti = f"{ORIGIN_HOST}-{imsi[-4:]}"
         tai = state.cell.plmn + state.tac
         accept_msg = attach_accept(
-            imsi=imsi, guti=guti, tai=tai,
+            tai=tai,
             eps_bearer_id=state.eps_bearer_id,
             pdn_ipv4=state.pdn_ipv4 or "10.60.0.2",
             apn=apn)
