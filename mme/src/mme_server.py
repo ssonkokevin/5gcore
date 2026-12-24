@@ -54,13 +54,15 @@ from lib.codecs import lcsap, nas, s1ap  # noqa: E402
 from eps_nas import (  # noqa: E402
     ATTACH_ACCEPT, ATTACH_COMPLETE, ATTACH_REQUEST,
     AUTHENTICATION_REQUEST, AUTHENTICATION_RESPONSE, AUTHENTICATION_REJECT,
+    AUTHENTICATION_FAILURE,
     SECURITY_MODE_COMMAND, SECURITY_MODE_COMPLETE,
     ACTIVATE_DEFAULT_EPS_BEARER_CONTEXT_REQUEST,
     ACTIVATE_DEFAULT_EPS_BEARER_CONTEXT_ACCEPT,
     PROTOCOL_DISCRIMINATOR_EMM, SECURITY_HEADER_PLAIN,
     NEA_EEA2_AES, NIA_EIA2_AES,
     NasHeader, decode_header, parse_attach_complete,
-    parse_authentication_response, parse_security_mode_complete,
+    parse_authentication_response, parse_authentication_failure,
+    parse_security_mode_complete,
     parse_activate_default_eps_bearer_context_accept,
     attach_accept, authentication_request, security_mode_command,
     activate_default_eps_bearer_context_request,
@@ -572,6 +574,8 @@ def _run_attach_flow(imsi: str) -> None:
         nas_rand = vector.rand
         nas_autn = vector.autn
         auth_msg = authentication_request(rand=nas_rand, autn=nas_autn)
+        logger.info("attach flow: Authentication Request hex=%s (RAND=%s AUTN=%s)",
+                    auth_msg.hex(), nas_rand.hex(), nas_autn.hex())
         _send_downlink_nas(state, auth_msg)
         state.auth_sent = True
         logger.info("attach flow: Authentication Request sent to IMSI %s", imsi)
@@ -793,8 +797,23 @@ def _handle_uplink_nas(message: s1ap.S1apMessage,
                                res_star.hex(), vector.xres.hex())
 
     elif header.message_type == AUTHENTICATION_REJECT:
-        logger.warning("attach: Authentication Failure received for IMSI %s "
+        logger.warning("attach: Authentication Reject received for IMSI %s "
                        "(%d octets): %s", state.imsi, len(nas_pdu), nas_pdu.hex())
+        _remove_attach_state(state.imsi)
+
+    elif header.message_type == AUTHENTICATION_FAILURE:
+        emm_cause, auth_fail_param = parse_authentication_failure(nas_pdu)
+        logger.warning("attach: Authentication Failure received for IMSI %s "
+                       "(cause=0x%02X AUTS=%s) (%d octets): %s",
+                       state.imsi,
+                       emm_cause if emm_cause is not None else -1,
+                       auth_fail_param.hex() if auth_fail_param else None,
+                       len(nas_pdu), nas_pdu.hex())
+        # The UE rejected the network's AUTN (MAC/SQN failure). Reset the auth
+        # attempt so a fresh S6a vector can be used on the next attach attempt.
+        state.auth_sent = False
+        state.auth_verified = False
+        state.vector_index = 0
         _remove_attach_state(state.imsi)
 
     elif header.message_type == SECURITY_MODE_COMPLETE:

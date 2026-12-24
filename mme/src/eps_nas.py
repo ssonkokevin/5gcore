@@ -87,6 +87,7 @@ ATTACH_REJECT = 0x44
 AUTHENTICATION_REQUEST = 0x52
 AUTHENTICATION_RESPONSE = 0x53
 AUTHENTICATION_REJECT = 0x54
+AUTHENTICATION_FAILURE = 0x5C
 SECURITY_MODE_COMMAND = 0x5D
 SECURITY_MODE_COMPLETE = 0x5E
 SECURITY_MODE_REJECT = 0x5F
@@ -110,7 +111,9 @@ NEA_EEA1_SNOW3G = 0b0001
 NEA_EEA2_AES = 0b0010
 
 # Security header type
+SECURITY_HEADER_PLAIN = 0x00  # plain NAS, not integrity protected
 SECURITY_HEADER_PROTECTED = 0x06  # integrity protected and ciphered
+SECURITY_HEADER_TYPE_INTEGRITY_WITH_NEW_EPS_SECURITY_CONTEXT = 0x04  # integrity protected with new EPS security context
 
 # Attach result (TS 24.301 9.9.3.2)
 ATTACH_RESULT_EPS = 0b001
@@ -263,12 +266,15 @@ def authentication_request(rand: bytes, autn: bytes,
     # NAS key set identifier (9.9.3.21): bits 1-3 = KSI, bits 4-8 = spare
     parts.append((ksi & 0x07) | 0xF0)
 
-    # Authentication parameter RAND (9.9.3.2): 16 octets
-    parts.append(len(rand))
+    # Authentication parameter RAND (9.9.3.2): 16 octets (fixed-length, no length octet per srsRAN packing)
     parts.extend(rand)
 
-    # Authentication parameter AUTN (9.9.3.3): 16 octets
-    parts.append(len(autn))
+    # Spare octet required by srsRAN 26.10 liblte Authentication Request unpacking.
+    # TS 24.301 9.4.1.2 does not define this byte, but srsRAN reads one octet between
+    # RAND and AUTN; without it AUTN is shifted by one byte and MAC fails.
+    parts.append(0x00)
+
+    # Authentication parameter AUTN (9.9.3.3): 16 octets (fixed-length, no length octet per srsRAN packing)
     parts.extend(autn)
 
     return bytes(parts)
@@ -280,38 +286,41 @@ def security_mode_command(ks_nas_int: bytes, ks_nas_enc: bytes,
                           ksi: int = 0) -> bytes:
     """Encode Security Mode Command (TS 24.301 9.4.4.2).
 
-    Includes IMEISV request, selected algorithms, and NAS security algorithms
-    IE. The message is integrity protected and ciphered.
+    srsUE requires INTEGRITY_WITH_NEW_EPS_SECURITY_CONTEXT (0x04) header for
+    Security Mode Command (nas.cc:510-525 drops PLAIN_NAS SMC). The outer
+    header carries a 4-byte EIA2 MAC and sequence number; the inner message
+    uses PLAIN_NAS header. MAC is computed over seq_number || inner_message
+    using KS_NAS_int (TS 33.401 Annex B / 128-EIA2).
     """
+    from corelib.milenage import nia2_mac
+
+    # Build inner message (PLAIN_NAS header inside integrity protection)
+    inner = bytearray()
+    inner.append(PROTOCOL_DISCRIMINATOR_EMM | (SECURITY_HEADER_PLAIN << 4))  # 0x70
+    inner.append(SECURITY_MODE_COMMAND)  # 0x5D
+    inner.append((selected_enc << 4) | selected_int)  # Selected NAS algs
+    inner.append((0 << 3) | (ksi & 0x07))  # NAS KSI & spare (tsc_flag=0)
+    inner.append(4)  # UE sec cap length (uea+uia present)
+    inner.append(1 << 5)  # EEA2 bitmap
+    inner.append(1 << 5)  # EIA2 bitmap
+    inner.append(1 << 5)  # UEA2 bitmap
+    inner.append(1 << 5)  # UIA2 bitmap
+    inner.append(0x00)  # IMEISV not requested
+
+    # MAC input: sequence number (0x00) + inner message
+    seq_num = 0x00
+    mac_input = bytes([seq_num]) + bytes(inner)
+
+    # Compute 4-byte EIA2 MAC over seq_num || inner_message
+    mac = nia2_mac(ks_nas_int, count=0, bearer=0, direction=0, data=mac_input)
+
+    # Outer message: PD|sec_hdr_type | MAC(4) | seq_num(1) | inner_message
     parts = bytearray()
-
-    parts.append(PROTOCOL_DISCRIMINATOR_EMM | (SECURITY_HEADER_PROTECTED << 4))
-    parts.append(SECURITY_MODE_COMMAND)
-
-    # NAS key set identifier (9.9.3.21)
-    parts.append((ksi & 0x07) | 0xF0)
-
-    # Spare half octet + security capability (UE)
-    # Encryption algorithms: EEA0-EEA2
-    # Integrity algorithms: EIA0-EIA2
-    ue_sec_cap = bytes([0xF0 | NEA_EEA2_AES, NIA_EIA2_AES])
-    parts.append(len(ue_sec_cap))
-    parts.extend(ue_sec_cap)
-
-    # Selected NAS security algorithms (9.9.3.22)
-    selected = bytes([(selected_enc << 4) | selected_int])
-    parts.append(len(selected))
-    parts.extend(selected)
-
-    # Spare half octet + NAS key set identifier (for retransmission)
-    parts.append((ksi & 0x07) | 0xF0)
-
-    # Spare half octet + selected EPS NAS security algorithms (retransmitted)
-    parts.append(len(selected))
-    parts.extend(selected)
-
-    # Replayed IMEISV request (optional)
-    parts.append(0x00)  # no IMEISV request
+    parts.append(PROTOCOL_DISCRIMINATOR_EMM |
+                 (SECURITY_HEADER_TYPE_INTEGRITY_WITH_NEW_EPS_SECURITY_CONTEXT << 4))  # 0x47
+    parts.extend(mac)
+    parts.append(seq_num)
+    parts.extend(inner)
 
     return bytes(parts)
 
@@ -379,6 +388,32 @@ def parse_authentication_response(data: bytes) -> Optional[bytes]:
     if offset + length > len(data):
         return None
     return bytes(data[offset:offset + length])
+
+
+def parse_authentication_failure(data: bytes) -> Tuple[Optional[int], Optional[bytes]]:
+    """Parse Authentication Failure (TS 24.301 9.4.1.4).
+
+    Returns (emm_cause, auth_fail_param) where auth_fail_param is AUTS on synch
+    failure, or None otherwise.
+    """
+    if len(data) < 4:
+        return None, None
+    header = decode_header(data)
+    if header.message_type != AUTHENTICATION_FAILURE:
+        return None, None
+    offset = 2
+    if offset >= len(data):
+        return None, None
+    emm_cause = data[offset]
+    offset += 1
+    # Authentication Failure Parameter (9.9.3.1): optional AUTS (14 octets)
+    auth_fail_param = None
+    if offset < len(data):
+        length = data[offset]
+        offset += 1
+        if offset + length <= len(data):
+            auth_fail_param = bytes(data[offset:offset + length])
+    return emm_cause, auth_fail_param
 
 
 def parse_security_mode_complete(data: bytes) -> bool:
