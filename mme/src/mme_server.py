@@ -59,7 +59,7 @@ from eps_nas import (  # noqa: E402
     ACTIVATE_DEFAULT_EPS_BEARER_CONTEXT_REQUEST,
     ACTIVATE_DEFAULT_EPS_BEARER_CONTEXT_ACCEPT,
     PROTOCOL_DISCRIMINATOR_EMM, SECURITY_HEADER_PLAIN,
-    NEA_EEA2_AES, NIA_EIA2_AES,
+    NEA_EEA0_NULL, NEA_EEA2_AES, NIA_EIA0_NULL, NIA_EIA2_AES,
     NasHeader, decode_header, parse_attach_complete,
     parse_authentication_response, parse_authentication_failure,
     parse_security_mode_complete,
