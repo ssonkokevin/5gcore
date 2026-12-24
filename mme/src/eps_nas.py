@@ -113,7 +113,7 @@ NEA_EEA2_AES = 0b0010
 # Security header type
 SECURITY_HEADER_PLAIN = 0x00  # plain NAS, not integrity protected
 SECURITY_HEADER_PROTECTED = 0x06  # integrity protected and ciphered
-SECURITY_HEADER_TYPE_INTEGRITY_WITH_NEW_EPS_SECURITY_CONTEXT = 0x04  # integrity protected with new EPS security context
+SECURITY_HEADER_TYPE_INTEGRITY_WITH_NEW_EPS_SECURITY_CONTEXT = 0x03  # integrity protected with new EPS security context (no ciphering)
 
 # Attach result (TS 24.301 9.9.3.2)
 ATTACH_RESULT_EPS = 0b001
