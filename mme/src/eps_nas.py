@@ -441,8 +441,9 @@ def parse_ue_network_capability(data: bytes) -> bytes:
         return b""
     if data[1] != ATTACH_REQUEST:
         return b""
-    # Skip EPS attach type + KSI (1 octet) + EPS mobile identity (LV)
-    idx = 2
+    # Skip EPS attach type + KSI (1 octet) then EPS mobile identity (LV)
+    idx = 2  # attach type + KSI
+    idx += 1
     if idx >= len(data):
         return b""
     # EPS mobile identity: length octet + value
