@@ -97,7 +97,11 @@ def imsi_from_attach_request(nas_pdu: bytes) -> Optional[str]:
         raise NasError(f"an EPS mobile identity is 3..12 octets, not {length}")
     if len(data) < 4 + length:
         raise NasError("the EPS mobile identity runs past the message")
-    identity = data[4:4 + length]
+    return _imsi_from_identity(data[4:4 + length])
+
+
+def _imsi_from_identity(identity: bytes) -> Optional[str]:
+    """The IMSI in an EPS mobile identity value, or None for another type."""
     type_of_identity = identity[0] & 0b111
     if type_of_identity == IDENTITY_GUTI:
         return None
@@ -124,6 +128,17 @@ def imsi_from_attach_request(nas_pdu: bytes) -> Optional[str]:
     if not 6 <= len(digits) <= MAX_IMSI_DIGITS:
         raise NasError(f"an IMSI is 6..{MAX_IMSI_DIGITS} digits, not {len(digits)}")
     return "".join(digits)
+
+
+def imsi_from_identity_response(nas_pdu: bytes) -> Optional[str]:
+    """The IMSI in a plain Identity Response (TS 24.301 8.2.19), or None."""
+    data = bytes(nas_pdu)
+    if len(data) < 3 or data[0] != PROTOCOL_DISCRIMINATOR_EMM or data[1] != 0x56:
+        return None
+    length = data[2]
+    if not 1 <= length <= len(data) - 3:
+        raise NasError("the mobile identity runs past the message")
+    return _imsi_from_identity(data[3:3 + length])
 
 
 def _digit(nibble: int) -> str:
