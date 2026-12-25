@@ -149,6 +149,8 @@ MME_S11_TEID = int(os.getenv("MME_S11_TEID", "0x1000"), 0)
 # S6a (Diameter) to HSS
 HSS_HOST = os.getenv("HSS_HOST", "127.0.0.1")
 HSS_PORT = int(os.getenv("HSS_PORT", "3880"))
+UDM_HOST = os.getenv("UDM_HOST", "s3c-udm")
+UDM_PORT = int(os.getenv("UDM_PORT", "8080"))
 
 # Serving network name for KASME derivation
 SERVING_NETWORK_NAME = os.getenv("SERVING_NETWORK_NAME",
@@ -230,6 +232,27 @@ def allocate_ip(imsi: str) -> str:
         ip = _ip_pool[_ip_index % len(_ip_pool)]
         _ip_index += 1
     return ip
+
+
+def _lookup_static_ip(imsi: str, apn: str = "internet") -> Optional[str]:
+    """Query UDM for a static IPv4 assignment for this IMSI+APN."""
+    try:
+        import urllib.request, json as _json
+        url = f"http://{UDM_HOST}:{UDM_PORT}/subscribers/{imsi}/apn-profiles"
+        with urllib.request.urlopen(url, timeout=3) as resp:
+            profiles = _json.loads(resp.read())
+        for p in profiles or []:
+            if p.get("apn") == apn and p.get("ipv4_addr_alloc") == "static":
+                ip = p.get("static_ipv4")
+                if ip:
+                    return ip
+        # Fall back to first profile with static IP
+        for p in profiles or []:
+            if p.get("ipv4_addr_alloc") == "static" and p.get("static_ipv4"):
+                return p["static_ipv4"]
+    except Exception as exc:
+        logger.warning("UDM static IP lookup failed for %s: %s", imsi, exc)
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -591,7 +614,12 @@ def _run_attach_flow(imsi: str) -> None:
 
         # Step 2: S11 Create Session Request
         apn = os.getenv("SMF_DNN", "internet")
-        pdn_ip = allocate_ip(imsi)
+        static_ip = _lookup_static_ip(imsi, apn)
+        if static_ip:
+            pdn_ip = static_ip
+            logger.info("attach: using static IP %s for IMSI %s", pdn_ip, imsi)
+        else:
+            pdn_ip = allocate_ip(imsi)
         state.pdn_ipv4 = pdn_ip
         seq, response = s11_client.send_create_session(
             imsi=imsi, apn=apn, rat_type=6, pdn_ip=pdn_ip)

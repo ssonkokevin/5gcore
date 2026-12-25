@@ -96,6 +96,7 @@ PGW_S5S8_U_IP = os.getenv("PGW_S5S8_U_IP", "127.0.0.1")
 PGW_TEID_BASE = int(os.getenv("PGW_TEID", "0x3000"), 0)
 PGW_IP_POOL_START = os.getenv("PGW_IP_POOL_START", "10.60.0.2")
 PGW_IP_POOL_SIZE = int(os.getenv("PGW_IP_POOL_SIZE", "254"))
+IP_LEASE_TTL = int(os.getenv("IP_LEASE_TTL", "3600"))  # seconds; dynamic IPs reclaimable after TTL
 PGW_TUN_NAME = os.getenv("PGW_TUN_NAME", "pgw-tun0")
 PGW_GATEWAY = os.getenv("PGW_GATEWAY", "10.60.0.1")
 HTTP_PORT = int(os.getenv("PGW_HTTP_PORT", "8077"))
@@ -390,7 +391,7 @@ def int_to_ip(addr: int) -> str:
 
 _ip_pool: List[str] = []
 _ip_index = 0
-_ip_active: set = set()
+_ip_active: Dict[str, float] = {}  # ip -> allocation timestamp (for lease TTL)
 _ip_lock = threading.Lock()
 
 
@@ -398,7 +399,7 @@ def _init_ip_pool() -> None:
     global _ip_pool, _ip_active
     base = ip_to_int(PGW_IP_POOL_START)
     _ip_pool = [int_to_ip(base + i) for i in range(PGW_IP_POOL_SIZE)]
-    _ip_active = set()
+    _ip_active = {}
 
 
 _init_ip_pool()
@@ -406,14 +407,21 @@ _init_ip_pool()
 
 def allocate_ip(preferred: Optional[str] = None,
                 imsi: Optional[str] = None) -> Optional[str]:
+    import time as _t
+    now = _t.monotonic()
     with _ip_lock:
+        # Reclaim IPs whose lease has expired
+        expired = [ip for ip, ts in _ip_active.items()
+                   if now - ts > IP_LEASE_TTL]
+        for ip in expired:
+            del _ip_active[ip]
         if preferred is not None and preferred in _ip_pool:
             if preferred not in _ip_active:
-                _ip_active.add(preferred)
+                _ip_active[preferred] = now
                 return preferred
         for ip in _ip_pool:
             if ip not in _ip_active:
-                _ip_active.add(ip)
+                _ip_active[ip] = now
                 return ip
         return None
 
@@ -441,7 +449,7 @@ def register_bearer(bearer: BearerCtx) -> None:
         bearers[bearer.imsi] = bearer
         bearers_by_ip[bearer.ip] = bearer
     with _ip_lock:
-        _ip_active.add(bearer.ip)
+        _ip_active[bearer.ip] = __import__("time").monotonic()
 
 
 def remove_bearer(imsi: str) -> None:
@@ -451,7 +459,7 @@ def remove_bearer(imsi: str) -> None:
             bearers_by_ip.pop(bearer.ip, None)
     if bearer is not None:
         with _ip_lock:
-            _ip_active.discard(bearer.ip)
+            _ip_active.pop(bearer.ip, None)
 
 
 def bearer_for_ip(ip: str) -> Optional[BearerCtx]:

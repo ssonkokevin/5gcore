@@ -1215,6 +1215,8 @@ services:
       - SGW_C_PORT=2123
       - HSS_HOST=diameter-s6a-cx
       - HSS_PORT=3868
+      - UDM_HOST=s3c-udm
+      - UDM_PORT=8080
       - MME_ORIGIN_HOST=${MME_ORIGIN_HOST:-mme.core.local}
       - MME_ORIGIN_REALM=${MME_ORIGIN_REALM:-core.local}
       - MME_PRODUCT_NAME=${MME_PRODUCT_NAME:-Hamiltel-MME}
