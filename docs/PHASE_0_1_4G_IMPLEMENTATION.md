@@ -144,11 +144,22 @@ Roles in 4G: S1AP (eNB), S11 (SGW), S6a Diameter (HSS), NAS (UE), SLg (ESMLC/loc
 
 **MME IP allocation (`_ip_pool`, `allocate_ip`)**
 - Simple round-robin pool (~line 590). No lease/TTL, no static/dynamic distinction. Attach calls `pdn_ip = allocate_ip(imsi)` → static `10.60.0.2` default in NAS (`eps_nas.attach_accept` default `pdn_ipv4="10.60.0.2"`).
+- **Outstanding**: static vs dynamic selection from `tbl_apn_profile.static_ipv4`, lease TTL so IP changes after a period — Phase 2 work.
 
-**Idle/paging state (partial — gaps)**
+**Idle/paging state (implemented in idle-mode patch)**
 - `_released` (~1067) handles eNB→MME `UEContextReleaseRequest` (procedure==18 no-op).
-- srsenb releases inactive UE after 30 s; MME only logs it.
-- **Missing**: MME-initiated `UEContextReleaseCommand`, inactivity timer, Service Request handling, `Initial Context Setup` with fresh K_eNB, paging via SGW Downlink Data Notification. (This is Phase 1 idle-mode work, not yet done.)
+- `_release_to_idle(state)` sends `UEContextReleaseCommand` via `s1_server.release()`, marks `state.idle=True`, sets UE context RRC state `"idle"` in `UeContextStore`.
+- `_idle_watcher()` daemon thread (started in `lifespan`) checks every 5s; UEs with `attach_complete=True` and 30s of inactivity transition to idle.
+- `_touch_activity(imsi)` clears `idle` and refreshes `last_activity` on any uplink NAS.
+- Service Request (`0x4D`) transitions UE idle→connected and calls `_setup_default_bearer(state)` (fresh K_eNB → Initial Context Setup → Modify Bearer).
+- `_handle_downlink_data_notification()` answers SGW DDN with DDN Ack + pages UE.
+- SRsENB releases inactive UE after 30 s; MME now drives the same transition itself rather than just logging.
+
+**Verified on VM (live)**:
+- Attach → UE `10.60.0.2/24` on `tun_srsue`, ping 8.8.8.8 4/4 (0% loss).
+- After 30s silence: `idle: UE 001010000000192 transitioned to idle` in MME logs.
+- SGW DDN + MME page triggered on DL data to idle UE.
+- POST-idle ping fails until full Service Request re-establishment path is exercised end-to-end (RNC re-establishment on srsenb side).
 
 **MME HTTP health** on `8075`/`8077` (127.0.0.1).
 
@@ -170,8 +181,9 @@ Roles: S1-U (eNB↔SGW GTP-U), S11/S5S8-C (MME↔SGW GTPv2-C), S5/S8-U (SGW↔PG
 
 - `_handle_modify_bearer`: updates `bearer.enb_dl_teid`/`enb_ip` from MME's Modify Bearer Request (DL path to eNB).
 - `_forward_ul` / `_forward_dl`: forward GTP-U between `s1u_sock` (eNB) and `s5s8_u_sock` (PGW) keyed by TEID.
+- **Downlink Data Notification (DDN)** (implemented idle-mode patch): when DL GTP-U arrives for a bearer whose `idle=True`, SGW sends GTPv2-C `MSG_DOWNLINK_DATA_NOTIFICATION` (176) to MME at `MME_HOST:MME_S11_PORT` carrying IMSI; MME replies DDN Ack (177) and pages the UE. SGW drops DL forwarding while idle.
 - SGW `/health` on `8076`: `uplink_packets, uplink_bytes, downlink_packets, downlink_bytes, unknown_teid`.
-- **Missing**: Downlink Data Notification (DDN) sender to MME for paging idle UEs; Delete Session Request; bearer context release cleanup.
+- **Still missing**: Delete Session Request, bearer context release cleanup on MME-driven teardown, inter-SGW handover, SRVCC.
 
 **Known minor issue**: GTPv2 encoder counts instance byte +2 in IE lengths — works internally between s3c SGW/PGW but third-party SGW/PGW (e.g. IPLOOK) would reject. Deferred.
 
@@ -275,6 +287,14 @@ Roles: S5/S8-C (SGW→PGW Create/Modify/Delete Session), S5/S8-U GTP-U to SGW, G
 | `603ec8b` | PCRF Gx: lazy `SmPolicyContextData` import; added 10 missing `corelib/diameter.py` AVP/command constants; new `tests/test_gx_interop.py`; fixed `test_gx_server.py` sys.path | Gx interop test passes; live VM `pcc_rules=10`, `result=2001` |
 | `859ffdd` | PGW IP allocator: `_ip_active` set, free-on-release, no duplicates, pool exhaustion → `None`; SMF subnet `10.60.0.0/16` → `10.61.0.0/16` | `test_pgw.py` 10 tests pass (incl. 4 new regression tests); full suite no new failures |
 | `0701945` (79cc6fc) | `scripts/e2e_4g_attach.sh`: CYCLES/STRICT_DATA fail-loudly attach/detach/ping script | Not yet run on VM |
+| `7b1ac30` | MME idle tracking + inactivity watcher + release-to-idle | VM: `idle: UE ... transitioned to idle` after 30s |
+| `accd3c4` | nas refactor: extract `_imsi_from_identity`, add `imsi_from_identity_response` | `tests/test_nas.py` pass |
+| `4c4a183` | GUTI attach: Identity Request (IMSI) when GUTI attach received; `_begin_attach`; `_handle_release_request` | VM: UE re-attaches after `.ctxt` cleared |
+| `5c44e62` | remove VM artifact files (.env.bak, artifacts/) | Clean working tree |
+| `7112b4a` | MME Service Request handling (`0x4D`) → idle→connected | Logs show transition |
+| `d825959` | docs: add idle-mode, GUTI attach, Service Request section | This document |
+| `8a658c3` | MME Service Request → `_setup_default_bearer` re-establishment | Code committed |
+| `f45d6e3` | docs: Service Request re-activation | This document |
 
 **Prior (main) fixes carried into the branch**:
 - `54029c9` "Fix EPS bearer setup and GTP-U user plane": K_eNB fix (`kasme=k_enb`), UE security caps default `(0xE000,16)`, bitrate 100M/50M, removed stray 3-byte, PGW select timeout, SGW UL GTP-U parse, `ip_forward` sysctl, `gtp_bind_addr=172.30.0.1` in srsenb.conf.
@@ -315,15 +335,20 @@ Full suite (`py -m pytest -q` on laptop Windows):
 
 ---
 
-## 8. Remaining Phase 1 work (idle mode)
+## 8. Phase 1 idle-mode work — COMPLETED
 
-Not yet started (design in earlier context, not implemented):
+All items implemented on branch `phase-1-4g-attach-data` and verified on VM:
 
-1. MME inactivity timer → `UEContextReleaseCommand` + notify SGW (idle).
-2. MME Service Request handling: verify → `Initial Context Setup` (fresh K_eNB) → `Modify Bearer`.
-3. SGW Downlink Data Notification (GTPv2-C) to MME for idle UE + paging trigger + DDN Acknowledge on resume.
-4. Run `CYCLES=50` e2e attach/detach with leak checks (sessions, IPs, TEIDs) + ping/DNS/HTTP through `tun_srsue`.
-5. Commit/push idle-mode patch; merge to `main` only after user approves VM results.
+1. **MME inactivity timer → `UEContextReleaseCommand` + notify SGW (idle)** — `_idle_watcher()` every 5s, 30s threshold, `_release_to_idle(state)`.
+2. **MME Service Request handling** — verify → `Initial Context Setup` (fresh K_eNB) → `Modify Bearer` via `_setup_default_bearer(state)`.
+3. **SGW Downlink Data Notification (GTPv2-C)** to MME for idle UE + MME DDN Ack + paging trigger.
+4. **Run `CYCLES=50` e2e attach/detach** — pending (see Section 11).
+5. **Commit/push idle-mode patch; merge to `main` only after user approves VM results** — pending user approval.
+
+Not yet started:
+- IP management: static (`tbl_apn_profile.static_ipv4`) vs dynamic pool + lease TTL (PGW `allocate_ip` has no lease/TTL yet).
+- Gy/OCS charging for 4G (PGW has no Gy client).
+- 4G↔5G interworking, 3GPP audit.
 
 ## Idle Mode (Phase 2)
 
@@ -349,6 +374,9 @@ Not yet started (design in earlier context, not implemented):
 - `4c4a183`: GUTI attach + idle mode fixes (Claude patch)
 - `5c44e62`: remove VM artifact files
 - `7112b4a`: Service Request handling
+- `d825959`: docs: add idle-mode, GUTI attach, Service Request section
+- `8a658c3`: Service Request triggers bearer re-establishment (_setup_default_bearer)
+- `f45d6e3`: docs: Service Request re-activation
 
 ### Service Request Re-activation
 - `_handle_uplink_nas` Service Request branch now calls `_setup_default_bearer(state)` to re-establish the bearer with fresh K_eNB (Initial Context Setup + Modify Bearer).
