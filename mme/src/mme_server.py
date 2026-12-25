@@ -1098,6 +1098,8 @@ def _handle_uplink_nas(message: s1ap.S1apMessage,
         state.idle = False
         state.last_activity = time.monotonic()
         logger.info("UE %s transitioned from idle to connected (Service Request)", state.imsi)
+        # Re-establish bearer: fresh K_eNB + Initial Context Setup + Modify Bearer
+        _setup_default_bearer(state)
 
 
 # ---------------------------------------------------------------------------
