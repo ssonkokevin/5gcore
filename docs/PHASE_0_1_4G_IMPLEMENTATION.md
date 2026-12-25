@@ -413,6 +413,73 @@ Not yet started:
 ### Commits
 - `cc0b0d5`: PGW Gy online charging client (CCR-I/U/T to OCS)
 
+## 4G↔5G Interworking
+
+The converged core runs both 4G (MME/SGW/PGW) and 5G (AMF/SMF/UPF) stacks on the same UDM/HSS subscriber database. Interworking points:
+
+### Shared Subscriber Database (UDM)
+- UDM is tri-mode: 5G/4G/3G/2G (TS 23.501, TS 29.503).
+- `tbl_subscriber`, `tbl_apn_profile` shared between 4G MME/SGW/PGW and 5G AMF/SMF/UPF.
+- UDM `/subscribers/{imsi}/apn-profiles` — 4G APN config (static/dynamic IP, AMBR, QCI).
+- UDM `/subscribers/{imsi}/eps-subscription` — 4G EPS subscription (MME selection, APN config).
+- UDM `/subscribers/{imsi}/5g-subscription` — 5G subscription (SUPI, DNN, S-NSSAI, SMF selection).
+- Same Ki/OPC/AMF used for both 4G (S6a/Milenage) and 5G (AUSF/5G AKA) authentication.
+
+### HSS ↔ UDM (Nhss, TS 29.563)
+- HSS exposes Nhss API to UDM (5 Nhss APIs: UEAuthentication, SDM, UECM, EE, ParameterProvision).
+- HSS is ARPF for 5G_AKA/EAP_AKA_PRIME vector generation when credentials in EPS-UDR.
+- S6a/Cx interworking: HSS handles S6a SAI for 4G MME and Nhss for 5G AUSF.
+
+### EPS↔5GS Mobility
+- UDM `Amf3GppRegistration.eps_interworking_info` — EPS interworking info for 5G registration.
+- HSS `deregReason` supports `EPS_TO_5GS_MOBILITY` and `EPS_TO_5GS_MOBILITY_WITHOUT_N26_IWK`.
+- SMF `eps_interworking.enabled` — EBI allocation for EPS interworking.
+- N26 interface (MME↔AMF) not yet implemented — handover requires SGW/PGW anchor relocation.
+
+### Common PCF (Gx for 4G, N7 for 5G)
+- PCF serves Gx Diameter (port 3870) for 4G PGW policy control.
+- PCF serves N7 SmPolicyControl HTTP (port 8004) for 5G SMF policy control.
+- Same PCC rules (`pcc_rules.json`, `predefined_rules.json`) shared.
+
+### Not Yet Implemented (Interworking Gaps)
+- N26 interface (MME↔AMF S10/X2-C equivalent for 4G↔5G handover).
+- Dual connectivity (EN-DC) / NR-DC.
+- Common UE IP anchoring across 4G/5G (IP preserved on handover).
+- SRVCC (PS-to-CS handover).
+
+### Commits
+- None new — interworking infrastructure exists on `main` and `phase-1-4g-attach-data`.
+
+---
+
+## 3GPP TS Compliance Audit
+
+| TS | Title | Status | Notes |
+|----|-------|--------|-------|
+| TS 23.401 | GPRS enhancements for EPS | Partial | S1/S11/S5/S8 reference points; no N26, no X2 |
+| TS 23.501 | 5G System architecture | Partial | UDM tri-mode; no N26 handover |
+| TS 29.272 | S6a Diameter | Compliant | SAI/ULA, Update Location, AVP codes present |
+| TS 29.274 | GTPv2-C | Partial | Create/Modify/Delete Session, Echo; no DDN on SGW side before idle patch |
+| TS 29.212 | Gx Diameter/AVP codes | Compliant | CCR-I/U/T, CCA, PCC rules, QoS rules |
+| TS 36.413 | S1AP | Partial | Hand-packed; IEs without length octets; SMC type 0x03 |
+| TS 24.301 | EPS NAS | Partial | Attach/Auth/SMC/Service Request; GUTI attach via Identity Request |
+| TS 32.299 | Gy Online Charging | Partial | CCR-I/U/T implemented; CCR-U octet counting stub |
+| TS 29.563 | Nhss (HSS→UDM) | Compliant | 5 Nhss APIs |
+| TS 29.503 | UDM | Compliant | Tri-mode subscriber/profile |
+| RFC 4006 | Diameter Credit-Control | Compliant | CCR-I/U/T, CCA, MSCC AVP |
+
+### Known Gaps vs 3GPP
+1. **No Delete Session Request** from MME on idle transition — SGW/PGW bearers leak until UE re-attaches.
+2. **No N26 interface** — 4G↔5G handover not supported.
+3. **No DDN on SGW** before idle patch — now implemented (sends GTPv2-C DDN 176).
+4. **GTPv2 IE length counting** — instance byte +2 in IE lengths works internally but third-party SGW/PGW would reject.
+5. **No SRVCC** — PS-to-CS handover not implemented.
+6. **No bearer modification** (QoS change) — Modify Bearer Request only used for DL TEID, not QoS.
+7. **No Paging** on DDN response — MME pages via `s1_server.page()` but no paging response handler.
+
+### Commits
+- None new — audit documentation only.
+
 ---
 
 **End of document.** This is the authoritative reference for the 4G half of the converged core. Update it as idle-mode and Phase 2 (5G SA) land.
