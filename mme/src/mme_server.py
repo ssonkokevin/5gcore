@@ -71,6 +71,9 @@ from eps_nas import (  # noqa: E402
     protect_downlink,
     derive_nas_keys,
     SERVICE_REQUEST,
+    IDENTITY_RESPONSE,
+    identity_request,
+    imsi_from_identity_response,
 )
 from s11 import (  # noqa: E402
     Gtpv2cMessage, Gtpv2cHeader, MSG_CREATE_SESSION_REQUEST,
@@ -460,6 +463,13 @@ s_tmsi_lock = threading.RLock()
 # M-TMSI allocator (simple counter, unique per MME restart)
 _m_tmsi_counter = 0
 _m_tmsi_lock = threading.Lock()
+
+# GUTI attach: attach states waiting for Identity Response, keyed by
+# (MME-UE-ID, eNB-UE-ID). Value: (association, cell, tac, nas_pdu).
+pending_identity: Dict[Tuple[int, int], Tuple] = {}
+
+# Identity Request (IMSI) - TS 24.301 9.4.18
+IDENTITY_REQUEST_IMSI = bytes([0x07, 0x55, 0x01])
 
 # S11 pending modify bearer requests
 s11_pending_modify: Dict[int, Tuple[str, Tuple[str, int]]] = {}
@@ -1030,6 +1040,13 @@ def _handle_initial_ue(message: s1ap.S1apMessage,
             except Exception:
                 continue
         if service_state is None:
+            # Try GUTI Attach Request (TS 24.301 9.2.1.2) - UE uses GUTI instead of IMSI
+            if (nas_pdu and len(nas_pdu) >= 2
+                    and nas_pdu[0] & 0x0F == PROTOCOL_DISCRIMINATOR_EMM
+                    and nas_pdu[1] == ATTACH_REQUEST):
+                _handle_guti_attach(nas_pdu, enb_ue_id, association, cell, tac,
+                                    connection)
+                return
             logger.error("attach: no IMSI in Attach Request and no valid "
                          "Service Request, cannot proceed")
             return
@@ -1083,6 +1100,128 @@ def _handle_initial_ue(message: s1ap.S1apMessage,
         state.ue_network_capability = parse_ue_network_capability(nas_pdu)
     except Exception:
         pass
+    thread = threading.Thread(target=_run_attach_flow, args=(imsi,), daemon=True)
+    thread.start()
+
+
+def _handle_guti_attach(nas_pdu: bytes, enb_ue_id: int,
+                        association: s1_link.EnbAssociation,
+                        cell: s1ap.Ecgi, tac: bytes,
+                        connection: wire.Connection) -> None:
+    """Handle GUTI Attach Request: send Identity Request (IMSI) to UE.
+
+    TS 24.301 8.2.25 - UE uses GUTI instead of IMSI in Attach Request.
+    MME cannot derive IMSI from GUTI, so it requests it via Identity Request.
+    """
+    # Allocate MME-UE-ID and create S1 UE context
+    with s1_server._lock:
+        mme_ue_id = s1_server._allocate_mme_id()
+        ue = s1_link.S1Ue(
+            mme_ue_id=mme_ue_id, enb_ue_id=enb_ue_id,
+            association=association, imsi="unknown", plmn=cell.plmn,
+            cell=cell.cell_id, tac=tac)
+        s1_server._ues[mme_ue_id] = ue
+        s1_server._by_pair[(connection, enb_ue_id)] = mme_ue_id
+
+    # Create AttachState for GUTI attach (imsi will be updated on Identity Response)
+    state = AttachState(
+        imsi="unknown",
+        enb_ue_id=enb_ue_id,
+        mme_ue_id=mme_ue_id,
+        association=association,
+        cell=cell,
+        tac=tac,
+    )
+    with attach_lock:
+        attach_states["unknown"] = state
+
+    # Send Identity Request (IMSI) via Downlink NAS Transport
+    id_req = identity_request(identity_type=1)  # Identity type = IMSI
+    pdu = s1ap.downlink_nas_transport(
+        mme_ue_id=mme_ue_id, enb_ue_id=enb_ue_id, nas_pdu=id_req)
+    association.connection.send(pdu)
+    logger.info("attach: Identity Request (IMSI) sent to MME-UE-ID %d",
+                mme_ue_id)
+
+    # Store pending identity info for when Identity Response arrives
+    with attach_lock:
+        pending_identity[(mme_ue_id, enb_ue_id)] = (
+            association, cell, tac, nas_pdu)
+
+
+def _handle_identity_response(message: s1ap.S1apMessage,
+                              connection: wire.Connection) -> None:
+    """Handle Identity Response from UE (IMSI for GUTI attach).
+
+    After receiving IMSI, create AttachState and start attach flow.
+    """
+    mme_ue_id, enb_ue_id = s1ap.ue_ids(message)
+    nas_pdu_raw = s1ap.nas_pdu(message)
+    if nas_pdu_raw is None:
+        return
+
+    # Find the UE state by MME-UE-ID
+    state = _get_attach_state_by_mme_id(mme_ue_id)
+    if state is None:
+        logger.warning("Identity Response: no attach state for MME-UE-ID %d",
+                       mme_ue_id)
+        return
+
+    # Identity Response is typically plain NAS (pre-security), but unwrap
+    # just in case it's protected
+    nas_pdu = _unwrap_uplink_nas(nas_pdu_raw, state.ks_nas_int or b"\x00" * 16,
+                                 state.ks_nas_enc or b"\x00" * 16)
+    if nas_pdu is None:
+        logger.warning("Identity Response: could not unwrap NAS PDU for MME-UE-ID %d",
+                       mme_ue_id)
+        return
+
+    # Parse IMSI from Identity Response
+    imsi = imsi_from_identity_response(nas_pdu)
+    if imsi is None:
+        logger.error("Identity Response: no IMSI for MME-UE-ID %d", mme_ue_id)
+        return
+
+    # Retrieve pending identity info
+    with attach_lock:
+        pending = pending_identity.pop((mme_ue_id, enb_ue_id), None)
+    if pending is None:
+        logger.warning("Identity Response: no pending identity for MME-UE-ID %d",
+                       mme_ue_id)
+        return
+
+    old_association, old_cell, old_tac, old_nas_pdu = pending
+
+    # Update state with IMSI
+    state.imsi = imsi
+    state.association = old_association
+    with s_tmsi_lock:
+        if state.s_tmsi:
+            s_tmsi_to_imsi.pop(state.s_tmsi, None)
+
+    # Seed UE context with IMSI
+    existing = CONTEXTS.get(imsi)
+    CONTEXTS.upsert(ue_contexts.UeContext(
+        imsi=imsi, plmn=old_cell.plmn, cell=old_cell.cell_id,
+        rrc_state=ue_contexts.RRC_CONNECTED,
+        answers_pages=(existing.answers_pages if existing else True),
+        nas_url=(existing.nas_url if existing else None)))
+
+    # Parse UE network capability from original Attach Request
+    try:
+        from eps_nas import parse_ue_network_capability
+        state.ue_network_capability = parse_ue_network_capability(old_nas_pdu)
+    except Exception:
+        pass
+
+    # Register in S1 server by IMSI
+    with s1_server._lock:
+        s1_server._by_imsi[imsi] = mme_ue_id
+
+    logger.info("attach: Identity Response for IMSI %s, starting attach flow",
+                imsi)
+
+    # Start attach flow in a worker thread
     thread = threading.Thread(target=_run_attach_flow, args=(imsi,), daemon=True)
     thread.start()
 
@@ -1237,6 +1376,17 @@ def _handle_uplink_nas(message: s1ap.S1apMessage,
         logger.info("UE %s transitioned from idle to connected (Service Request)", state.imsi)
         # Re-establish bearer: fresh K_eNB + Initial Context Setup + Modify Bearer
         _setup_default_bearer(state)
+
+    elif header.message_type == IDENTITY_RESPONSE:
+        imsi = imsi_from_identity_response(nas_pdu)
+        if imsi is None:
+            logger.warning("Identity Response: no IMSI for MME-UE-ID %d", mme_ue_id)
+            return
+        # If this is a GUTI attach, the state has imsi="unknown"; update it
+        if state.imsi == "unknown":
+            _handle_identity_response(message, connection)
+        else:
+            logger.info("Identity Response received for IMSI %s", state.imsi)
 
 
 # ---------------------------------------------------------------------------

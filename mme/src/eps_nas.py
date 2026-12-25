@@ -429,3 +429,49 @@ def parse_activate_default_eps_bearer_context_accept(data: bytes) -> bool:
         return False
     esm_type = data[offset]
     return esm_type == ACTIVATE_DEFAULT_EPS_BEARER_CONTEXT_ACCEPT_ESM
+
+
+def identity_request(identity_type: int = 1) -> bytes:
+    """Encode Identity Request (TS 24.301 9.4.18). identity_type=1 => IMSI."""
+    parts = bytearray()
+    parts.append(PROTOCOL_DISCRIMINATOR_EMM | (SECURITY_HEADER_PLAIN << 4))
+    parts.append(IDENTITY_REQUEST)
+    parts.append((identity_type & 0x0F) | 0xF0)  # Identity type + spare
+    return bytes(parts)
+
+
+def imsi_from_identity_response(data: bytes) -> Optional[str]:
+    """Extract IMSI from Identity Response (TS 24.301 9.4.19).
+    
+    Expects plain (unprotected) NAS PDU: header | message_type(0x56) |
+    KSI_and_spare | mobile_identity(LV).
+    Returns IMSI string or None.
+    """
+    if len(data) < 4:
+        return None
+    header = decode_header(data)
+    if header.message_type != IDENTITY_RESPONSE:
+        return None
+    # Mobile Identity IE (9.9.3.15): type_of_identity + digits
+    offset = 3  # skip PD|msg_type + KSI_spare
+    if offset >= len(data):
+        return None
+    type_of_identity = data[offset] & 0x07
+    if type_of_identity != 1:  # 1 = IMSI
+        return None
+    offset += 1
+    # Odd/even indication + digits (BCD packed)
+    odd_even = data[offset] & 0x01
+    num_digits = data[offset] >> 1
+    offset += 1
+    if offset + (num_digits + 1) // 2 > len(data):
+        return None
+    digit_bytes = data[offset:offset + (num_digits + 1) // 2]
+    digits = []
+    for b in digit_bytes:
+        digits.append(str(b & 0x0F))
+        digits.append(str((b >> 4) & 0x0F))
+    if odd_even:
+        digits.pop()  # Remove last digit if odd
+    imsi = "".join(digits[:num_digits])
+    return imsi if imsi else None
