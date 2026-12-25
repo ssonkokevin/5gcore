@@ -402,16 +402,17 @@ class GyClient:
 
     def __init__(self, host: str, port: int,
                  origin_host: str, origin_realm: str,
-                 timeout: float = 5.0):
+                 timeout: float = 5.0, retry_delay: float = 2.0):
         self.host = host
         self.port = port
         self.origin_host = origin_host
         self.origin_realm = origin_realm
         self.timeout = timeout
+        self.retry_delay = retry_delay
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._thread: Optional[threading.Thread] = None
-        self._ready = asyncio.Event()
         self._ocs: Optional[_OCSClient] = None
+        self._ocs_session_id: Optional[str] = None
         self.connected = False
 
     def start(self) -> None:
@@ -425,9 +426,20 @@ class GyClient:
         self._loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self._loop)
         try:
-            self._ocs = _OCSClient(self.host, self.port)
-            self._loop.run_until_complete(self._ocs.connect())
-            self.connected = True
+            async def _connect_with_retry():
+                while True:
+                    try:
+                        self._ocs = _OCSClient(self.host, self.port)
+                        await self._ocs.connect()
+                        if self._ocs.connected:
+                            self.connected = True
+                            logger.info("Gy client connected to %s:%d", self.host, self.port)
+                            return
+                    except Exception:
+                        pass
+                    await asyncio.sleep(self.retry_delay)
+
+            self._loop.run_until_complete(_connect_with_retry())
             self._loop.run_forever()
         finally:
             self._loop.close()
@@ -444,12 +456,13 @@ class GyClient:
         """Send CCR-I (Initial) to OCS."""
         if self._ocs is None or not self.connected:
             return None
-        # Create the credit-control session on the OCS client first
-        self._ocs.create_session(imsi, "internet")
-        fut = asyncio.run_coroutine_threadsafe(
-            self._ocs.credit_control_initial(session_id, None, service_identifier, rating_group),
-            self._loop)
         try:
+            # Create the credit-control session on the OCS client first;
+            # use the OCS-assigned session id for subsequent lookups.
+            self._ocs_session_id = self._ocs.create_session(imsi, "internet")
+            fut = asyncio.run_coroutine_threadsafe(
+                self._ocs.credit_control_initial(self._ocs_session_id, None, service_identifier, rating_group),
+                self._loop)
             return fut.result(timeout=self.timeout)
         except Exception as exc:
             logger.warning("Gy CCR-I failed for IMSI %s: %s", imsi, exc)
@@ -468,8 +481,9 @@ class GyClient:
             units["cc_input_octets"] = used_input_octets
         if used_output_octets is not None:
             units["cc_output_octets"] = used_output_octets
+        sid = self._ocs_session_id or session_id
         fut = asyncio.run_coroutine_threadsafe(
-            self._ocs.credit_control_update(session_id, units if units else None,
+            self._ocs.credit_control_update(sid, units if units else None,
                                             service_identifier, rating_group),
             self._loop)
         try:
@@ -482,8 +496,9 @@ class GyClient:
         """Send CCR-T (Terminate) to OCS."""
         if self._ocs is None or not self.connected:
             return None
+        sid = self._ocs_session_id or session_id
         fut = asyncio.run_coroutine_threadsafe(
-            self._ocs.credit_control_terminate(session_id), self._loop)
+            self._ocs.credit_control_terminate(sid), self._loop)
         try:
             return fut.result(timeout=self.timeout)
         except Exception as exc:
