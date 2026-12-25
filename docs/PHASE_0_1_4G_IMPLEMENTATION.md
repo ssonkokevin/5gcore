@@ -325,6 +325,31 @@ Not yet started (design in earlier context, not implemented):
 4. Run `CYCLES=50` e2e attach/detach with leak checks (sessions, IPs, TEIDs) + ping/DNS/HTTP through `tun_srsue`.
 5. Commit/push idle-mode patch; merge to `main` only after user approves VM results.
 
+## Idle Mode (Phase 2)
+
+### MME Idle Watcher
+- `AttachState` gained `idle: bool` and `last_activity: float` fields.
+- `_release_to_idle(state)` sends `UEContextReleaseCommand` via `s1_server.release()`, sets `state.idle = True`, and marks the UE context RRC state as `"idle"` in the `UeContextStore`.
+- `_idle_watcher()` daemon thread (started in `lifespan`) checks every 5s; UEs with `attach_complete=True` and no activity for 30s are transitioned to idle.
+- `_touch_activity(imsi)` updates `last_activity` and clears `idle` flag on any uplink NAS.
+
+### GUTI Attach Handling
+- `nas._imsi_from_identity()` extracted from `imsi_from_attach_request()` to handle both IMSI and GUTI mobile identities.
+- `nas.imsi_from_identity_response()` parses plain Identity Response (TS 24.301 8.2.19).
+- MME sends `IDENTITY_REQUEST_IMSI` (`0x07 0x55 0x01`) when a GUTI attach is received, then continues attach via `_begin_attach()` once IMSI is provided.
+- `_handle_release_request()` answers eNB's `UEContextReleaseRequest` with a release command.
+
+### Service Request
+- `eps_nas.SERVICE_REQUEST = 0x4D` added.
+- `_handle_uplink_nas` recognizes Service Request and transitions UE from idle to connected, updating `last_activity`.
+
+### Commits
+- `7b1ac30`: idle tracking + inactivity watcher + release-to-idle
+- `accd3c4`: nas refactor (extract `_imsi_from_identity`, add `imsi_from_identity_response`)
+- `4c4a183`: GUTI attach + idle mode fixes (Claude patch)
+- `5c44e62`: remove VM artifact files
+- `7112b4a`: Service Request handling
+
 ---
 
 **End of document.** This is the authoritative reference for the 4G half of the converged core. Update it as idle-mode and Phase 2 (5G SA) land.
