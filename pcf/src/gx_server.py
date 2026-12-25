@@ -42,11 +42,8 @@ from corelib.diameter import (  # noqa: E402
     RESULT_SUCCESS, RESULT_UNABLE_TO_COMPLY,
 )
 
-try:
-    from pcf_server import PCFEngine, SmPolicyContextData  # noqa: E402
-except ImportError:  # pragma: no cover - imported standalone for testing
-    PCFEngine = None  # type: ignore[assignment]
-    SmPolicyContextData = None  # type: ignore[assignment]
+PCFEngine = None  # type: ignore[assignment]
+SmPolicyContextData = None  # type: ignore[assignment]
 
 logger = logging.getLogger("pcf-gx")
 
@@ -530,6 +527,13 @@ class GxServer:
     def _build_policy_avps(self, imsi: Optional[str],
                            session_id: str) -> List[bytes]:
         """Convert PCF engine policy decisions into Gx CCA AVPs."""
+        global SmPolicyContextData
+        if SmPolicyContextData is None:
+            try:  # lazy import breaks circular import with pcf_server
+                from pcf_server import SmPolicyContextData as _SPCD  # noqa: E402
+                SmPolicyContextData = _SPCD
+            except Exception:  # pragma: no cover - pcf_server unavailable
+                pass
         avps: List[bytes] = []
 
         if self.engine is None:
