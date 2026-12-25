@@ -189,6 +189,8 @@ class AttachState:
     security_complete: bool = False
     attach_complete: bool = False
     pdu_session_active: bool = False
+    idle: bool = False
+    last_activity: float = field(default_factory=time.monotonic)
     created_at: float = field(default_factory=time.monotonic)
 
 
@@ -822,6 +824,45 @@ def _setup_default_bearer(state: AttachState) -> None:
                 imsi, cause_val)
 
 
+def _idle_watcher() -> None:
+    IDLE_TIMEOUT = 30.0
+    while True:
+        time.sleep(5.0)
+        try:
+            with attach_lock:
+                states = list(attach_states.values())
+            for state in states:
+                if state.idle or not state.attach_complete:
+                    continue
+                if time.monotonic() - state.last_activity >= IDLE_TIMEOUT:
+                    _release_to_idle(state)
+        except Exception as exc:
+            logger.warning("idle watcher error: %s", exc)
+    """Transition a UE to idle: send UEContextReleaseCommand, mark idle."""
+    imsi = state.imsi
+    try:
+        s1_server.release(imsi)
+    except Exception as exc:
+        logger.warning("idle: release failed for IMSI %s: %s", imsi, exc)
+    state.idle = True
+    state.last_activity = time.monotonic()
+    try:
+        context = ue_contexts_store.get(imsi) if ue_contexts_store else None
+        if context is not None:
+            ue_contexts_store.upsert(dataclasses.replace(context, rrc_state="idle"))
+    except Exception:
+        pass
+    logger.info("idle: UE %s transitioned to idle", imsi)
+
+
+def _touch_activity(imsi: str) -> None:
+    with attach_lock:
+        state = _get_attach_state(imsi)
+        if state is not None:
+            state.last_activity = time.monotonic()
+            state.idle = False
+
+
 def _handle_initial_ue(message: s1ap.S1apMessage,
                        connection: wire.Connection) -> None:
     """Handle InitialUEMessage from eNB - start the attach flow."""
@@ -955,6 +996,8 @@ def _handle_uplink_nas(message: s1ap.S1apMessage,
     if state is None:
         logger.warning("uplink NAS: no attach state for MME-UE-ID %d", mme_ue_id)
         return
+
+    _touch_activity(state.imsi)
 
     # Unwrap protected uplink NAS if needed
     nas_pdu = _unwrap_uplink_nas(nas_pdu_raw, state.ks_nas_int, state.ks_nas_enc)
@@ -1258,6 +1301,10 @@ async def lifespan(app: FastAPI):
         esmlc_host=ESMLC_HOST, esmlc_port=ESMLC_PORT,
         timeout=ESMLC_TIMEOUT, carrier=SLS_CARRIER,
         lppa_transport_factory=_lppa_transport)
+
+    # Inactivity watcher: transition idle UEs after 30s
+    idle_watcher = threading.Thread(target=_idle_watcher, daemon=True)
+    idle_watcher.start()
 
     logger.info("MME on %s:%s; S11→%s:%s; S6a→%s:%s; %d UE contexts",
                 HOST, HTTP_PORT, SGW_C_HOST, SGW_C_PORT,
