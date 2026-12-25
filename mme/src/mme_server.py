@@ -1044,7 +1044,8 @@ def _handle_initial_ue(message: s1ap.S1apMessage,
         logger.info("Service Request: derived K_eNB for IMSI %s", imsi)
         # Re-use existing S1AP IDs and eNB TEID (same radio connection)
         # Start bearer re-establishment
-        _begin_service_request(service_state, enb_ue_id, association, cell, tac)
+        _begin_service_request(service_state, enb_ue_id, association, cell, tac,
+                               connection)
         return
 
     logger.info("attach: InitialUEMessage for IMSI %s from eNB UE-ID %d",

@@ -311,6 +311,11 @@ class S11Server:
                     bearer.enb_port = SGW_S1U_PORT
                     logger.info("SGW: updated bearer for IMSI %s: eNB DL TEID=%d, IP=%s",
                                 imsi, bearer.enb_dl_teid, bearer.enb_ip)
+                # Check for cause=16 (Normal release) → mark bearer idle
+                cause = next((ie for ie in inner if ie.type == IE_CAUSE), None)
+                if cause is not None and len(cause.data) >= 1 and cause.data[0] == 16:
+                    bearer.idle = True
+                    logger.info("SGW: bearer %s marked idle (Release Access Bearers)", imsi)
         response = Gtpv2cMessage(
             header=Gtpv2cHeader(
                 version=2, msg_type=MSG_MODIFY_BEARER_RESPONSE,
