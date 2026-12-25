@@ -341,15 +341,15 @@ def initial_context_setup_request(
     teid_bytes = struct.pack("!I", s1u_teid)
     kasme = _check_octets(kasme, "a KASME", 32, 32)
     if ue_sec_cap is None:
-        ue_sec_cap = ((1 << 1, 16), (1 << 1, 16))
+        ue_sec_cap = ((0xE000, 16), (0xE000, 16))  # algorithms 1, 2, 3
     (enc_val, enc_bits), (int_val, int_bits) = ue_sec_cap
     ies = [
         _ie(IE_MME_UE_S1AP_ID, CRITICALITY_REJECT, "MME-UE-S1AP-ID", mme_ue_id),
         _ie(IE_ENB_UE_S1AP_ID, CRITICALITY_REJECT, "ENB-UE-S1AP-ID", enb_ue_id),
         _ie(IE_UE_AGGREGATE_MAX_BITRATE, CRITICALITY_REJECT,
             "UEAggregateMaximumBitrate", {
-                "uEaggregateMaximumBitRateDL": 10000,
-                "uEaggregateMaximumBitRateUL": 10000,
+                "uEaggregateMaximumBitRateDL": 100_000_000,
+                "uEaggregateMaximumBitRateUL": 50_000_000,
             }),
         _ie(IE_E_RAB_TO_BE_SETUP_LIST_CTXT_SU_REQ, CRITICALITY_REJECT,
             "E-RABToBeSetupListCtxtSUReq", [

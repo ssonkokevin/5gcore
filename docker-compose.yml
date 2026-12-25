@@ -1254,6 +1254,8 @@ services:
       context: .
       dockerfile: docker/sgw/Dockerfile
     container_name: s3c-sgw
+    sysctls:
+      - net.ipv4.ip_forward=1
     image: s3c-sgw:latest
     restart: unless-stopped
     environment:

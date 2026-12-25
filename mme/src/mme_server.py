@@ -87,6 +87,7 @@ from s11 import (  # noqa: E402
     IE_CHARGING_CHARACTERISTICS, IE_APN_AMBR, IE_UE_TIME_ZONE,
 )
 from s6a import S6aClient, S6aAnswer  # noqa: E402
+from corelib.milenage import kdf  # noqa: E402
 
 import cell_plan as cell_plan_module  # noqa: E402
 import s1_link  # noqa: E402
@@ -767,7 +768,10 @@ def _setup_default_bearer(state: AttachState) -> None:
     imsi = state.imsi
     s1u_ip = SGW_S1U_IP
     s1u_teid = state.sgw_s1u_teid or 0
-    kasme = state.kasme or b"\x00" * 32
+    if state.kasme is None:
+        logger.error("bearer setup: no KASME for IMSI %s", imsi)
+        return
+    k_enb = kdf(state.kasme, 0x11, (0).to_bytes(4, "big"))
     pdu = s1ap.initial_context_setup_request(
         mme_ue_id=state.mme_ue_id,
         enb_ue_id=state.enb_ue_id,
@@ -775,7 +779,7 @@ def _setup_default_bearer(state: AttachState) -> None:
         qci=9,
         s1u_ip=s1u_ip,
         s1u_teid=s1u_teid,
-        kasme=kasme,
+        kasme=k_enb,
     )
     state.association.connection.send(pdu)
     logger.info("bearer setup: InitialContextSetupRequest sent for IMSI %s, "

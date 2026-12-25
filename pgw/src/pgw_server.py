@@ -33,6 +33,7 @@ except ImportError:  # pragma: no cover - Windows dev host
 import logging
 import os
 import secrets
+import select
 import socket
 import struct
 import sys
@@ -719,6 +720,8 @@ class GtuPlane:
 
     def _read_dl(self) -> None:
         while self.running:
+            if not select.select([self.tun.fd], [], [], 0.5)[0]:
+                continue
             packet = self.tun.read()
             if packet is None or len(packet) < 20:
                 continue
@@ -730,7 +733,6 @@ class GtuPlane:
             # Encapsulate as GTP-U T-PDU toward the SGW S5/S8-U listener.
             gtpu = struct.pack("!BBH", 0x30, 255, len(packet))
             gtpu += struct.pack("!I", bearer.pgw_teid)
-            gtpu += b"\x00\x00\x00"
             try:
                 self.sock.sendto(gtpu + packet, (self.sgw_host, self.sgw_s5s8_u_port))
             except OSError:

@@ -538,7 +538,16 @@ class GtuForwarder:
             bearer.enb_ip = src_addr[0]
             bearer.enb_port = src_addr[1]
         # Strip GTP-U header (8 octets), forward inner IP packet to PGW-U
-        inner = packet[8:]
+        if packet[1] != 255:                 # not a G-PDU (echo, error ind.)
+            return
+        offset = 8
+        if packet[0] & 0x07:                 # S, PN or E flag set
+            offset = 12
+            next_type = packet[11] if packet[0] & 0x04 else 0
+            while next_type and offset < len(packet) and packet[offset]:
+                offset += packet[offset] * 4
+                next_type = packet[offset - 1]
+        inner = packet[offset:]
         self.s5s8_u_sock.sendto(inner, (bearer.pgw_s5s8_u_ip, PGW_U_PORT))
         self.stats["uplink_packets"] += 1
         self.stats["uplink_bytes"] += len(inner)
@@ -558,7 +567,6 @@ class GtuForwarder:
         inner = packet[8:]
         gtpu_header = struct.pack("!BBH", 0x30, 255, len(inner))
         gtpu_header += struct.pack("!I", bearer.enb_dl_teid)
-        gtpu_header += b"\x00\x00\x00"  # sequence + N-PDU + spare
         self.s1u_sock.sendto(gtpu_header + inner, (bearer.enb_ip, bearer.enb_port or SGW_S1U_PORT))
         self.stats["downlink_packets"] += 1
         self.stats["downlink_bytes"] += len(inner)
