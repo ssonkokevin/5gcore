@@ -350,6 +350,12 @@ Not yet started (design in earlier context, not implemented):
 - `5c44e62`: remove VM artifact files
 - `7112b4a`: Service Request handling
 
+### Service Request Re-activation
+- `_handle_uplink_nas` Service Request branch now calls `_setup_default_bearer(state)` to re-establish the bearer with fresh K_eNB (Initial Context Setup + Modify Bearer).
+
+### Commits (updated)
+- `8a658c3`: Service Request triggers bearer re-establishment
+
 ---
 
 **End of document.** This is the authoritative reference for the 4G half of the converged core. Update it as idle-mode and Phase 2 (5G SA) land.
