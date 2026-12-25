@@ -87,7 +87,7 @@ from s11 import (  # noqa: E402
     apn_ie, selection_mode_ie, rat_type_ie, pdn_address_ie,
     bearer_context_ie, apn_ambr_ie, charging_characteristics_ie,
     ue_time_zone_ie, find_ie, find_ie_all, create_session_request,
-    delete_session_request,
+    delete_session_request, release_access_bearers_request,
     decode_imsi, Gtpv2cError,
     IE_IMSI, IE_CAUSE, IE_F_TEID, IE_PDN_ADDRESS, IE_APN,
     IE_SELECTION_MODE, IE_RAT_TYPE, IE_BEARER_CONTEXT,
@@ -399,6 +399,35 @@ class S11Client:
 
         msg = delete_session_request(imsi, seq, teid=remote_teid,
                                      bearer_ies=bearer_ies)
+        self.sock.sendto(msg.encode(), (self.host, self.port))
+
+        # Wait for response
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with self._response_lock:
+                if seq in self._responses:
+                    response, _ = self._responses.pop(seq)
+                    with self._pending_lock:
+                        self._pending.pop(seq, None)
+                    return response
+            time.sleep(0.05)
+
+        with self._pending_lock:
+            self._pending.pop(seq, None)
+        return None
+
+    def send_release_access_bearers(self, imsi: str, remote_teid: int,
+                                    bearer_ies: List, timeout: float = 5.0
+                                    ) -> Optional[Gtpv2cMessage]:
+        """Send Release Access Bearers Request (TS 29.274, type 170)."""
+        seq = self.next_sequence()
+        pending = PendingS11(sequence=seq, imsi=imsi,
+                             msg_type=MSG_RELEASE_ACCESS_BEARERS_REQUEST)
+        with self._pending_lock:
+            self._pending[seq] = pending
+
+        msg = release_access_bearers_request(imsi, seq, teid=remote_teid,
+                                             bearer_ies=bearer_ies)
         self.sock.sendto(msg.encode(), (self.host, self.port))
 
         # Wait for response
@@ -1010,11 +1039,10 @@ def _handle_release_request(message: s1ap.S1apMessage) -> None:
         imsi_ie(state.imsi),
         bearer_context_ie([
             fteid_ie(state.enb_dl_teid or 0, state.enb_dl_ip or "172.30.0.2"),
-            cause_ie(16),  # Normal release
         ]),
     ]
     try:
-        s11_client.send_modify_bearer_request(
+        s11_client.send_release_access_bearers(
             imsi=state.imsi, bearer_ies=bearer_ies,
             remote_teid=state.s11_teid or 0)
     except Exception as exc:

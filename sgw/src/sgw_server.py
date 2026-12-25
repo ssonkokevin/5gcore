@@ -48,6 +48,8 @@ from s11 import (  # noqa: E402
     MSG_MODIFY_BEARER_RESPONSE, MSG_DELETE_SESSION_REQUEST,
     MSG_DELETE_SESSION_RESPONSE, MSG_ECHO_REQUEST, MSG_ECHO_RESPONSE,
     MSG_DOWNLINK_DATA_NOTIFICATION, MSG_DOWNLINK_DATA_NOTIFICATION_ACK,
+    MSG_RELEASE_ACCESS_BEARERS_REQUEST,
+    MSG_RELEASE_ACCESS_BEARERS_RESPONSE,
     decode_header as decode_gtpc_header, decode_message as decode_gtpc_message,
     decode_ies as decode_gtpc_ies, imsi_ie, cause_ie, fteid_ie,
     apn_ie, selection_mode_ie, rat_type_ie, pdn_address_ie,
@@ -228,6 +230,8 @@ class S11Server:
             self._handle_modify_bearer(message, addr, seq)
         elif msg_type == MSG_DELETE_SESSION_REQUEST:
             self._handle_delete_session(message, addr, seq)
+        elif msg_type == MSG_RELEASE_ACCESS_BEARERS_REQUEST:
+            self._handle_release_access_bearers(message, addr, seq)
         elif msg_type == MSG_ECHO_REQUEST:
             echo = Gtpv2cMessage(
                 header=Gtpv2cHeader(
@@ -316,6 +320,10 @@ class S11Server:
                 if cause is not None and len(cause.data) >= 1 and cause.data[0] == 16:
                     bearer.idle = True
                     logger.info("SGW: bearer %s marked idle (Release Access Bearers)", imsi)
+                else:
+                    # A bearer context update with a new TEID means the UE
+                    # re-connected (Service Request); clear idle so DL flows again.
+                    bearer.idle = False
         response = Gtpv2cMessage(
             header=Gtpv2cHeader(
                 version=2, msg_type=MSG_MODIFY_BEARER_RESPONSE,
@@ -326,8 +334,26 @@ class S11Server:
         )
         self._send(response, addr)
 
-    def _handle_delete_session(self, message: Gtpv2cMessage,
-                               addr: Tuple[str, int], seq: int) -> None:
+    def _handle_release_access_bearers(self, message: Gtpv2cMessage,
+                                       addr: Tuple[str, int], seq: int) -> None:
+        imsi_ie_val = find_ie(message, IE_IMSI)
+        imsi = decode_imsi(imsi_ie_val.data) if imsi_ie_val else "unknown"
+        logger.info("SGW: Release Access Bearers Request for IMSI %s (seq=%d)", imsi, seq)
+        bearer = None
+        with bearers_lock:
+            bearer = bearers.get(imsi)
+        if bearer is not None:
+            bearer.idle = True
+            logger.info("SGW: bearer %s marked idle via Release Access Bearers", imsi)
+        response = Gtpv2cMessage(
+            header=Gtpv2cHeader(
+                version=2, msg_type=MSG_RELEASE_ACCESS_BEARERS_RESPONSE,
+                msg_len=0, teid=self.teid, sequence=seq,
+                has_teid=True, has_sequence=True,
+            ),
+            ies=[cause_ie(16)],
+        )
+        self._send(response, addr)
         imsi_ie_val = find_ie(message, IE_IMSI)
         imsi = decode_imsi(imsi_ie_val.data) if imsi_ie_val else "unknown"
         logger.info("SGW: Delete Session Request for IMSI %s (seq=%d)", imsi, seq)
