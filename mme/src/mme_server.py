@@ -70,6 +70,7 @@ from eps_nas import (  # noqa: E402
     activate_default_eps_bearer_context_request,
     protect_downlink,
     derive_nas_keys,
+    SERVICE_REQUEST,
 )
 from s11 import (  # noqa: E402
     Gtpv2cMessage, Gtpv2cHeader, MSG_CREATE_SESSION_REQUEST,
@@ -1090,6 +1091,12 @@ def _handle_uplink_nas(message: s1ap.S1apMessage,
         if parse_attach_complete(nas_pdu):
             state.attach_complete = True
             logger.info("attach: Attach Complete for IMSI %s", state.imsi)
+
+    elif header.message_type == SERVICE_REQUEST:
+        logger.info("Service Request received for IMSI %s", state.imsi)
+        state.idle = False
+        state.last_activity = time.monotonic()
+        logger.info("UE %s transitioned from idle to connected (Service Request)", state.imsi)
 
 
 # ---------------------------------------------------------------------------
