@@ -1332,7 +1332,8 @@ services:
       - PGW_HTTP_PORT=8077
       - LOG_LEVEL=${LOG_LEVEL:-info}
       # Gy online charging (OCS) - best-effort; sessions proceed without Gy.
-      - OCS_HOST=127.0.0.1
+      # OCS runs on VM host at core-net bridge gateway IP.
+      - OCS_HOST=172.30.0.1
       - OCS_PORT=3869
       - PGW_GY_ORIGIN_HOST=pgw.core.local
       - PGW_GY_ORIGIN_REALM=core.local
