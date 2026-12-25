@@ -399,6 +399,20 @@ Not yet started:
 ### Commits
 - `29c1f05`: IP management - static (UDM) vs dynamic pool + lease TTL (PGW)
 
+## Gy/OCS Online Charging (Phase 2)
+
+### PGW Gy Client (TS 32.299, RFC 4006)
+- `GyClient` class wraps `ocs/src/ocs_client.py` `OCSClient` (asyncio-based Diameter Gy client).
+- Sends `CCR-I` (Initial) on bearer creation (`_handle_create_session`) → OCS returns granted units / validity time → stored in `BearerCtx.gy_*`.
+- Sends `CCR-T` (Terminate) on bearer removal (`remove_bearer`) → ends credit-control session.
+- Sends `CCR-U` (Update) available for bearer updates (octet counting).
+- Best-effort: if OCS is unreachable, sessions proceed without online charging.
+- Config: `OCS_HOST`, `OCS_PORT`, `PGW_GY_ORIGIN_HOST`, `PGW_GY_ORIGIN_REALM`, `GY_REQUEST_TIMEOUT`.
+- Reuses `ocs_client.OCSClient` which already implements CCR-I/U/T, MSCC AVP encoding, result code parsing.
+
+### Commits
+- `cc0b0d5`: PGW Gy online charging client (CCR-I/U/T to OCS)
+
 ---
 
 **End of document.** This is the authoritative reference for the 4G half of the converged core. Update it as idle-mode and Phase 2 (5G SA) land.
