@@ -855,6 +855,24 @@ def _idle_watcher() -> None:
     logger.info("idle: UE %s transitioned to idle", imsi)
 
 
+def _release_to_idle(state) -> None:
+    """Transition a UE to idle: send UEContextReleaseCommand, mark idle."""
+    imsi = state.imsi
+    try:
+        s1_server.release(imsi)
+    except Exception as exc:
+        logger.warning("idle: release failed for IMSI %s: %s", imsi, exc)
+    state.idle = True
+    state.last_activity = time.monotonic()
+    try:
+        context = CONTEXTS.get(imsi)
+        if context is not None:
+            CONTEXTS.upsert(dataclasses.replace(context, rrc_state="idle"))
+    except Exception:
+        pass
+    logger.info("idle: UE %s transitioned to idle", imsi)
+
+
 def _touch_activity(imsi: str) -> None:
     with attach_lock:
         state = _get_attach_state(imsi)
