@@ -384,6 +384,21 @@ Not yet started:
 ### Commits (updated)
 - `8a658c3`: Service Request triggers bearer re-establishment
 
+## IP Management (Phase 2)
+
+### Static vs Dynamic
+- MME `_lookup_static_ip(imsi, apn)` queries UDM `/subscribers/{imsi}/apn-profiles` for `ipv4_addr_alloc="static"` and `static_ipv4`. If found, uses as preferred PDN IP in Create Session Request.
+- PGW `allocate_ip(preferred, imsi)` honours preferred IP if in pool and not active; otherwise allocates lowest free IP from dynamic pool.
+- UDM `tbl_apn_profile` fields: `ipv4_addr_alloc ENUM('dynamic','static','dhcp')`, `static_ipv4 VARCHAR(45)`.
+
+### Lease TTL
+- PGW `_ip_active` changed from `set` to `dict[str, float]` (ip → allocation timestamp).
+- `IP_LEASE_TTL` env var (default 3600s): expired leases are reclaimed on next `allocate_ip` call.
+- `remove_bearer(imsi)` frees IP from `_ip_active` on session deletion.
+
+### Commits
+- `29c1f05`: IP management - static (UDM) vs dynamic pool + lease TTL (PGW)
+
 ---
 
 **End of document.** This is the authoritative reference for the 4G half of the converged core. Update it as idle-mode and Phase 2 (5G SA) land.
