@@ -21,6 +21,7 @@ from s11 import MSG_CREATE_SESSION_REQUEST  # noqa: E402
 
 def _reset():
     pgw._ip_index = 0
+    pgw._ip_active.clear()
     pgw.bearers.clear()
     pgw.bearers_by_ip.clear()
 
@@ -44,6 +45,44 @@ class IpAllocation(unittest.TestCase):
     def test_preferred_ip_honored(self):
         self.assertEqual(pgw.allocate_ip("10.60.0.99"), "10.60.0.99")
         # Pool allocation is unaffected by a preferred hand-out.
+        self.assertEqual(pgw.allocate_ip(), "10.60.0.2")
+
+
+class ActiveIpTracking(unittest.TestCase):
+    def setUp(self):
+        _reset()
+
+    def test_released_ip_is_reused_lowest_first(self):
+        first = pgw.allocate_ip()
+        second = pgw.allocate_ip()
+        # simulate release by freeing via _ip_active directly (no bearer registered)
+        pgw._ip_active.discard(first)
+        self.assertEqual(pgw.allocate_ip(), first)
+
+    def test_preferred_ip_not_reissued_while_active(self):
+        self.assertEqual(pgw.allocate_ip("10.60.0.99"), "10.60.0.99")
+        # same preferred address is still active -> must not be handed out again
+        self.assertNotEqual(pgw.allocate_ip("10.60.0.99"), "10.60.0.99")
+
+    def test_pool_exhaustion_returns_none_not_duplicate(self):
+        # allocate every address in the pool
+        seen = set()
+        for _ in range(pgw.PGW_IP_POOL_SIZE):
+            ip = pgw.allocate_ip()
+            self.assertIsNotNone(ip)
+            self.assertNotIn(ip, seen)
+            seen.add(ip)
+        # pool exhausted -> None, never a duplicate
+        self.assertIsNone(pgw.allocate_ip())
+
+    def test_free_on_release_reuses_address(self):
+        b = pgw.BearerCtx(imsi="001010000000191", ip="10.60.0.2",
+                          pgw_teid=0x3001, sgw_s5s8_c_teid=0x2001)
+        pgw.register_bearer(b)
+        self.assertIn("10.60.0.2", pgw._ip_active)
+        pgw.remove_bearer("001010000000191")
+        self.assertNotIn("10.60.0.2", pgw._ip_active)
+        # freed address is handed out again
         self.assertEqual(pgw.allocate_ip(), "10.60.0.2")
 
 

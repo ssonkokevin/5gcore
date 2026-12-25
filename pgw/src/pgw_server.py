@@ -390,26 +390,32 @@ def int_to_ip(addr: int) -> str:
 
 _ip_pool: List[str] = []
 _ip_index = 0
+_ip_active: set = set()
 _ip_lock = threading.Lock()
 
 
 def _init_ip_pool() -> None:
-    global _ip_pool
+    global _ip_pool, _ip_active
     base = ip_to_int(PGW_IP_POOL_START)
     _ip_pool = [int_to_ip(base + i) for i in range(PGW_IP_POOL_SIZE)]
+    _ip_active = set()
 
 
 _init_ip_pool()
 
 
-def allocate_ip(preferred: Optional[str] = None) -> str:
-    if preferred is not None:
-        return preferred
-    global _ip_index
+def allocate_ip(preferred: Optional[str] = None,
+                imsi: Optional[str] = None) -> Optional[str]:
     with _ip_lock:
-        ip = _ip_pool[_ip_index % len(_ip_pool)]
-        _ip_index += 1
-    return ip
+        if preferred is not None and preferred in _ip_pool:
+            if preferred not in _ip_active:
+                _ip_active.add(preferred)
+                return preferred
+        for ip in _ip_pool:
+            if ip not in _ip_active:
+                _ip_active.add(ip)
+                return ip
+        return None
 
 
 @dataclass
@@ -434,6 +440,8 @@ def register_bearer(bearer: BearerCtx) -> None:
     with bearers_lock:
         bearers[bearer.imsi] = bearer
         bearers_by_ip[bearer.ip] = bearer
+    with _ip_lock:
+        _ip_active.add(bearer.ip)
 
 
 def remove_bearer(imsi: str) -> None:
@@ -441,6 +449,9 @@ def remove_bearer(imsi: str) -> None:
         bearer = bearers.pop(imsi, None)
         if bearer is not None:
             bearers_by_ip.pop(bearer.ip, None)
+    if bearer is not None:
+        with _ip_lock:
+            _ip_active.discard(bearer.ip)
 
 
 def bearer_for_ip(ip: str) -> Optional[BearerCtx]:
@@ -565,7 +576,10 @@ class S5S8CServer:
         if pdn_ie_val is not None and len(pdn_ie_val.data) >= 5:
             pdn_data = pdn_ie_val.data
             pdn_ipv4 = f"{pdn_data[1]}.{pdn_data[2]}.{pdn_data[3]}.{pdn_data[4]}"
-        pdn_ipv4 = allocate_ip(pdn_ipv4)
+        pdn_ipv4 = allocate_ip(pdn_ipv4, imsi=imsi)
+        if pdn_ipv4 is None:
+            logger.warning("PGW: no free IP in pool for IMSI %s; rejecting session", imsi)
+            return
 
         sgw_s5s8_c_teid = message.header.teid or 0
         pgw_teid = allocate_teid()
