@@ -47,6 +47,7 @@ from s11 import (  # noqa: E402
     MSG_CREATE_SESSION_RESPONSE, MSG_MODIFY_BEARER_REQUEST,
     MSG_MODIFY_BEARER_RESPONSE, MSG_DELETE_SESSION_REQUEST,
     MSG_DELETE_SESSION_RESPONSE, MSG_ECHO_REQUEST, MSG_ECHO_RESPONSE,
+    MSG_DOWNLINK_DATA_NOTIFICATION, MSG_DOWNLINK_DATA_NOTIFICATION_ACK,
     decode_header as decode_gtpc_header, decode_message as decode_gtpc_message,
     decode_ies as decode_gtpc_ies, imsi_ie, cause_ie, fteid_ie,
     apn_ie, selection_mode_ie, rat_type_ie, pdn_address_ie,
@@ -110,6 +111,7 @@ class BearerContext:
     pdn_ipv4: str
     apn: str
     qci: int = 9
+    idle: bool = False
     created_at: float = field(default_factory=time.monotonic)
 
 
@@ -562,6 +564,24 @@ class GtuForwarder:
             bearer = self._by_pgw_teid.get(teid)
         if bearer is None:
             self.stats["unknown_teid"] += 1
+            return
+        if bearer.idle:
+            # Send Downlink Data Notification to MME instead of forwarding
+            logger.info("SGW: DL data for idle UE %s, sending DDN", bearer.imsi)
+            try:
+                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                msg = Gtpv2cMessage(
+                    header=Gtpv2cHeader(
+                        version=2, msg_type=MSG_DOWNLINK_DATA_NOTIFICATION,
+                        msg_len=0, teid=bearer.s11_teid, sequence=0,
+                        has_teid=True, has_sequence=True,
+                    ),
+                    ies=[imsi_ie(bearer.imsi)],
+                )
+                sock.sendto(msg.encode(), (MME_HOST, MME_S11_PORT))
+                sock.close()
+            except Exception as exc:
+                logger.warning("SGW: DDN send failed for %s: %s", bearer.imsi, exc)
             return
         # Re-encapsulate with the eNB downlink GTP-U TEID (from Modify Bearer)
         inner = packet[8:]

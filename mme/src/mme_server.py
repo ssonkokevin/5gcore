@@ -77,6 +77,7 @@ from s11 import (  # noqa: E402
     MSG_CREATE_SESSION_RESPONSE, MSG_MODIFY_BEARER_REQUEST,
     MSG_MODIFY_BEARER_RESPONSE, MSG_DELETE_SESSION_REQUEST,
     MSG_DELETE_SESSION_RESPONSE, MSG_ECHO_REQUEST, MSG_ECHO_RESPONSE,
+    MSG_DOWNLINK_DATA_NOTIFICATION, MSG_DOWNLINK_DATA_NOTIFICATION_ACK,
     decode_header as decode_gtpc_header, decode_message as decode_gtpc_message,
     decode_ies as decode_gtpc_ies, imsi_ie, cause_ie, fteid_ie,
     apn_ie, selection_mode_ie, rat_type_ie, pdn_address_ie,
@@ -1168,6 +1169,8 @@ def _s11_response_listener() -> None:
             _handle_modify_bearer_request(message, addr)
         elif message.header.msg_type == MSG_DELETE_SESSION_REQUEST:
             _handle_delete_session_request(message, addr)
+        elif message.header.msg_type == MSG_DOWNLINK_DATA_NOTIFICATION:
+            _handle_downlink_data_notification(message, addr)
 
 
 def _handle_modify_bearer_request(message: Gtpv2cMessage,
@@ -1211,6 +1214,33 @@ def _handle_delete_session_request(message: Gtpv2cMessage,
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.sendto(response.encode(), addr)
     sock.close()
+
+
+def _handle_downlink_data_notification(message: Gtpv2cMessage,
+                                       addr: Tuple[str, int]) -> None:
+    """Handle DDN from SGW for idle UE: page UE and send Ack."""
+    seq = message.header.sequence
+    imsi_ie_val = find_ie(message, IE_IMSI)
+    imsi = decode_imsi(imsi_ie_val.data) if imsi_ie_val else "unknown"
+    logger.info("S11: Downlink Data Notification seq=%d for IMSI %s from %s",
+                seq, imsi, addr)
+    # Send DDN Ack
+    response = Gtpv2cMessage(
+        header=Gtpv2cHeader(
+            version=2, msg_type=MSG_DOWNLINK_DATA_NOTIFICATION_ACK,
+            msg_len=0, teid=MME_S11_TEID, sequence=seq,
+            has_teid=True, has_sequence=True,
+        ),
+        ies=[cause_ie(16)],
+    )
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.sendto(response.encode(), addr)
+    sock.close()
+    # Page the UE if idle
+    try:
+        s1_server.page(imsi)
+    except Exception as exc:
+        logger.warning("DDN: page failed for IMSI %s: %s", imsi, exc)
 
 
 # ---------------------------------------------------------------------------
