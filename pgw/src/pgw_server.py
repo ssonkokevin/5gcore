@@ -444,6 +444,8 @@ class GyClient:
         """Send CCR-I (Initial) to OCS."""
         if self._ocs is None or not self.connected:
             return None
+        # Create the credit-control session on the OCS client first
+        self._ocs.create_session(imsi, "internet")
         fut = asyncio.run_coroutine_threadsafe(
             self._ocs.credit_control_initial(session_id, None, service_identifier, rating_group),
             self._loop)
