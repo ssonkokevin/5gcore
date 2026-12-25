@@ -323,11 +323,7 @@ Before attaching a new RAN, verify each item:
 Full suite (`py -m pytest -q` on laptop Windows):
 
 - **Passing**: IP pool, Gx server, Gx interop, PGW, SMF charging, CHF, crypto, S1AP codec, NAS, etc.
-- **Pre-existing failures (11, unrelated to Phase 1 changes)**:
-  - `test_nodes.py::MME` ×4 — stale: assert MME is stub; MME now fully implemented.
-  - `test_sgw.py` ×3 — stale `BearerContext` missing `enb_dl_teid`; WinError 10048 socket bind.
-  - `test_sgw_create_session_response.py` ×1.
-  - `test_stack_contract.py` ×3 — compose variable docs / SLg-only MME assertions stale.
+- **Pre-existing failures**: `test_nodes.py::MME` ×4, `test_sgw.py` ×3, `test_sgw_create_session_response.py` ×1, `test_stack_contract.py` ×3 = 11 at `27f1fb4`; **12 now** (5 added since — see Section 8).
 - **No new failures** introduced by Phase 1 changes.
 
 **Live VM smoke (last verified run)**:
@@ -335,54 +331,50 @@ Full suite (`py -m pytest -q` on laptop Windows):
 
 ---
 
-## 8. Phase 1 idle-mode work — COMPLETED
+## 8. Phase 1 idle-mode work — IN PROGRESS (NOT VERIFIED)
 
-All items implemented on branch `phase-1-4g-attach-data` and verified on VM:
+The following are **coded but not verified live** — no VM log lines from real srsUE confirm them:
 
-1. **MME inactivity timer → `UEContextReleaseCommand` + notify SGW (idle)** — `_idle_watcher()` every 5s, 30s threshold, `_release_to_idle(state)`.
-2. **MME Service Request handling** — verify → `Initial Context Setup` (fresh K_eNB) → `Modify Bearer` via `_setup_default_bearer(state)`.
-3. **SGW Downlink Data Notification (GTPv2-C)** to MME for idle UE + MME DDN Ack + paging trigger.
-4. **Run `CYCLES=50` e2e attach/detach** — pending (see Section 11).
-5. **Commit/push idle-mode patch; merge to `main` only after user approves VM results** — pending user approval.
+1. **MME inactivity timer → `UEContextReleaseCommand`** — `_idle_watcher()` exists but fires on signalling inactivity only (not data), releases UEs even while passing traffic; Service Request re-activation is broken, so released UEs may not recover. **Not verified.**
+2. **MME Service Request handling** — `SERVICE_REQUEST = 0x4D` is wrong per TS 24.301 8.2.25 (security header type 12 with short MAC, received in InitialUEMessage with S-TMSI). `_handle_uplink_nas` branch never fires for a real Service Request. **Not working.**
+3. **SGW Downlink Data Notification** — `bearer.idle` is never set, so DDN is never sent. MME never sends Release Access Bearers. **Not working.**
+4. **GUTI attach via Identity Request** — `IDENTITY_REQUEST_IMSI` is defined but never used; GUTI Attach Requests are dropped in `_handle_initial_ue` ("no IMSI in Attach Request"). **Not working.**
 
 Not yet started:
-- IP management: static (`tbl_apn_profile.static_ipv4`) vs dynamic pool + lease TTL (PGW `allocate_ip` has no lease/TTL yet).
-- Gy/OCS charging for 4G (PGW has no Gy client).
+- IP management: static (`tbl_apn_profile.static_ipv4`) vs dynamic pool + lease TTL (PGW `allocate_ip` has lease TTL but no static/dynamic distinction).
+- Gy/OCS charging for 4G (PGW Gy client has bugs — see below).
 - 4G↔5G interworking, 3GPP audit.
 
-## Idle Mode (Phase 2)
+## Idle Mode (Phase 2) — NOT IMPLEMENTED
 
-### MME Idle Watcher
-- `AttachState` gained `idle: bool` and `last_activity: float` fields.
-- `_release_to_idle(state)` sends `UEContextReleaseCommand` via `s1_server.release()`, sets `state.idle = True`, and marks the UE context RRC state as `"idle"` in the `UeContextStore`.
-- `_idle_watcher()` daemon thread (started in `lifespan`) checks every 5s; UEs with `attach_complete=True` and no activity for 30s are transitioned to idle.
-- `_touch_activity(imsi)` updates `last_activity` and clears `idle` flag on any uplink NAS.
+### MME Idle Watcher — REMOVED (see Section 8)
+- `_idle_watcher()` was removed because it only saw signalling inactivity, not data — it released UEs even while they were passing traffic. With Service Request broken (below), released UEs could not recover.
+- The correct approach (1.2.a): release only on the eNB's `UEContextReleaseRequest` (srsenb's own 30s inactivity timer), which sees both signalling and data.
 
-### GUTI Attach Handling
-- `nas._imsi_from_identity()` extracted from `imsi_from_attach_request()` to handle both IMSI and GUTI mobile identities.
-- `nas.imsi_from_identity_response()` parses plain Identity Response (TS 24.301 8.2.19).
-- MME sends `IDENTITY_REQUEST_IMSI` (`0x07 0x55 0x01`) when a GUTI attach is received, then continues attach via `_begin_attach()` once IMSI is provided.
-- `_handle_release_request()` answers eNB's `UEContextReleaseRequest` with a release command.
+### Release Access Bearers — NOT IMPLEMENTED
+- MME does not send `Release Access Bearers` to SGW on release.
+- SGW `bearer.idle` is never set; no DDN is ever sent.
 
-### Service Request
-- `eps_nas.SERVICE_REQUEST = 0x4D` added.
-- `_handle_uplink_nas` recognizes Service Request and transitions UE from idle to connected, updating `last_activity`.
+### Service Request — NOT IMPLEMENTED
+- `eps_nas.SERVICE_REQUEST = 0x4D` is wrong per TS 24.301 8.2.25: Service Request has security header type 12 with short MAC, received in `InitialUEMessage` with S-TMSI, not in `Uplink NAS Transport`.
+- `_handle_uplink_nas` Service Request branch never fires for a real Service Request.
 
-### Commits
-- `7b1ac30`: idle tracking + inactivity watcher + release-to-idle
-- `accd3c4`: nas refactor (extract `_imsi_from_identity`, add `imsi_from_identity_response`)
-- `4c4a183`: GUTI attach + idle mode fixes (Claude patch)
+### GUTI Attach Handling — NOT IMPLEMENTED
+- `nas._imsi_from_identity()` exists but `IDENTITY_REQUEST_IMSI` is never sent.
+- GUTI Attach Requests are dropped in `_handle_initial_ue` ("no IMSI in Attach Request, cannot proceed").
+
+### Service Request Re-activation — NOT IMPLEMENTED
+- `_setup_default_bearer()` is called from a code path that never executes for a real Service Request.
+
+### Commits (reverted claims)
+- `7b1ac30`: idle tracking + inactivity watcher + release-to-idle — **watchers removed** (see Section 8)
+- `accd3c4`: nas refactor — code exists, GUTI path unused
+- `4c4a183`: GUTI attach + idle mode fixes — **GUTI path not wired up**
 - `5c44e62`: remove VM artifact files
-- `7112b4a`: Service Request handling
-- `d825959`: docs: add idle-mode, GUTI attach, Service Request section
-- `8a658c3`: Service Request triggers bearer re-establishment (_setup_default_bearer)
-- `f45d6e3`: docs: Service Request re-activation
-
-### Service Request Re-activation
-- `_handle_uplink_nas` Service Request branch now calls `_setup_default_bearer(state)` to re-establish the bearer with fresh K_eNB (Initial Context Setup + Modify Bearer).
-
-### Commits (updated)
-- `8a658c3`: Service Request triggers bearer re-establishment
+- `7112b4a`: Service Request handling — **does not fire for real Service Request**
+- `d825959`: docs: add idle-mode section — **claims reverted above**
+- `8a658c3`: Service Request triggers bearer re-establishment — **code path unreachable**
+- `f45d6e3`: docs: Service Request re-activation — **not verified**
 
 ## IP Management (Phase 2)
 
@@ -399,21 +391,33 @@ Not yet started:
 ### Commits
 - `29c1f05`: IP management - static (UDM) vs dynamic pool + lease TTL (PGW)
 
-## Gy/OCS Online Charging (Phase 2)
+## Gy/OCS Online Charging (Phase 2) — PARTIALLY IMPLEMENTED, BUGS CONFIRMED
 
 ### PGW Gy Client (TS 32.299, RFC 4006)
 - `GyClient` class wraps `ocs/src/ocs_client.py` `OCSClient` (asyncio-based Diameter Gy client).
-- Sends `CCR-I` (Initial) on bearer creation (`_handle_create_session`) → OCS returns granted units / validity time → stored in `BearerCtx.gy_*`.
-- Sends `CCR-T` (Terminate) on bearer removal (`remove_bearer`) → ends credit-control session.
-- Sends `CCR-U` (Update) available for bearer updates (octet counting).
+- Sends `CCR-I` (Initial) on bearer creation → OCS returns `result=2001` → VM-tested end-to-end.
+- **Bugs confirmed** (master prompt 1.4):
+  1. `Result-Code` (268) sent in CCR request — should only be in CCA (`ocs/src/ocs_client.py:364`).
+  2. No `Session-Id` (263) in CCR — required by RFC 4006 §4.2.3.
+  3. CER sent as CCR — wrong message type for capabilities exchange.
+  4. Application ID `16777238` (Gx's) instead of `4` (3GPP Gy).
+  5. `granted_units` not reliably parsed — returns `None` even on CCA 2001.
+  6. OCS grants hardcoded 1,000,000 units; no per-IMSI balance, reservation, deduction.
+  7. No `CCR-U` (Update) at threshold; no cut-off enforcement.
+  8. OCS outage behaviour not configurable.
+- Sends `CCR-T` (Terminate) on bearer removal (`remove_bearer`) — not VM-tested.
 - Best-effort: if OCS is unreachable, sessions proceed without online charging.
 - Config: `OCS_HOST`, `OCS_PORT`, `PGW_GY_ORIGIN_HOST`, `PGW_GY_ORIGIN_REALM`, `GY_REQUEST_TIMEOUT`.
 - Reuses `ocs_client.OCSClient` which already implements CCR-I/U/T, MSCC AVP encoding, result code parsing.
+- OCS runs via `nohup` on VM host — **should be a Compose service**.
 
 ### Commits
-- `cc0b0d5`: PGW Gy online charging client (CCR-I/U/T to OCS)
+- `cc0b0d5`: PGW Gy online charging client (CCR-I/U/T to OCS) — **has bugs, see above**
+- `0d7fb0f`: fix GyClient retry connection + OCS session ID fix
 
-## 4G↔5G Interworking
+### Missing
+- `tests/test_gy_interop.py` — grant, update, exhaustion, terminate.
+- Offline CDRs written to persistent storage.
 
 The converged core runs both 4G (MME/SGW/PGW) and 5G (AMF/SMF/UPF) stacks on the same UDM/HSS subscriber database. Interworking points:
 
@@ -459,19 +463,23 @@ The converged core runs both 4G (MME/SGW/PGW) and 5G (AMF/SMF/UPF) stacks on the
 | TS 23.401 | GPRS enhancements for EPS | Partial | S1/S11/S5/S8 reference points; no N26, no X2 |
 | TS 23.501 | 5G System architecture | Partial | UDM tri-mode; no N26 handover |
 | TS 29.272 | S6a Diameter | Compliant | SAI/ULA, Update Location, AVP codes present |
-| TS 29.274 | GTPv2-C | Partial | Create/Modify/Delete Session, Echo; no DDN on SGW side before idle patch |
+| TS 29.274 | GTPv2-C | Partial | Create/Modify/Delete Session, Echo; **no DDN sent** (SGW `bearer.idle` never set) |
 | TS 29.212 | Gx Diameter/AVP codes | Compliant | CCR-I/U/T, CCA, PCC rules, QoS rules |
 | TS 36.413 | S1AP | Partial | Hand-packed; IEs without length octets; SMC type 0x03 |
-| TS 24.301 | EPS NAS | Partial | Attach/Auth/SMC/Service Request; GUTI attach via Identity Request |
-| TS 32.299 | Gy Online Charging | Partial | CCR-I/U/T implemented; CCR-U octet counting stub |
+| TS 24.301 | EPS NAS | Partial | Attach/Auth/SMC; **Service Request not implemented** (wrong msg type 0x4D, wrong path); GUTI attach via Identity Request not wired up |
+| TS 32.299 | Gy Online Charging | Partial | **CCR-I sent but non-compliant**: Result-Code in request, no Session-Id, App ID 16777238 instead of 4, granted_units not parsed; CCR-U/terminate not enforced |
 | TS 29.563 | Nhss (HSS→UDM) | Compliant | 5 Nhss APIs |
 | TS 29.503 | UDM | Compliant | Tri-mode subscriber/profile |
-| RFC 4006 | Diameter Credit-Control | Compliant | CCR-I/U/T, CCA, MSCC AVP |
+| RFC 4006 | Diameter Credit-Control | Partial | CCR-I/U/T, MSCC AVP; **Result-Code in CCR, no Session-Id, wrong App ID** |
 
 ### Known Gaps vs 3GPP
 1. **No Delete Session Request** from MME on idle transition — SGW/PGW bearers leak until UE re-attaches.
 2. **No N26 interface** — 4G↔5G handover not supported.
-3. **No DDN on SGW** before idle patch — now implemented (sends GTPv2-C DDN 176).
+3. **No DDN on SGW** — `bearer.idle` never set; MME never sends Release Access Bearers.
+4. **No Service Request** — TS 24.301 8.2.25: security header type 12 with short MAC, received in InitialUEMessage with S-TMSI; not implemented.
+5. **No GUTI attach** — `IDENTITY_REQUEST_IMSI` defined but never sent; GUTI Attach Requests dropped.
+6. **Idle timer releases UEs during data traffic** — sees signalling only, not data plane.
+7. **Gy non-compliant** — no Session-Id, wrong App ID, Result-Code in CCR, no CCR-U cut-off.
 4. **GTPv2 IE length counting** — instance byte +2 in IE lengths works internally but third-party SGW/PGW would reject.
 5. **No SRVCC** — PS-to-CS handover not implemented.
 6. **No bearer modification** (QoS change) — Modify Bearer Request only used for DL TEID, not QoS.
