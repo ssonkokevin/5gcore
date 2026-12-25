@@ -404,3 +404,20 @@ def echo_response(sequence: int = 0) -> Gtpv2cMessage:
         ),
         ies=[],
     )
+
+
+def delete_session_request(imsi: str, seq: int,
+                           teid: int, bearer_ies: Optional[List] = None
+                           ) -> Gtpv2cMessage:
+    """Build Delete Session Request (TS 29.274)."""
+    ies = [imsi_ie(imsi)]
+    if bearer_ies:
+        ies.extend(bearer_ies)
+    return Gtpv2cMessage(
+        header=Gtpv2cHeader(
+            version=GTPV2_VERSION, msg_type=MSG_DELETE_SESSION_REQUEST,
+            msg_len=0, teid=teid, sequence=seq,
+            has_teid=True, has_sequence=True,
+        ),
+        ies=ies,
+    )

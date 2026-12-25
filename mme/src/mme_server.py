@@ -74,6 +74,7 @@ from eps_nas import (  # noqa: E402
     IDENTITY_RESPONSE,
     identity_request,
     imsi_from_identity_response,
+    DETACH_REQUEST,
 )
 from s11 import (  # noqa: E402
     Gtpv2cMessage, Gtpv2cHeader, MSG_CREATE_SESSION_REQUEST,
@@ -86,6 +87,7 @@ from s11 import (  # noqa: E402
     apn_ie, selection_mode_ie, rat_type_ie, pdn_address_ie,
     bearer_context_ie, apn_ambr_ie, charging_characteristics_ie,
     ue_time_zone_ie, find_ie, find_ie_all, create_session_request,
+    delete_session_request,
     decode_imsi, Gtpv2cError,
     IE_IMSI, IE_CAUSE, IE_F_TEID, IE_PDN_ADDRESS, IE_APN,
     IE_SELECTION_MODE, IE_RAT_TYPE, IE_BEARER_CONTEXT,
@@ -381,6 +383,35 @@ class S11Client:
                         self._pending.pop(seq, None)
                     return response
             time.sleep(0.05)
+        with self._pending_lock:
+            self._pending.pop(seq, None)
+        return None
+
+    def send_delete_session(self, imsi: str, remote_teid: int,
+                            bearer_ies: List, timeout: float = 5.0
+                            ) -> Optional[Gtpv2cMessage]:
+        """Send Delete Session Request, wait for response."""
+        seq = self.next_sequence()
+        pending = PendingS11(sequence=seq, imsi=imsi,
+                             msg_type=MSG_DELETE_SESSION_REQUEST)
+        with self._pending_lock:
+            self._pending[seq] = pending
+
+        msg = delete_session_request(imsi, seq, teid=remote_teid,
+                                     bearer_ies=bearer_ies)
+        self.sock.sendto(msg.encode(), (self.host, self.port))
+
+        # Wait for response
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with self._response_lock:
+                if seq in self._responses:
+                    response, _ = self._responses.pop(seq)
+                    with self._pending_lock:
+                        self._pending.pop(seq, None)
+                    return response
+            time.sleep(0.05)
+
         with self._pending_lock:
             self._pending.pop(seq, None)
         return None
@@ -1226,9 +1257,88 @@ def _handle_identity_response(message: s1ap.S1apMessage,
     thread.start()
 
 
-# ---------------------------------------------------------------------------
-# NAS message handling (uplink from UE)
-# ---------------------------------------------------------------------------
+def _detach_ue(imsi: str) -> None:
+    """Detach UE: Delete Session via SGW/PGW, CCR-T on Gx and Gy, free IP/TEIDs.
+
+    TS 23.401: UE-initiated or network-initiated detach releases the PDN session
+    and all associated resources.
+    """
+    state = _get_attach_state(imsi)
+    if state is None:
+        logger.warning("detach: no attach state for IMSI %s", imsi)
+        return
+
+    logger.info("detach: starting for IMSI %s", imsi)
+
+    # 1. Send Delete Session Request to SGW (via S11)
+    bearer_ies = [
+        imsi_ie(imsi),
+        bearer_context_ie([
+            fteid_ie(state.sgw_s1u_teid or 0, state.sgw_s1u_ip or "0.0.0.0"),
+        ]),
+    ]
+    try:
+        response = s11_client.send_delete_session(
+            imsi=imsi, remote_teid=state.s11_teid or 0,
+            bearer_ies=bearer_ies)
+        if response is not None:
+            cause = find_ie(response, IE_CAUSE)
+            cause_val = cause.data[0] if cause else 0
+            logger.info("detach: Delete Session Response for IMSI %s, cause=%d",
+                        imsi, cause_val)
+    except Exception as exc:
+        logger.warning("detach: Delete Session Request failed for IMSI %s: %s",
+                       imsi, exc)
+
+    # 2. CCR-T on Gx (PCF)
+    if gx_client is not None and gx_client.connected:
+        try:
+            gx_client.credit_control_terminate(state.gx_session_id or "")
+        except Exception as exc:
+            logger.warning("detach: Gx CCR-T failed for IMSI %s: %s", imsi, exc)
+
+    # 3. CCR-T on Gy (OCS)
+    if gy_client is not None and gy_client.connected:
+        try:
+            gy_client.credit_control_terminate(state.gy_session_id or "")
+        except Exception as exc:
+            logger.warning("detach: Gy CCR-T failed for IMSI %s: %s", imsi, exc)
+
+    # 4. Free IP address
+    try:
+        from pgw.src.pgw_server import remove_bearer as pgw_remove_bearer
+        pgw_remove_bearer(imsi)
+    except Exception:
+        pass
+    with _ip_lock:
+        # Also free from MME's own pool if present
+        pass  # MME's allocate_ip is round-robin, no explicit free needed
+
+    # 5. Free TEIDs (handled by S1 UE context cleanup below)
+
+    # 6. Remove attach state and S1 UE context
+    with attach_lock:
+        attach_states.pop(imsi, None)
+    with s_tmsi_lock:
+        if state.s_tmsi:
+            s_tmsi_to_imsi.pop(state.s_tmsi, None)
+
+    with s1_server._lock:
+        s1_server._by_imsi.pop(imsi, None)
+        # Find and remove S1Ue
+        for mme_ue_id, ue in list(s1_server._ues.items()):
+            if ue.imsi == imsi:
+                s1_server._ues.pop(mme_ue_id, None)
+                s1_server._forget(ue)
+                break
+
+    # 7. Remove UE context
+    try:
+        CONTEXTS.remove(imsi)
+    except Exception:
+        pass
+
+    logger.info("detach: complete for IMSI %s", imsi)
 
 def _res_matches(res_star: bytes, xres: bytes) -> bool:
     """Compare RES* to XRES, accepting the truncated RES* some UEs send.
@@ -1387,6 +1497,10 @@ def _handle_uplink_nas(message: s1ap.S1apMessage,
             _handle_identity_response(message, connection)
         else:
             logger.info("Identity Response received for IMSI %s", state.imsi)
+
+    elif header.message_type == DETACH_REQUEST:
+        logger.info("detach: Detach Request received for IMSI %s", state.imsi)
+        _detach_ue(state.imsi)
 
 
 # ---------------------------------------------------------------------------
