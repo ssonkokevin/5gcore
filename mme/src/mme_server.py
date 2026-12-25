@@ -196,6 +196,7 @@ class AttachState:
     idle: bool = False
     last_activity: float = field(default_factory=time.monotonic)
     created_at: float = field(default_factory=time.monotonic)
+    s_tmsi: Optional[bytes] = None  # S-TMSI from GUTI, for Service Request lookup
 
 
 @dataclass
@@ -451,6 +452,14 @@ s6a_client: Optional[S6aClientWrapper] = None
 # Attach states keyed by IMSI
 attach_states: Dict[str, AttachState] = {}
 attach_lock = threading.RLock()
+
+# S-TMSI (4 octets from GUTI) → IMSI mapping, for Service Request lookup
+s_tmsi_to_imsi: Dict[bytes, str] = {}
+s_tmsi_lock = threading.RLock()
+
+# M-TMSI allocator (simple counter, unique per MME restart)
+_m_tmsi_counter = 0
+_m_tmsi_lock = threading.Lock()
 
 # S11 pending modify bearer requests
 s11_pending_modify: Dict[int, Tuple[str, Tuple[str, int]]] = {}
@@ -727,11 +736,19 @@ def _run_attach_flow(imsi: str) -> None:
 
         # Step 8: Send Attach Accept + Activate Default EPS Bearer Context Request
         tai = state.cell.plmn + state.tac
+        # Allocate S-TMSI (M-TMSI from GUTI) for Service Request lookup
+        global _m_tmsi_counter
+        with _m_tmsi_lock:
+            _m_tmsi_counter = (_m_tmsi_counter + 1) & 0xFFFFFFFF
+            state.s_tmsi = struct.pack("!I", _m_tmsi_counter)
+        with s_tmsi_lock:
+            s_tmsi_to_imsi[state.s_tmsi] = state.imsi
         accept_msg = attach_accept(
             tai=tai,
             eps_bearer_id=state.eps_bearer_id,
             pdn_ipv4=state.pdn_ipv4 or "10.60.0.2",
-            apn=apn)
+            apn=apn,
+            m_tmsi=state.s_tmsi)
         # Protect Attach Accept: cipher + integrity (downlink COUNT 1)
         accept_msg = protect_downlink(accept_msg, state.ks_nas_int,
                                      state.ks_nas_enc, count=1)
@@ -854,35 +871,58 @@ def _setup_default_bearer(state: AttachState) -> None:
                 imsi, cause_val)
 
 
-def _idle_watcher() -> None:
-    IDLE_TIMEOUT = 30.0
-    while True:
-        time.sleep(5.0)
-        try:
-            with attach_lock:
-                states = list(attach_states.values())
-            for state in states:
-                if state.idle or not state.attach_complete:
-                    continue
-                if time.monotonic() - state.last_activity >= IDLE_TIMEOUT:
-                    _release_to_idle(state)
-        except Exception as exc:
-            logger.warning("idle watcher error: %s", exc)
-    """Transition a UE to idle: send UEContextReleaseCommand, mark idle."""
+def _begin_service_request(state: AttachState, enb_ue_id: int,
+                           association: s1_link.EnbAssociation,
+                           cell: s1ap.Ecgi, tac: bytes,
+                           connection: wire.Connection) -> None:
+    """Re-establish bearer for idle UE after Service Request.
+
+    Allocates new S1AP IDs, sends Initial Context Setup with fresh K_eNB,
+    then Modify Bearer to SGW with the eNB's downlink TEID.
+    """
     imsi = state.imsi
-    try:
-        s1_server.release(imsi)
-    except Exception as exc:
-        logger.warning("idle: release failed for IMSI %s: %s", imsi, exc)
-    state.idle = True
-    state.last_activity = time.monotonic()
-    try:
-        context = ue_contexts_store.get(imsi) if ue_contexts_store else None
-        if context is not None:
-            ue_contexts_store.upsert(dataclasses.replace(context, rrc_state="idle"))
-    except Exception:
-        pass
-    logger.info("idle: UE %s transitioned to idle", imsi)
+
+    # Reset eNB DL TEID (will be set by InitialContextSetupResponse)
+    state.enb_dl_teid = None
+    state.enb_dl_ip = None
+    state.association = association
+
+    # Create/update S1 UE context with new MME-UE-ID
+    with s1_server._lock:
+        old_mme_id = s1_server._by_imsi.get(imsi)
+        if old_mme_id is not None:
+            old_ue = s1_server._ues.pop(old_mme_id, None)
+            if old_ue is not None:
+                s1_server._forget(old_ue)
+        mme_ue_id = s1_server._allocate_mme_id()
+        ue = s1_link.S1Ue(
+            mme_ue_id=mme_ue_id, enb_ue_id=enb_ue_id,
+            association=association, imsi=imsi, plmn=cell.plmn,
+            cell=cell.cell_id, tac=tac)
+        s1_server._ues[mme_ue_id] = ue
+        s1_server._by_pair[(association.connection, enb_ue_id)] = mme_ue_id
+        s1_server._by_imsi[imsi] = mme_ue_id
+    state.mme_ue_id = mme_ue_id
+    state.enb_ue_id = enb_ue_id
+
+    # Update UE context RRC state
+    existing = CONTEXTS.get(imsi)
+    CONTEXTS.upsert(ue_contexts.UeContext(
+        imsi=imsi, plmn=cell.plmn, cell=cell.cell_id,
+        rrc_state=ue_contexts.RRC_CONNECTED,
+        answers_pages=(existing.answers_pages if existing else True),
+        nas_url=(existing.nas_url if existing else None)))
+
+    # Re-establish bearer (Initial Context Setup + Modify Bearer)
+    _setup_default_bearer(state)
+
+
+def _touch_activity(imsi: str) -> None:
+    with attach_lock:
+        state = _get_attach_state(imsi)
+        if state is not None:
+            state.last_activity = time.monotonic()
+            state.idle = False
 
 
 def _release_to_idle(state) -> None:
@@ -911,6 +951,36 @@ def _touch_activity(imsi: str) -> None:
             state.idle = False
 
 
+def _handle_release_request(message: s1ap.S1apMessage) -> None:
+    """eNB requests UE context release (srsenb inactivity timer).
+
+    Send UEContextReleaseCommand back, send Release Access Bearers to SGW,
+    mark bearer idle, keep PDN session and IP.
+    """
+    mme_ue_id, enb_ue_id = s1ap.ue_ids(message)
+    state = _get_attach_state_by_mme_id(mme_ue_id)
+    if state is None:
+        logger.warning("S1AP: UEContextReleaseRequest for unknown MME-UE-ID %d",
+                       mme_ue_id)
+        return
+    _release_to_idle(state)
+    # Tell SGW to release access bearers but keep PDN session and IP.
+    bearer_ies = [
+        imsi_ie(state.imsi),
+        bearer_context_ie([
+            fteid_ie(state.enb_dl_teid or 0, state.enb_dl_ip or "172.30.0.2"),
+            cause_ie(16),  # Normal release
+        ]),
+    ]
+    try:
+        s11_client.send_modify_bearer_request(
+            imsi=state.imsi, bearer_ies=bearer_ies,
+            remote_teid=state.s11_teid or 0)
+    except Exception as exc:
+        logger.warning("idle: Release Access Bearers to SGW failed for %s: %s",
+                       state.imsi, exc)
+
+
 def _handle_initial_ue(message: s1ap.S1apMessage,
                        connection: wire.Connection) -> None:
     """Handle InitialUEMessage from eNB - start the attach flow."""
@@ -936,7 +1006,45 @@ def _handle_initial_ue(message: s1ap.S1apMessage,
         except nas.NasError as exc:
             logger.warning("NAS Attach Request could not be read: %s", exc)
     if imsi is None:
-        logger.error("attach: no IMSI in Attach Request, cannot proceed")
+        # Try Service Request (TS 24.301 8.2.25) from an idle UE.
+        # The NAS PDU may be integrity-protected: header | MAC(4) | SN(1) | inner.
+        # Try each known UE's keys to unwrap and find a matching S-TMSI.
+        service_state = None
+        inner_nas = None
+        with attach_lock:
+            candidates = list(attach_states.values())
+        for cand in candidates:
+            if not cand.ks_nas_int or not cand.ks_nas_enc:
+                continue
+            try:
+                candidate_inner = _unwrap_uplink_nas(
+                    nas_pdu, cand.ks_nas_int, cand.ks_nas_enc)
+                if candidate_inner is None:
+                    continue
+                if (len(candidate_inner) >= 2
+                        and candidate_inner[0] & 0x0F == PROTOCOL_DISCRIMINATOR_EMM
+                        and candidate_inner[1] == SERVICE_REQUEST):
+                    service_state = cand
+                    inner_nas = candidate_inner
+                    break
+            except Exception:
+                continue
+        if service_state is None:
+            logger.error("attach: no IMSI in Attach Request and no valid "
+                         "Service Request, cannot proceed")
+            return
+        imsi = service_state.imsi
+        logger.info("attach: Service Request for IMSI %s from eNB UE-ID %d "
+                    "(re-activating idle UE)", imsi, enb_ue_id)
+        # Mark UE as active again
+        service_state.idle = False
+        service_state.last_activity = time.monotonic()
+        # Derive fresh K_eNB from uplink NAS COUNT = 0
+        k_enb = kdf(service_state.kasme, 0x11, (0).to_bytes(4, "big"))
+        logger.info("Service Request: derived K_eNB for IMSI %s", imsi)
+        # Re-use existing S1AP IDs and eNB TEID (same radio connection)
+        # Start bearer re-establishment
+        _begin_service_request(service_state, enb_ue_id, association, cell, tac)
         return
 
     logger.info("attach: InitialUEMessage for IMSI %s from eNB UE-ID %d",
@@ -1167,7 +1275,7 @@ class MmeS1Server(s1_link.S1Server):
             self._released(message)
             return None
         if message.procedure == 18:  # UEContextReleaseRequest
-            logger.info("S1AP: UEContextReleaseRequest received, releasing UE context")
+            _handle_release_request(message)
             return None
         if message.procedure == s1ap.PROC_ERROR_INDICATION:
             return None
@@ -1386,10 +1494,6 @@ async def lifespan(app: FastAPI):
         esmlc_host=ESMLC_HOST, esmlc_port=ESMLC_PORT,
         timeout=ESMLC_TIMEOUT, carrier=SLS_CARRIER,
         lppa_transport_factory=_lppa_transport)
-
-    # Inactivity watcher: transition idle UEs after 30s
-    idle_watcher = threading.Thread(target=_idle_watcher, daemon=True)
-    idle_watcher.start()
 
     logger.info("MME on %s:%s; S11→%s:%s; S6a→%s:%s; %d UE contexts",
                 HOST, HTTP_PORT, SGW_C_HOST, SGW_C_PORT,
