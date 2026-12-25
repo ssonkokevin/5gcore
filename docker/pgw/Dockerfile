@@ -9,6 +9,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY ./corelib/ /app/corelib/
 COPY ./lib/ /app/lib/
 COPY ./mme/src/ /app/src_mme/
+COPY ./ocs/src/ /app/ocs_src/
 COPY ./pgw/src/ /app/src/
 COPY docker/pgw/entrypoint.sh /entrypoint.sh
 

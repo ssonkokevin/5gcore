@@ -78,7 +78,10 @@ except ImportError:
     pass
 
 # Add ocs src path for Gy credit-control client
-for _p in (os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "ocs", "src")),):
+for _p in (
+    os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "ocs", "src")),
+    "/app/ocs_src",
+):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 try:
