@@ -1030,7 +1030,8 @@ def _begin_guti_attach(state: AttachState, inner_nas: bytes, enb_ue_id: int,
             cell=cell.cell_id, tac=tac)
         s1_server._ues[mme_ue_id] = ue
         s1_server._by_pair[(association.connection, enb_ue_id)] = mme_ue_id
-        s1_server._by_imsi[imsi] = mme_ue_id
+        if imsi != "unknown":
+            s1_server._by_imsi[imsi] = mme_ue_id
     state.mme_ue_id = mme_ue_id
     state.enb_ue_id = enb_ue_id
 
@@ -1179,8 +1180,6 @@ def _handle_initial_ue(message: s1ap.S1apMessage,
             # Mark UE as active again
             state.idle = False
             state.last_activity = time.monotonic()
-            # Derive fresh K_eNB from uplink NAS COUNT (TS 33.401)
-            k_enb = kdf(state.kasme, 0x11, estimated.to_bytes(4, "big"))
             logger.info("Service Request: derived K_eNB for IMSI %s, "
                         "ul_nas_count=%d (sn=%d)", imsi, estimated, sn)
             # Start bearer re-establishment in a worker thread (blocks on
@@ -1261,7 +1260,9 @@ def _handle_guti_attach(nas_pdu: bytes, enb_ue_id: int,
         s1_server._ues[mme_ue_id] = ue
         s1_server._by_pair[(connection, enb_ue_id)] = mme_ue_id
 
-    # Create AttachState for GUTI attach (imsi will be updated on Identity Response)
+    # Create AttachState for GUTI attach (imsi will be updated on Identity Response).
+    # Key by mme_ue_id (not IMSI) since IMSI is unknown yet - allows two UEs
+    # to attach with GUTI simultaneously.
     state = AttachState(
         imsi="unknown",
         enb_ue_id=enb_ue_id,
@@ -1271,7 +1272,7 @@ def _handle_guti_attach(nas_pdu: bytes, enb_ue_id: int,
         tac=tac,
     )
     with attach_lock:
-        attach_states["unknown"] = state
+        attach_states[str(mme_ue_id)] = state
 
     # Send Identity Request (IMSI) via Downlink NAS Transport
     id_req = identity_request(identity_type=1)  # Identity type = IMSI
@@ -1323,8 +1324,8 @@ def _handle_identity_response(message: s1ap.S1apMessage,
     # Retrieve pending identity info
     with attach_lock:
         pending = pending_identity.pop((mme_ue_id, enb_ue_id), None)
-        # Re-key attach_states from "unknown" to the real IMSI
-        attach_states.pop("unknown", None)
+        # Re-key attach_states from mme_ue_id key to the real IMSI
+        attach_states.pop(str(mme_ue_id), None)
         attach_states[imsi] = state
     if pending is None:
         logger.warning("Identity Response: no pending identity for MME-UE-ID %d",
