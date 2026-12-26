@@ -110,9 +110,12 @@ check_ping() {
 }
 
 check_dns() {
-  # Send a DNS query through tun_srsue (bind to the tunnel's source address).
+  # Force DNS traffic through tun_srsue by adding a host route to the DNS
+  # server. Binding with -b alone does not override the routing table.
+  ip route add "$DNS_HOST" dev "$TUN" 2>/dev/null || true
   dig +short +time=2 +tries=1 -b "$(ue_ip)" @"$DNS_HOST" example.com >/dev/null 2>&1 \
     || fail "DNS lookup via tun_srsue to $DNS_HOST failed"
+  ip route del "$DNS_HOST" dev "$TUN" 2>/dev/null || true
 }
 
 check_http() {
@@ -121,16 +124,23 @@ check_http() {
 }
 
 check_no_leaks() {
-  # Query PGW /bearers and fail if the bearer count is non-zero (leaked
-  # session/IP). Fail hard if /bearers is unreachable.
-  local code bearers
-  code=$(curl -s -o /tmp/pgw_bearers.body -w "%{http_code}" -m 5 http://127.0.0.1:8077/bearers 2>/dev/null || echo "000")
-  if [[ "$code" != "200" ]]; then
-    fail "PGW /bearers unreachable (HTTP $code): cannot verify no leaked sessions"
+  # Query PGW /bearers from inside the container (port 8077 is not published
+  # to the host). Fail hard if unreachable or if "count" is missing.
+  local output
+  output=$(docker exec s3c-pgw python3 -c "
+import urllib.request, json, sys
+try:
+    with urllib.request.urlopen('http://127.0.0.1:8077/bearers', timeout=5) as r:
+        d = json.load(r)
+        print(str(d.get('count', 'MISSING')))
+except Exception as e:
+    print('ERROR:' + str(e))
+" 2>/dev/null) || output="ERROR"
+  if [[ "$output" == ERROR* || "$output" == "MISSING" || -z "$output" ]]; then
+    fail "PGW /bearers unreachable or missing count ('$output'): cannot verify no leaked sessions"
   fi
-  bearers=$(python3 -c "import json,sys; d=json.load(open('/tmp/pgw_bearers.body')); print(d.get('count', -1))" 2>/dev/null || echo "-1")
-  if [[ "$bearers" != "0" && "$bearers" != "-1" ]]; then
-    fail "PGW reports $bearers active bearer(s) after detach: possible IP/session leak"
+  if [[ "$output" != "0" ]]; then
+    fail "PGW reports $output active bearer(s) after detach: possible IP/session leak"
   fi
 }
 

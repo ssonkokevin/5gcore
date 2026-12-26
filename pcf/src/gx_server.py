@@ -465,8 +465,8 @@ class GxServer:
         extra: List[bytes] = []
 
         # Echo request-type and request-number
-        extra.append(_u32(AVP_CC_REQUEST_TYPE, CCR_TYPE_INITIAL, vendor=True))
-        extra.append(_u32(AVP_CC_REQUEST_NUMBER, ccrn, vendor=True))
+        extra.append(_u32(AVP_CC_REQUEST_TYPE, CCR_TYPE_INITIAL, vendor=False))
+        extra.append(_u32(AVP_CC_REQUEST_NUMBER, ccrn, vendor=False))
 
         # Session-ID
         if session_id:
@@ -487,8 +487,8 @@ class GxServer:
     def _ccr_update(self, request: Message, imsi: Optional[str],
                     session_id: str, ccrn: int) -> bytes:
         extra: List[bytes] = [
-            _u32(AVP_CC_REQUEST_TYPE, CCR_TYPE_UPDATE, vendor=True),
-            _u32(AVP_CC_REQUEST_NUMBER, ccrn, vendor=True),
+            _u32(AVP_CC_REQUEST_TYPE, CCR_TYPE_UPDATE, vendor=False),
+            _u32(AVP_CC_REQUEST_NUMBER, ccrn, vendor=False),
         ]
         if session_id:
             extra.append(_plain(AVP_SESSION_ID, session_id.encode("utf-8")))
@@ -500,8 +500,8 @@ class GxServer:
     def _ccr_terminate(self, request: Message, imsi: Optional[str],
                        session_id: str, ccrn: int) -> bytes:
         extra: List[bytes] = [
-            _u32(AVP_CC_REQUEST_TYPE, CCR_TYPE_TERMINATE, vendor=True),
-            _u32(AVP_CC_REQUEST_NUMBER, ccrn, vendor=True),
+            _u32(AVP_CC_REQUEST_TYPE, CCR_TYPE_TERMINATE, vendor=False),
+            _u32(AVP_CC_REQUEST_NUMBER, ccrn, vendor=False),
         ]
         if session_id:
             extra.append(_plain(AVP_SESSION_ID, session_id.encode("utf-8")))
@@ -512,8 +512,8 @@ class GxServer:
     def _ccr_event(self, request: Message, imsi: Optional[str],
                    session_id: str, ccrn: int) -> bytes:
         extra: List[bytes] = [
-            _u32(AVP_CC_REQUEST_TYPE, CCR_TYPE_EVENT, vendor=True),
-            _u32(AVP_CC_REQUEST_NUMBER, ccrn, vendor=True),
+            _u32(AVP_CC_REQUEST_TYPE, CCR_TYPE_EVENT, vendor=False),
+            _u32(AVP_CC_REQUEST_NUMBER, ccrn, vendor=False),
         ]
         if session_id:
             extra.append(_plain(AVP_SESSION_ID, session_id.encode("utf-8")))

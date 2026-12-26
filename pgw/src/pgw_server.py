@@ -193,6 +193,7 @@ class GxClient:
         self._writer: Optional[asyncio.StreamWriter] = None
         self._pending: Dict[int, asyncio.Future] = {}
         self._e2e_counter = 0
+        self._cc_request_number: Dict[str, int] = {}
         self.connected = False
 
     def start(self) -> None:
@@ -280,18 +281,21 @@ class GxClient:
         self._pending[e2e] = fut
 
         avps: List[bytes] = [
-            _gx_utf8(d.AVP_SESSION_ID, session_id),
-            _gx_utf8(d.AVP_ORIGIN_HOST, self.origin_host),
-            _gx_utf8(d.AVP_ORIGIN_REALM, self.origin_realm),
-            _gx_utf8(d.AVP_DESTINATION_HOST, "pcf.core.local"),
-            _gx_utf8(d.AVP_DESTINATION_REALM, self.origin_realm),
+            _gx_utf8(d.AVP_SESSION_ID, session_id, vendor=False),
+            _gx_utf8(d.AVP_ORIGIN_HOST, self.origin_host, vendor=False),
+            _gx_utf8(d.AVP_ORIGIN_REALM, self.origin_realm, vendor=False),
+            _gx_utf8(d.AVP_DESTINATION_HOST, "pcf.core.local", vendor=False),
+            _gx_utf8(d.AVP_DESTINATION_REALM, self.origin_realm, vendor=False),
             _gx_u32(d.AVP_AUTH_APPLICATION_ID, d.APP_GX, vendor=False),
-            _gx_u32(d.AVP_CC_REQUEST_TYPE, 1, vendor=True),  # INITIAL
-            _gx_u32(d.AVP_CC_REQUEST_NUMBER, 0, vendor=True),
-            _gx_utf8(d.AVP_USER_NAME, imsi),
+            _gx_u32(d.AVP_CC_REQUEST_TYPE, 1, vendor=False),  # INITIAL
+            _gx_u32(d.AVP_CC_REQUEST_NUMBER, 0, vendor=False),
+            _gx_utf8(d.AVP_USER_NAME, imsi, vendor=False),
             _gx_utf8(d.AVP_CC_SERVICE_CONTEXT_ID, "internet@3gpp.org", vendor=True),
             _gx_u32(d.AVP_RAT_TYPE, 0 if rat_type == "LTE" else 6, vendor=True),
         ]
+
+        # Track CC-Request-Number per session: CCR-I starts at 0.
+        self._cc_request_number[session_id] = 0
 
         body = b"".join(avps)
         msg = self._build_message(d.CMD_CCR, 0x80, d.APP_GX, body)
@@ -321,18 +325,22 @@ class GxClient:
         fut: asyncio.Future = self._loop.create_future()
         self._pending[e2e] = fut
 
+        # CC-Request-Number increments per session: CCR-I=0, CCR-T=1+.
+        ccrn = self._cc_request_number.get(session_id, 0) + 1
+        self._cc_request_number[session_id] = ccrn
+
         avps: List[bytes] = [
-            _gx_utf8(d.AVP_SESSION_ID, session_id),
-            _gx_utf8(d.AVP_ORIGIN_HOST, self.origin_host),
-            _gx_utf8(d.AVP_ORIGIN_REALM, self.origin_realm),
-            _gx_utf8(d.AVP_DESTINATION_HOST, "pcf.core.local"),
-            _gx_utf8(d.AVP_DESTINATION_REALM, self.origin_realm),
+            _gx_utf8(d.AVP_SESSION_ID, session_id, vendor=False),
+            _gx_utf8(d.AVP_ORIGIN_HOST, self.origin_host, vendor=False),
+            _gx_utf8(d.AVP_ORIGIN_REALM, self.origin_realm, vendor=False),
+            _gx_utf8(d.AVP_DESTINATION_HOST, "pcf.core.local", vendor=False),
+            _gx_utf8(d.AVP_DESTINATION_REALM, self.origin_realm, vendor=False),
             _gx_u32(d.AVP_AUTH_APPLICATION_ID, d.APP_GX, vendor=False),
-            _gx_u32(d.AVP_CC_REQUEST_TYPE, 4, vendor=True),  # TERMINATION
-            _gx_u32(d.AVP_CC_REQUEST_NUMBER, 0, vendor=True),
+            _gx_u32(d.AVP_CC_REQUEST_TYPE, 3, vendor=False),  # TERMINATION
+            _gx_u32(d.AVP_CC_REQUEST_NUMBER, ccrn, vendor=False),
         ]
         if imsi:
-            avps.append(_gx_utf8(d.AVP_USER_NAME, imsi))
+            avps.append(_gx_utf8(d.AVP_USER_NAME, imsi, vendor=False))
 
         body = b"".join(avps)
         msg = self._build_message(d.CMD_CCR, 0x80, d.APP_GX, body)
@@ -648,7 +656,7 @@ def remove_bearer(imsi: str) -> None:
         # Gx: terminate the credit-control session.
         if gx_client is not None and gx_client.connected:
             try:
-                gx_client.send_ccr_terminate(bearer.gx_session_id)
+                gx_client.send_ccr_terminate(bearer.gx_session_id, imsi=bearer.imsi)
             except Exception as exc:  # pragma: no cover - Gx is best-effort
                 logger.warning("Gx CCR-T failed for IMSI %s: %s", imsi, exc)
         # Gy: terminate the credit-control session.
