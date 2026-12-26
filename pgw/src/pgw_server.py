@@ -339,17 +339,25 @@ class GxClient:
         h2h = 0
         msg = msg[:12] + struct.pack("!II", h2h, e2e) + msg[20:]
 
+        logger.info("Gx CCR-T sending session_id=%s imsi=%s",
+                    session_id, imsi or "-")
+
         asyncio.run_coroutine_threadsafe(self._write(msg), self._loop)
 
         try:
             result = asyncio.run_coroutine_threadsafe(
                 self._await_cca(fut), self._loop).result(timeout=self.timeout)
         except Exception as exc:
-            logger.error("Gx CCR-T timed out or failed: %s", exc)
+            logger.error("Gx CCR-T timed out or failed for session_id=%s: %s",
+                         session_id, exc)
             self._pending.pop(e2e, None)
             return None
 
-        return self._parse_cca(result)
+        parsed = self._parse_cca(result)
+        if parsed is not None:
+            logger.info("Gx CCR-T CCA session_id=%s result_code=%s",
+                        session_id, parsed.get("result_code"))
+        return parsed
 
     async def _write(self, data: bytes) -> None:
         if self._writer:
