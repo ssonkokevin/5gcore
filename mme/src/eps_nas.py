@@ -83,7 +83,10 @@ SECURITY_HEADER_PLAIN = 0x00
 ATTACH_REQUEST = 0x41
 ATTACH_ACCEPT = 0x42
 ATTACH_COMPLETE = 0x43
+SERVICE_REQUEST = 0x4D
 ATTACH_REJECT = 0x44
+DETACH_REQUEST = 0x45
+SERVICE_REJECT = 0x4E
 AUTHENTICATION_REQUEST = 0x52
 AUTHENTICATION_RESPONSE = 0x53
 AUTHENTICATION_REJECT = 0x54
@@ -428,3 +431,24 @@ def parse_activate_default_eps_bearer_context_accept(data: bytes) -> bool:
         return False
     esm_type = data[offset]
     return esm_type == ACTIVATE_DEFAULT_EPS_BEARER_CONTEXT_ACCEPT_ESM
+
+
+def identity_request(identity_type: int = 1) -> bytes:
+    """Encode Identity Request (TS 24.301 9.4.18). identity_type=1 => IMSI."""
+    parts = bytearray()
+    parts.append(PROTOCOL_DISCRIMINATOR_EMM | (SECURITY_HEADER_PLAIN << 4))
+    parts.append(IDENTITY_REQUEST)
+    parts.append(identity_type & 0x07)  # spare half octet is zero
+    return bytes(parts)
+
+
+def service_reject(cause: int = 0x2F) -> bytes:
+    """Encode Service Reject (TS 24.301 9.4.18).
+    
+    cause: EMM cause code (default 0x2F = Protocol error, unspecified)
+    """
+    parts = bytearray()
+    parts.append(PROTOCOL_DISCRIMINATOR_EMM | (SECURITY_HEADER_PLAIN << 4))
+    parts.append(0x4E)  # SERVICE_REJECT
+    parts.append(cause)
+    return bytes(parts)

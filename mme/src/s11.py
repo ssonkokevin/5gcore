@@ -43,6 +43,10 @@ MSG_MODIFY_BEARER_REQUEST = 34
 MSG_MODIFY_BEARER_RESPONSE = 35
 MSG_DELETE_SESSION_REQUEST = 36
 MSG_DELETE_SESSION_RESPONSE = 37
+MSG_DOWNLINK_DATA_NOTIFICATION = 176
+MSG_DOWNLINK_DATA_NOTIFICATION_ACK = 177
+MSG_RELEASE_ACCESS_BEARERS_REQUEST = 170
+MSG_RELEASE_ACCESS_BEARERS_RESPONSE = 171
 
 GTPV2_VERSION = 2
 
@@ -401,4 +405,37 @@ def echo_response(sequence: int = 0) -> Gtpv2cMessage:
             has_teid=False, has_sequence=True,
         ),
         ies=[],
+    )
+
+
+def delete_session_request(imsi: str, seq: int,
+                           teid: int, bearer_ies: Optional[List] = None
+                           ) -> Gtpv2cMessage:
+    """Build Delete Session Request (TS 29.274)."""
+    ies = [imsi_ie(imsi)]
+    if bearer_ies:
+        ies.extend(bearer_ies)
+    return Gtpv2cMessage(
+        header=Gtpv2cHeader(
+            version=GTPV2_VERSION, msg_type=MSG_DELETE_SESSION_REQUEST,
+            msg_len=0, teid=teid, sequence=seq,
+            has_teid=True, has_sequence=True,
+        ),
+        ies=ies,
+    )
+
+
+def release_access_bearers_request(imsi: str, seq: int,
+                                   teid: int, bearer_ies: List
+                                   ) -> Gtpv2cMessage:
+    """Build Release Access Bearers Request (TS 29.274, type 170)."""
+    ies = [imsi_ie(imsi)]
+    ies.extend(bearer_ies)
+    return Gtpv2cMessage(
+        header=Gtpv2cHeader(
+            version=GTPV2_VERSION, msg_type=MSG_RELEASE_ACCESS_BEARERS_REQUEST,
+            msg_len=0, teid=teid, sequence=seq,
+            has_teid=True, has_sequence=True,
+        ),
+        ies=ies,
     )

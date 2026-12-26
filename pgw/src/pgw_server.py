@@ -77,6 +77,18 @@ try:
 except ImportError:
     pass
 
+# Add ocs src path for Gy credit-control client
+for _p in (
+    os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "ocs", "src")),
+    "/app/ocs_src",
+):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+try:
+    from ocs_client import OCSClient as _OCSClient  # noqa: E402
+except ImportError:
+    _OCSClient = None
+
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
     format="%(asctime)s %(name)s %(levelname)s %(message)s",
@@ -96,6 +108,7 @@ PGW_S5S8_U_IP = os.getenv("PGW_S5S8_U_IP", "127.0.0.1")
 PGW_TEID_BASE = int(os.getenv("PGW_TEID", "0x3000"), 0)
 PGW_IP_POOL_START = os.getenv("PGW_IP_POOL_START", "10.60.0.2")
 PGW_IP_POOL_SIZE = int(os.getenv("PGW_IP_POOL_SIZE", "254"))
+IP_LEASE_TTL = int(os.getenv("IP_LEASE_TTL", "3600"))  # seconds; dynamic IPs reclaimable after TTL
 PGW_TUN_NAME = os.getenv("PGW_TUN_NAME", "pgw-tun0")
 PGW_GATEWAY = os.getenv("PGW_GATEWAY", "10.60.0.1")
 HTTP_PORT = int(os.getenv("PGW_HTTP_PORT", "8077"))
@@ -108,7 +121,16 @@ PCF_HOST = os.getenv("PCF_HOST", "s3c-pcf")
 PCF_GX_PORT = int(os.getenv("PCF_GX_PORT", "3870"))
 PGW_GX_ORIGIN_HOST = os.getenv("PGW_GX_ORIGIN_HOST", "pgw.core.local")
 PGW_GX_ORIGIN_REALM = os.getenv("PGW_GX_ORIGIN_REALM", "core.local")
-GX_REQUEST_TIMEOUT = float(os.getenv("GX_REQUEST_TIMEOUT", "5.0"))
+GX_REQUEST_TIMEOUT = float(os.getenv("GX_REQUEST_TIMEOUT", "2.0"))
+
+# ---------------------------------------------------------------------------
+# Gy client configuration (OCS online charging Diameter peer, TS 32.299)
+# ---------------------------------------------------------------------------
+OCS_HOST = os.getenv("OCS_HOST", "s3c-ocs")
+OCS_PORT = int(os.getenv("OCS_PORT", "3869"))
+PGW_GY_ORIGIN_HOST = os.getenv("PGW_GY_ORIGIN_HOST", "pgw.core.local")
+PGW_GY_ORIGIN_REALM = os.getenv("PGW_GY_ORIGIN_REALM", "core.local")
+GY_REQUEST_TIMEOUT = float(os.getenv("GY_REQUEST_TIMEOUT", "5.0"))
 
 # ---------------------------------------------------------------------------
 # Gx client Diameter encoding helpers (self-contained, RFC 6733)
@@ -171,6 +193,7 @@ class GxClient:
         self._writer: Optional[asyncio.StreamWriter] = None
         self._pending: Dict[int, asyncio.Future] = {}
         self._e2e_counter = 0
+        self._cc_request_number: Dict[str, int] = {}
         self.connected = False
 
     def start(self) -> None:
@@ -188,18 +211,31 @@ class GxClient:
             self._loop.close()
 
     async def _connect(self) -> None:
-        while True:
-            try:
-                self._reader, self._writer = await asyncio.open_connection(
-                    self.host, self.port)
-                self.connected = True
-                logger.info("Gx client connected to %s:%d", self.host, self.port)
-                await self._send_cer()
-                self._loop.create_task(self._read_loop())
-                return
-            except (OSError, ConnectionRefusedError) as exc:
-                logger.warning("Gx connect failed (%s), retrying in 2s", exc)
-                await asyncio.sleep(2)
+        self._reader, self._writer = await asyncio.open_connection(
+            self.host, self.port)
+        self.connected = True
+        logger.info("Gx client connected to %s:%d", self.host, self.port)
+        await self._send_cer()
+        await self._read_loop()
+
+    def _run_loop(self) -> None:
+        self._loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(self._loop)
+        try:
+            while True:
+                try:
+                    self._loop.run_until_complete(self._connect())
+                except Exception as exc:
+                    logger.warning("Gx connection failed (%s), retrying in 2s", exc)
+                self.connected = False
+                self._reader = None
+                self._writer = None
+                try:
+                    self._loop.run_until_complete(asyncio.sleep(2))
+                except Exception:
+                    break
+        finally:
+            self._loop.close()
 
     async def _send_cer(self) -> None:
         avps: List[bytes] = [
@@ -258,18 +294,21 @@ class GxClient:
         self._pending[e2e] = fut
 
         avps: List[bytes] = [
-            _gx_utf8(d.AVP_SESSION_ID, session_id),
-            _gx_utf8(d.AVP_ORIGIN_HOST, self.origin_host),
-            _gx_utf8(d.AVP_ORIGIN_REALM, self.origin_realm),
-            _gx_utf8(d.AVP_DESTINATION_HOST, "pcf.core.local"),
-            _gx_utf8(d.AVP_DESTINATION_REALM, self.origin_realm),
+            _gx_utf8(d.AVP_SESSION_ID, session_id, vendor=False),
+            _gx_utf8(d.AVP_ORIGIN_HOST, self.origin_host, vendor=False),
+            _gx_utf8(d.AVP_ORIGIN_REALM, self.origin_realm, vendor=False),
+            _gx_utf8(d.AVP_DESTINATION_HOST, "pcf.core.local", vendor=False),
+            _gx_utf8(d.AVP_DESTINATION_REALM, self.origin_realm, vendor=False),
             _gx_u32(d.AVP_AUTH_APPLICATION_ID, d.APP_GX, vendor=False),
-            _gx_u32(d.AVP_CC_REQUEST_TYPE, 1, vendor=True),  # INITIAL
-            _gx_u32(d.AVP_CC_REQUEST_NUMBER, 0, vendor=True),
-            _gx_utf8(d.AVP_USER_NAME, imsi),
-            _gx_utf8(d.AVP_CC_SERVICE_CONTEXT_ID, "internet@3gpp.org", vendor=True),
-            _gx_u32(d.AVP_RAT_TYPE, 0 if rat_type == "LTE" else 6, vendor=True),
+            _gx_u32(d.AVP_CC_REQUEST_TYPE, 1, vendor=False),  # INITIAL
+            _gx_u32(d.AVP_CC_REQUEST_NUMBER, 0, vendor=False),
+            _gx_utf8(d.AVP_USER_NAME, imsi, vendor=False),
+            _gx_utf8(d.AVP_CC_SERVICE_CONTEXT_ID, "internet@3gpp.org", vendor=False),
+            _gx_u32(d.AVP_RAT_TYPE, 1004 if rat_type == "LTE" else 6, vendor=True),
         ]
+
+        # Track CC-Request-Number per session: CCR-I starts at 0.
+        self._cc_request_number[session_id] = 0
 
         body = b"".join(avps)
         msg = self._build_message(d.CMD_CCR, 0x80, d.APP_GX, body)
@@ -288,6 +327,58 @@ class GxClient:
             return None
 
         return self._parse_cca(result)
+
+    def send_ccr_terminate(self, session_id: str,
+                           imsi: str = "") -> Optional[Dict]:
+        """Send CCR-T and block until CCA arrives (or timeout)."""
+        if self._loop is None:
+            return None
+
+        e2e = self._next_e2e()
+        fut: asyncio.Future = self._loop.create_future()
+        self._pending[e2e] = fut
+
+        # CC-Request-Number increments per session: CCR-I=0, CCR-T=1+.
+        ccrn = self._cc_request_number.get(session_id, 0) + 1
+        self._cc_request_number[session_id] = ccrn
+
+        avps: List[bytes] = [
+            _gx_utf8(d.AVP_SESSION_ID, session_id, vendor=False),
+            _gx_utf8(d.AVP_ORIGIN_HOST, self.origin_host, vendor=False),
+            _gx_utf8(d.AVP_ORIGIN_REALM, self.origin_realm, vendor=False),
+            _gx_utf8(d.AVP_DESTINATION_HOST, "pcf.core.local", vendor=False),
+            _gx_utf8(d.AVP_DESTINATION_REALM, self.origin_realm, vendor=False),
+            _gx_u32(d.AVP_AUTH_APPLICATION_ID, d.APP_GX, vendor=False),
+            _gx_u32(d.AVP_CC_REQUEST_TYPE, 3, vendor=False),  # TERMINATION
+            _gx_u32(d.AVP_CC_REQUEST_NUMBER, ccrn, vendor=False),
+        ]
+        if imsi:
+            avps.append(_gx_utf8(d.AVP_USER_NAME, imsi, vendor=False))
+
+        body = b"".join(avps)
+        msg = self._build_message(d.CMD_CCR, 0x80, d.APP_GX, body)
+        h2h = 0
+        msg = msg[:12] + struct.pack("!II", h2h, e2e) + msg[20:]
+
+        logger.info("Gx CCR-T sending session_id=%s imsi=%s",
+                    session_id, imsi or "-")
+
+        asyncio.run_coroutine_threadsafe(self._write(msg), self._loop)
+
+        try:
+            result = asyncio.run_coroutine_threadsafe(
+                self._await_cca(fut), self._loop).result(timeout=self.timeout)
+        except Exception as exc:
+            logger.error("Gx CCR-T timed out or failed for session_id=%s: %s",
+                         session_id, exc)
+            self._pending.pop(e2e, None)
+            return None
+
+        parsed = self._parse_cca(result)
+        if parsed is not None:
+            logger.info("Gx CCR-T CCA session_id=%s result_code=%s",
+                        session_id, parsed.get("result_code"))
+        return parsed
 
     async def _write(self, data: bytes) -> None:
         if self._writer:
@@ -370,6 +461,129 @@ _TEID_COUNTER = PGW_TEID_BASE
 _TEID_LOCK = threading.Lock()
 
 
+# ---------------------------------------------------------------------------
+# Gy client (OCS online charging, TS 32.299) — thin asyncio wrapper over
+# ocs_client.OCSClient, same threading model as GxClient.
+# ---------------------------------------------------------------------------
+
+class GyClient:
+    """Diameter Gy client: sends CCR-I/U/T to the OCS for online charging."""
+
+    def __init__(self, host: str, port: int,
+                 origin_host: str, origin_realm: str,
+                 timeout: float = 5.0, retry_delay: float = 2.0):
+        self.host = host
+        self.port = port
+        self.origin_host = origin_host
+        self.origin_realm = origin_realm
+        self.timeout = timeout
+        self.retry_delay = retry_delay
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._thread: Optional[threading.Thread] = None
+        self._ocs: Optional[_OCSClient] = None
+        self._ocs_session_id: Optional[str] = None
+        self.connected = False
+
+    def start(self) -> None:
+        if _OCSClient is None:
+            logger.warning("Gy client: ocs_client module unavailable; online charging disabled")
+            return
+        self._thread = threading.Thread(target=self._run_loop, daemon=True)
+        self._thread.start()
+
+    def _run_loop(self) -> None:
+        self._loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(self._loop)
+        try:
+            while True:
+                try:
+                    async def _connect_once():
+                        self._ocs = _OCSClient(self.host, self.port)
+                        await self._ocs.connect()
+                        if self._ocs.connected:
+                            self.connected = True
+                            logger.info("Gy client connected to %s:%d", self.host, self.port)
+                            return True
+                        return False
+
+                    ok = self._loop.run_until_complete(_connect_once())
+                    if ok:
+                        # Stay alive; monitor connection health.
+                        while self.connected and self._ocs is not None and self._ocs.connected:
+                            self._loop.run_until_complete(asyncio.sleep(2))
+                except Exception as exc:
+                    logger.warning("Gy connect failed (%s), retrying in %ss", exc, self.retry_delay)
+                self.connected = False
+                self._ocs = None
+                try:
+                    self._loop.run_until_complete(asyncio.sleep(self.retry_delay))
+                except Exception:
+                    break
+        finally:
+            self._loop.close()
+
+    def stop(self) -> None:
+        if self._loop is not None:
+            self._loop.call_soon_threadsafe(self._loop.stop)
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+
+    def credit_control_initial(self, imsi: str, session_id: str,
+                               rating_group: Optional[int] = None,
+                               service_identifier: Optional[str] = None) -> Optional[Dict]:
+        """Send CCR-I (Initial) to OCS."""
+        if self._ocs is None or not self.connected:
+            return None
+        try:
+            # Use the per-bearer session_id (not a shared one) for OCS
+            # session key and Diameter Session-Id AVP (item 4).
+            self._ocs.create_session(imsi, "internet", session_id=session_id)
+            fut = asyncio.run_coroutine_threadsafe(
+                self._ocs.credit_control_initial(session_id, None, service_identifier, rating_group),
+                self._loop)
+            return fut.result(timeout=self.timeout)
+        except Exception as exc:
+            logger.warning("Gy CCR-I failed for IMSI %s: %s", imsi, exc)
+            return None
+
+    def credit_control_update(self, session_id: str,
+                              rating_group: Optional[int] = None,
+                              service_identifier: Optional[str] = None,
+                              used_input_octets: Optional[int] = None,
+                              used_output_octets: Optional[int] = None) -> Optional[Dict]:
+        """Send CCR-U (Update) to OCS."""
+        if self._ocs is None or not self.connected:
+            return None
+        units = {}
+        if used_input_octets is not None:
+            units["cc_input_octets"] = used_input_octets
+        if used_output_octets is not None:
+            units["cc_output_octets"] = used_output_octets
+        sid = session_id
+        fut = asyncio.run_coroutine_threadsafe(
+            self._ocs.credit_control_update(sid, units if units else None,
+                                            service_identifier, rating_group),
+            self._loop)
+        try:
+            return fut.result(timeout=self.timeout)
+        except Exception as exc:
+            logger.warning("Gy CCR-U failed: %s", exc)
+            return None
+
+    def credit_control_terminate(self, session_id: str) -> Optional[Dict]:
+        """Send CCR-T (Terminate) to OCS."""
+        if self._ocs is None or not self.connected:
+            return None
+        sid = session_id
+        fut = asyncio.run_coroutine_threadsafe(
+            self._ocs.credit_control_terminate(sid), self._loop)
+        try:
+            return fut.result(timeout=self.timeout)
+        except Exception as exc:
+            logger.warning("Gy CCR-T failed: %s", exc)
+            return None
+
+
 def allocate_teid() -> int:
     global _TEID_COUNTER
     with _TEID_LOCK:
@@ -390,26 +604,40 @@ def int_to_ip(addr: int) -> str:
 
 _ip_pool: List[str] = []
 _ip_index = 0
+_ip_active: Dict[str, float] = {}  # ip -> allocation timestamp (for lease TTL)
 _ip_lock = threading.Lock()
 
 
 def _init_ip_pool() -> None:
-    global _ip_pool
+    global _ip_pool, _ip_active
     base = ip_to_int(PGW_IP_POOL_START)
     _ip_pool = [int_to_ip(base + i) for i in range(PGW_IP_POOL_SIZE)]
+    _ip_active = {}
 
 
 _init_ip_pool()
 
 
-def allocate_ip(preferred: Optional[str] = None) -> str:
-    if preferred is not None:
-        return preferred
-    global _ip_index
+def allocate_ip(preferred: Optional[str] = None,
+                imsi: Optional[str] = None) -> Optional[str]:
+    import time as _t
+    now = _t.monotonic()
     with _ip_lock:
-        ip = _ip_pool[_ip_index % len(_ip_pool)]
-        _ip_index += 1
-    return ip
+        # Reclaim IPs whose lease has expired, but never reclaim an IP
+        # that still has a live bearer (item 3).
+        expired = [ip for ip, ts in _ip_active.items()
+                   if now - ts > IP_LEASE_TTL and ip not in bearers_by_ip]
+        for ip in expired:
+            del _ip_active[ip]
+        if preferred is not None and preferred in _ip_pool:
+            if preferred not in _ip_active:
+                _ip_active[preferred] = now
+                return preferred
+        for ip in _ip_pool:
+            if ip not in _ip_active:
+                _ip_active[ip] = now
+                return ip
+        return None
 
 
 @dataclass
@@ -423,6 +651,10 @@ class BearerCtx:
     pcc_rules: List[Dict] = field(default_factory=list)  # PCC rules from Gx CCA
     qos_rules: List[Dict] = field(default_factory=list)  # QoS rules from Gx CCA
     gx_result_code: Optional[int] = None  # Gx CCA result code
+    gy_session_id: str = ""       # Gy session ID from CCR-I
+    gy_result_code: Optional[int] = None  # Gy CCA result code
+    gy_granted_units: Optional[int] = None  # Granted-Service-Unit from Gy CCA
+    gy_validity_time: Optional[int] = None  # Validity-Time from Gy CCA
 
 
 bearers: Dict[str, BearerCtx] = {}
@@ -434,6 +666,8 @@ def register_bearer(bearer: BearerCtx) -> None:
     with bearers_lock:
         bearers[bearer.imsi] = bearer
         bearers_by_ip[bearer.ip] = bearer
+    with _ip_lock:
+        _ip_active[bearer.ip] = __import__("time").monotonic()
 
 
 def remove_bearer(imsi: str) -> None:
@@ -441,6 +675,21 @@ def remove_bearer(imsi: str) -> None:
         bearer = bearers.pop(imsi, None)
         if bearer is not None:
             bearers_by_ip.pop(bearer.ip, None)
+    if bearer is not None:
+        # Gx: terminate the credit-control session.
+        if gx_client is not None and gx_client.connected:
+            try:
+                gx_client.send_ccr_terminate(bearer.gx_session_id, imsi=bearer.imsi)
+            except Exception as exc:  # pragma: no cover - Gx is best-effort
+                logger.warning("Gx CCR-T failed for IMSI %s: %s", imsi, exc)
+        # Gy: terminate the credit-control session.
+        if gy_client is not None and gy_client.connected:
+            try:
+                gy_client.credit_control_terminate(bearer.gy_session_id)
+            except Exception as exc:  # pragma: no cover - Gy is best-effort
+                logger.warning("Gy CCR-T failed for IMSI %s: %s", imsi, exc)
+        with _ip_lock:
+            _ip_active.pop(bearer.ip, None)
 
 
 def bearer_for_ip(ip: str) -> Optional[BearerCtx]:
@@ -565,13 +814,26 @@ class S5S8CServer:
         if pdn_ie_val is not None and len(pdn_ie_val.data) >= 5:
             pdn_data = pdn_ie_val.data
             pdn_ipv4 = f"{pdn_data[1]}.{pdn_data[2]}.{pdn_data[3]}.{pdn_data[4]}"
-        pdn_ipv4 = allocate_ip(pdn_ipv4)
+        # Free any stale bearer for this IMSI before allocating a new one,
+        # so the old IP and Gx/Gy sessions don't leak (step 1.3 item 1).
+        with bearers_lock:
+            if imsi in bearers:
+                logger.warning("PGW: duplicate Create Session for IMSI %s; "
+                               "removing stale bearer", imsi)
+        remove_bearer(imsi)
+
+        pdn_ipv4 = allocate_ip(pdn_ipv4, imsi=imsi)
+        if pdn_ipv4 is None:
+            logger.warning("PGW: no free IP in pool for IMSI %s; rejecting session", imsi)
+            return
 
         sgw_s5s8_c_teid = message.header.teid or 0
         pgw_teid = allocate_teid()
 
         # Gx: request policy from the PCF before anchoring the bearer.
-        gx_session_id = f"gx-{imsi}-{pgw_teid:x}"
+        # Session-Id per RFC 6733 8.8: starts with Origin-Host (DiameterIdentity)
+        # plus a random component so it is unique across PGW restarts.
+        gx_session_id = f"{PGW_GX_ORIGIN_HOST};gx-{imsi}-{pgw_teid:x}-{secrets.token_hex(8)}"
         gx_decision: Optional[Dict] = None
         if gx_client is not None and gx_client.connected:
             try:
@@ -581,6 +843,9 @@ class S5S8CServer:
                 )
             except Exception as exc:  # pragma: no cover - Gx is best-effort
                 logger.warning("Gx CCR-I failed for IMSI %s: %s", imsi, exc)
+        else:
+            logger.warning("PGW: session for IMSI %s set up without Gx policy "
+                           "(PCF unreachable or Gx client not connected)", imsi)
 
         bearer = BearerCtx(
             imsi=imsi,
@@ -597,6 +862,30 @@ class S5S8CServer:
                 "PGW: Gx CCA for IMSI %s result=%s pcc_rules=%d qos_rules=%d",
                 imsi, bearer.gx_result_code, len(bearer.pcc_rules),
                 len(bearer.qos_rules),
+            )
+
+        # Gy: request online charging from the OCS before anchoring the bearer.
+        # Session-Id per RFC 6733 8.8: starts with Origin-Host (DiameterIdentity)
+        # plus a random component so it is unique across PGW restarts.
+        gy_session_id = f"{PGW_GY_ORIGIN_HOST};gy-{imsi}-{pgw_teid:x}-{secrets.token_hex(8)}"
+        gy_decision: Optional[Dict] = None
+        if gy_client is not None and gy_client.connected:
+            try:
+                gy_decision = gy_client.credit_control_initial(
+                    imsi=imsi, session_id=gy_session_id,
+                    rating_group=1, service_identifier="internet",
+                )
+            except Exception as exc:  # pragma: no cover - Gy is best-effort
+                logger.warning("Gy CCR-I failed for IMSI %s: %s", imsi, exc)
+        bearer.gy_session_id = gy_session_id
+        if gy_decision:
+            bearer.gy_result_code = gy_decision.get("result_code")
+            bearer.gy_granted_units = gy_decision.get("granted_units")
+            bearer.gy_validity_time = gy_decision.get("validity_time")
+            logger.info(
+                "PGW: Gy CCA for IMSI %s result=%s granted_units=%s validity_time=%s",
+                imsi, bearer.gy_result_code, bearer.gy_granted_units,
+                bearer.gy_validity_time,
             )
         register_bearer(bearer)
 
@@ -761,7 +1050,8 @@ class _Handler(BaseHTTPRequestHandler):
                     for b in bearers.values()
                 ]
             import json
-            body = json.dumps({"bearers": items, "count": len(items)}).encode()
+            body = json.dumps({"bearers": items, "count": len(items),
+                               "allocated": len(_ip_active)}).encode()
             self._respond(200, "application/json", body)
         else:
             self._respond(404, "text/plain", b"not found")
@@ -781,10 +1071,11 @@ class _Handler(BaseHTTPRequestHandler):
 s5s8_c_server: Optional[S5S8CServer] = None
 gtu_plane: Optional[GtuPlane] = None
 gx_client: Optional[GxClient] = None
+gy_client: Optional[GyClient] = None
 
 
 def main() -> None:
-    global s5s8_c_server, gtu_plane, gx_client
+    global s5s8_c_server, gtu_plane, gx_client, gy_client
 
     tun = TunDevice(PGW_TUN_NAME)
     gtu_plane = GtuPlane(tun)
@@ -800,6 +1091,17 @@ def main() -> None:
     )
     gx_client.start()
     logger.info("Gx client starting to %s:%d", PCF_HOST, PCF_GX_PORT)
+
+    # Start Gy client to the OCS (best-effort; sessions proceed without Gy).
+    gy_client = GyClient(
+        host=OCS_HOST,
+        port=OCS_PORT,
+        origin_host=PGW_GY_ORIGIN_HOST,
+        origin_realm=PGW_GY_ORIGIN_REALM,
+        timeout=GY_REQUEST_TIMEOUT,
+    )
+    gy_client.start()
+    logger.info("Gy client starting to %s:%d", OCS_HOST, OCS_PORT)
 
     s5s8_c_server.start()
     gtu_plane.start()
@@ -822,6 +1124,8 @@ def main() -> None:
             s5s8_c_server.stop()
         if gx_client is not None:
             gx_client.stop()
+        if gy_client is not None:
+            gy_client.stop()
 
 
 if __name__ == "__main__":

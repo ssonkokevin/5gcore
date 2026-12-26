@@ -100,7 +100,7 @@ class NasTransport(unittest.TestCase):
 
 class PagingMessage(unittest.TestCase):
     def test_paging_by_s_tmsi(self):
-        wire = s1ap.paging(s1ap.paging_index(TMSI[1]), s_tmsi=TMSI)
+        wire = s1ap.paging(s1ap.paging_index("001010000000002"), s_tmsi=TMSI)
         message = s1ap.parse(wire)
         self.assertEqual(message.kind, s1ap.INITIATING)
         self.assertEqual(message.procedure, s1ap.PROC_PAGING)
@@ -120,14 +120,14 @@ class PagingMessage(unittest.TestCase):
 
 
 class PagingIndex(unittest.TestCase):
-    def test_the_index_is_the_low_ten_bits_of_the_m_tmsi(self):
-        self.assertEqual(s1ap.paging_index(b"\x00\x00\x00\x02"), 2)
-        self.assertEqual(s1ap.paging_index(b"\x00\x00\x04\x01"), 1)
-        self.assertEqual(s1ap.paging_index(b"\xff\xff\xff\xff"), 1023)
+    def test_the_index_is_imsi_mod_1024(self):
+        self.assertEqual(s1ap.paging_index("001010000000001"), 1)
+        self.assertEqual(s1ap.paging_index("001010000000002"), 2)
+        self.assertEqual(s1ap.paging_index("999999999999999"), 1023)
 
-    def test_an_m_tmsi_is_four_octets(self):
-        with self.assertRaises(s1ap.S1apError):
-            s1ap.paging_index(b"\x00\x00\x02")
+    def test_an_imsi_is_a_string_of_digits(self):
+        with self.assertRaises((ValueError, TypeError)):
+            s1ap.paging_index("")
 
 
 class Release(unittest.TestCase):

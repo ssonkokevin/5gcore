@@ -708,7 +708,7 @@ services:
       - SMF_PORT=7777
       - SMF_REALM=${SMF_REALM:-core.local}
       - SMF_DNN=${SMF_DNN:-internet}
-      - SMF_UE_SUBNET=${SMF_UE_SUBNET:-10.60.0.0/16}
+      - SMF_UE_SUBNET=${SMF_UE_SUBNET:-10.61.0.0/16}
       - SMF_PFCP_NODE_ID=${SMF_PFCP_NODE_ID:-smf.core.local}
       - URR_VOLUME_THRESHOLD_BYTES=${URR_VOLUME_THRESHOLD_BYTES:-1048576}
       - URR_TIME_THRESHOLD_SEC=${URR_TIME_THRESHOLD_SEC:-60}
@@ -1215,6 +1215,8 @@ services:
       - SGW_C_PORT=2123
       - HSS_HOST=diameter-s6a-cx
       - HSS_PORT=3868
+      - UDM_HOST=s3c-udm
+      - UDM_PORT=8080
       - MME_ORIGIN_HOST=${MME_ORIGIN_HOST:-mme.core.local}
       - MME_ORIGIN_REALM=${MME_ORIGIN_REALM:-core.local}
       - MME_PRODUCT_NAME=${MME_PRODUCT_NAME:-Hamiltel-MME}
@@ -1269,8 +1271,8 @@ services:
       - PGW_C_PORT=2125
       - PGW_U_HOST=127.0.0.1
       - PGW_U_PORT=2154
-      - MME_HOST=127.0.0.1
-      - MME_S11_PORT=2123
+      - MME_HOST=s3c-mme
+      - MME_S11_PORT=2124
       - LOG_LEVEL=${LOG_LEVEL:-info}
     volumes:
       - ./sgw/src:/app/src
@@ -1329,6 +1331,12 @@ services:
       - PGW_GATEWAY=10.60.0.1
       - PGW_HTTP_PORT=8077
       - LOG_LEVEL=${LOG_LEVEL:-info}
+      # Gy online charging (OCS) - best-effort; sessions proceed without Gy.
+      # OCS runs on VM host at core-net bridge gateway IP.
+      - OCS_HOST=172.30.0.1
+      - OCS_PORT=3869
+      - PGW_GY_ORIGIN_HOST=pgw.core.local
+      - PGW_GY_ORIGIN_REALM=core.local
     command: ["python", "/app/src/pgw_server.py"]
 
   # Lab E-SMLC. Answers Location-Request from a synthetic table and simulates

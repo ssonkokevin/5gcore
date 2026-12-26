@@ -51,7 +51,7 @@ from corelib import diameter as d  # noqa: E402
 from corelib import sls  # noqa: E402
 from corelib import wire  # noqa: E402
 from lib.codecs import lcsap, nas, s1ap  # noqa: E402
-from corelib.milenage import nea2_decrypt, nia2_mac  # noqa: E402
+from corelib.milenage import Milenage, nea2_decrypt, nia2_mac  # noqa: E402
 from eps_nas import (  # noqa: E402
     ATTACH_ACCEPT, ATTACH_COMPLETE, ATTACH_REQUEST,
     AUTHENTICATION_REQUEST, AUTHENTICATION_RESPONSE, AUTHENTICATION_REJECT,
@@ -70,17 +70,28 @@ from eps_nas import (  # noqa: E402
     activate_default_eps_bearer_context_request,
     protect_downlink,
     derive_nas_keys,
+    SERVICE_REQUEST,
+    IDENTITY_RESPONSE,
+    identity_request,
+    DETACH_REQUEST,
+    SERVICE_REJECT,
+    service_reject,
+    NasError,
+    parse_ue_network_capability,
 )
 from s11 import (  # noqa: E402
     Gtpv2cMessage, Gtpv2cHeader, MSG_CREATE_SESSION_REQUEST,
     MSG_CREATE_SESSION_RESPONSE, MSG_MODIFY_BEARER_REQUEST,
     MSG_MODIFY_BEARER_RESPONSE, MSG_DELETE_SESSION_REQUEST,
     MSG_DELETE_SESSION_RESPONSE, MSG_ECHO_REQUEST, MSG_ECHO_RESPONSE,
+    MSG_DOWNLINK_DATA_NOTIFICATION, MSG_DOWNLINK_DATA_NOTIFICATION_ACK,
+    MSG_RELEASE_ACCESS_BEARERS_REQUEST,
     decode_header as decode_gtpc_header, decode_message as decode_gtpc_message,
     decode_ies as decode_gtpc_ies, imsi_ie, cause_ie, fteid_ie,
     apn_ie, selection_mode_ie, rat_type_ie, pdn_address_ie,
     bearer_context_ie, apn_ambr_ie, charging_characteristics_ie,
     ue_time_zone_ie, find_ie, find_ie_all, create_session_request,
+    delete_session_request, release_access_bearers_request, echo_request,
     decode_imsi, Gtpv2cError,
     IE_IMSI, IE_CAUSE, IE_F_TEID, IE_PDN_ADDRESS, IE_APN,
     IE_SELECTION_MODE, IE_RAT_TYPE, IE_BEARER_CONTEXT,
@@ -147,6 +158,8 @@ MME_S11_TEID = int(os.getenv("MME_S11_TEID", "0x1000"), 0)
 # S6a (Diameter) to HSS
 HSS_HOST = os.getenv("HSS_HOST", "127.0.0.1")
 HSS_PORT = int(os.getenv("HSS_PORT", "3880"))
+UDM_HOST = os.getenv("UDM_HOST", "s3c-udm")
+UDM_PORT = int(os.getenv("UDM_PORT", "8080"))
 
 # Serving network name for KASME derivation
 SERVING_NETWORK_NAME = os.getenv("SERVING_NETWORK_NAME",
@@ -189,7 +202,13 @@ class AttachState:
     security_complete: bool = False
     attach_complete: bool = False
     pdu_session_active: bool = False
+    idle: bool = False
+    last_activity: float = field(default_factory=time.monotonic)
     created_at: float = field(default_factory=time.monotonic)
+    s_tmsi: Optional[bytes] = None  # S-TMSI from GUTI, for Service Request lookup
+    ul_nas_count: int = 0  # Uplink NAS COUNT (TS 33.401)
+    dl_nas_count: int = 0  # Downlink NAS COUNT (TS 33.401)
+    previous: Optional["AttachState"] = None  # session this attach replaces
 
 
 @dataclass
@@ -226,6 +245,27 @@ def allocate_ip(imsi: str) -> str:
         ip = _ip_pool[_ip_index % len(_ip_pool)]
         _ip_index += 1
     return ip
+
+
+def _lookup_static_ip(imsi: str, apn: str = "internet") -> Optional[str]:
+    """Query UDM for a static IPv4 assignment for this IMSI+APN."""
+    try:
+        import urllib.request, json as _json
+        url = f"http://{UDM_HOST}:{UDM_PORT}/subscribers/{imsi}/apn-profiles"
+        with urllib.request.urlopen(url, timeout=3) as resp:
+            profiles = _json.loads(resp.read())
+        for p in profiles or []:
+            if p.get("apn") == apn and p.get("ipv4_addr_alloc") == "static":
+                ip = p.get("static_ipv4")
+                if ip:
+                    return ip
+        # Fall back to first profile with static IP
+        for p in profiles or []:
+            if p.get("ipv4_addr_alloc") == "static" and p.get("static_ipv4"):
+                return p["static_ipv4"]
+    except Exception as exc:
+        logger.warning("UDM static IP lookup failed for %s: %s", imsi, exc)
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -354,6 +394,64 @@ class S11Client:
             self._pending.pop(seq, None)
         return None
 
+    def send_delete_session(self, imsi: str, remote_teid: int,
+                            bearer_ies: List, timeout: float = 5.0
+                            ) -> Optional[Gtpv2cMessage]:
+        """Send Delete Session Request, wait for response."""
+        seq = self.next_sequence()
+        pending = PendingS11(sequence=seq, imsi=imsi,
+                             msg_type=MSG_DELETE_SESSION_REQUEST)
+        with self._pending_lock:
+            self._pending[seq] = pending
+
+        msg = delete_session_request(imsi, seq, teid=remote_teid,
+                                     bearer_ies=bearer_ies)
+        self.sock.sendto(msg.encode(), (self.host, self.port))
+
+        # Wait for response
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with self._response_lock:
+                if seq in self._responses:
+                    response, _ = self._responses.pop(seq)
+                    with self._pending_lock:
+                        self._pending.pop(seq, None)
+                    return response
+            time.sleep(0.05)
+
+        with self._pending_lock:
+            self._pending.pop(seq, None)
+        return None
+
+    def send_release_access_bearers(self, imsi: str, remote_teid: int,
+                                    bearer_ies: List, timeout: float = 5.0
+                                    ) -> Optional[Gtpv2cMessage]:
+        """Send Release Access Bearers Request (TS 29.274, type 170)."""
+        seq = self.next_sequence()
+        pending = PendingS11(sequence=seq, imsi=imsi,
+                             msg_type=MSG_RELEASE_ACCESS_BEARERS_REQUEST)
+        with self._pending_lock:
+            self._pending[seq] = pending
+
+        msg = release_access_bearers_request(imsi, seq, teid=remote_teid,
+                                             bearer_ies=bearer_ies)
+        self.sock.sendto(msg.encode(), (self.host, self.port))
+
+        # Wait for response
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with self._response_lock:
+                if seq in self._responses:
+                    response, _ = self._responses.pop(seq)
+                    with self._pending_lock:
+                        self._pending.pop(seq, None)
+                    return response
+            time.sleep(0.05)
+
+        with self._pending_lock:
+            self._pending.pop(seq, None)
+        return None
+
     def handle_modify_bearer_request(self, message: Gtpv2cMessage,
                                      addr: Tuple[str, int]) -> Gtpv2cMessage:
         """Handle Modify Bearer Request from SGW-C (network-initiated bearer)."""
@@ -424,6 +522,22 @@ s6a_client: Optional[S6aClientWrapper] = None
 # Attach states keyed by IMSI
 attach_states: Dict[str, AttachState] = {}
 attach_lock = threading.RLock()
+
+# S-TMSI (4 octets from GUTI) → IMSI mapping, for Service Request lookup
+s_tmsi_to_imsi: Dict[bytes, str] = {}
+s_tmsi_lock = threading.RLock()
+
+# M-TMSI allocator (simple counter, unique per MME restart)
+_m_tmsi_counter = secrets.randbits(31)  # differs across restarts
+_m_tmsi_lock = threading.Lock()
+
+# GUTI attach: attach states waiting for Identity Response, keyed by
+# (MME-UE-ID, eNB-UE-ID). Value: (association, cell, tac, nas_pdu).
+pending_identity: Dict[Tuple[int, int], Tuple] = {}
+
+# Identity Request (IMSI) - TS 24.301 9.4.18
+IDENTITY_REQUEST_IMSI = bytes([0x07, 0x55, 0x01])
+DETACH_ACCEPT = 0x46  # TS 24.301 9.8
 
 # S11 pending modify bearer requests
 s11_pending_modify: Dict[int, Tuple[str, Tuple[str, int]]] = {}
@@ -543,6 +657,16 @@ def _remove_attach_state(imsi: str) -> None:
 
 
 def _run_attach_flow(imsi: str) -> None:
+    """Run the attach; keep the old session if the UE never authenticates."""
+    state = _get_attach_state(imsi)
+    _attach_steps(imsi)
+    if state is not None and not state.auth_verified and state.previous:
+        with attach_lock:
+            if attach_states.get(imsi) in (state, None):
+                attach_states[imsi] = state.previous
+
+
+def _attach_steps(imsi: str) -> None:
     """Execute the full attach procedure in a worker thread.
 
     Steps:
@@ -581,13 +705,92 @@ def _run_attach_flow(imsi: str) -> None:
                     len(answer.vectors), imsi)
         if answer.vectors:
             first = answer.vectors[0]
-            logger.info("attach flow: vector 0 RAND=%s AUTN=%s XRES=%s KASME=%s",
+            logger.debug("attach flow: vector 0 RAND=%s AUTN=%s XRES=%s KASME=%s",
                         first.rand.hex(), first.autn.hex(), first.xres.hex(),
                         first.kasme.hex() if first.kasme else None)
 
-        # Step 2: S11 Create Session Request
+        # Step 3: Send Authentication Request to UE
+        vector = state.vectors[0]
+        nas_rand = vector.rand
+        nas_autn = vector.autn
+        auth_msg = authentication_request(rand=nas_rand, autn=nas_autn)
+        logger.debug("attach flow: Authentication Request hex=%s (RAND=%s AUTN=%s)",
+                    auth_msg.hex(), nas_rand.hex(), nas_autn.hex())
+        _send_downlink_nas(state, auth_msg)
+        state.auth_sent = True
+        logger.info("attach flow: Authentication Request sent to IMSI %s", imsi)
+
+        # Step 4: Wait for Authentication Response (polling)
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            state_ref = _get_attach_state(imsi)
+            if state_ref is None:
+                return
+            if state_ref.auth_verified:
+                break
+            time.sleep(0.1)
+        else:
+            logger.error("attach flow: Authentication Response timeout for IMSI %s", imsi)
+            return
+
+        # Step 5: Use the HSS-provided KASME and derive NAS keys
+        vector = state.vectors[state.vector_index]
+        kasme = vector.kasme
+        if kasme is None:
+            logger.warning("attach flow: HSS vector has no KASME for IMSI %s; "
+                           "using lab placeholder", imsi)
+            mil = Milenage()
+            kasme = mil.kdf(
+                b"\x00" * 16, b"\x00" * 16,
+                b"NAS", SERVING_NETWORK_NAME.encode("ascii"), 128)
+        state.kasme = kasme
+        ks_nas_enc, ks_nas_int = derive_nas_keys(kasme)
+        state.ks_nas_enc = ks_nas_enc
+        state.ks_nas_int = ks_nas_int
+        logger.debug("attach flow: NAS keys derived for IMSI %s (KASME=%s)",
+                    imsi, kasme.hex())
+
+        # Step 6: Send Security Mode Command to UE
+        sec_cmd = security_mode_command(
+            ks_nas_int=ks_nas_int, ks_nas_enc=ks_nas_enc,
+            selected_enc=NEA_EEA2_AES, selected_int=NIA_EIA2_AES,
+            ksi=0, replayed_ue_security_capabilities=state.ue_network_capability)
+        logger.info("SMC: enc=%s int=%s replayed_caps_len=%d hex=%s",
+                    NEA_EEA2_AES, NIA_EIA2_AES,
+                    len(state.ue_network_capability),
+                    state.ue_network_capability.hex())
+        logger.info("SMC full hex=%s", sec_cmd.hex())
+        _send_downlink_nas(state, sec_cmd)
+        logger.info("attach flow: Security Mode Command sent to IMSI %s", imsi)
+
+        # Step 7: Wait for Security Mode Complete
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            state_ref = _get_attach_state(imsi)
+            if state_ref is None:
+                return
+            if state_ref.security_complete:
+                break
+            time.sleep(0.1)
+        else:
+            logger.error("attach flow: Security Mode Complete timeout for IMSI %s", imsi)
+            return
+
+        # The UE is authenticated: now drop the session this attach replaces.
+        if state.previous is not None:
+            _delete_session(state.previous)
+            with s_tmsi_lock:
+                s_tmsi_to_imsi.pop(state.previous.s_tmsi, None)
+            state.previous = None
+
+        # S11 Create Session Request, only for an authenticated UE
         apn = os.getenv("SMF_DNN", "internet")
-        pdn_ip = allocate_ip(imsi)
+        static_ip = _lookup_static_ip(imsi, apn)
+        if static_ip:
+            pdn_ip = static_ip
+            logger.info("attach: using static IP %s for IMSI %s", pdn_ip, imsi)
+        else:
+            pdn_ip = allocate_ip(imsi)
         state.pdn_ipv4 = pdn_ip
         seq, response = s11_client.send_create_session(
             imsi=imsi, apn=apn, rat_type=6, pdn_ip=pdn_ip)
@@ -626,84 +829,33 @@ def _run_attach_flow(imsi: str) -> None:
                     "SGW-C TEID=%d, PDN IP=%s",
                     imsi, state.s11_teid or 0, state.pdn_ipv4)
 
-        # Step 3: Send Authentication Request to UE
-        vector = state.vectors[0]
-        nas_rand = vector.rand
-        nas_autn = vector.autn
-        auth_msg = authentication_request(rand=nas_rand, autn=nas_autn)
-        logger.info("attach flow: Authentication Request hex=%s (RAND=%s AUTN=%s)",
-                    auth_msg.hex(), nas_rand.hex(), nas_autn.hex())
-        _send_downlink_nas(state, auth_msg)
-        state.auth_sent = True
-        logger.info("attach flow: Authentication Request sent to IMSI %s", imsi)
-
-        # Step 4: Wait for Authentication Response (polling)
-        deadline = time.monotonic() + 10.0
-        while time.monotonic() < deadline:
-            state_ref = _get_attach_state(imsi)
-            if state_ref is None:
-                return
-            if state_ref.auth_verified:
-                break
-            time.sleep(0.1)
-        else:
-            logger.error("attach flow: Authentication Response timeout for IMSI %s", imsi)
-            return
-
-        # Step 5: Use the HSS-provided KASME and derive NAS keys
-        vector = state.vectors[state.vector_index]
-        kasme = vector.kasme
-        if kasme is None:
-            logger.warning("attach flow: HSS vector has no KASME for IMSI %s; "
-                           "using lab placeholder", imsi)
-            mil = Milenage()
-            kasme = mil.kdf(
-                b"\x00" * 16, b"\x00" * 16,
-                b"NAS", SERVING_NETWORK_NAME.encode("ascii"), 128)
-        state.kasme = kasme
-        ks_nas_enc, ks_nas_int = derive_nas_keys(kasme)
-        state.ks_nas_enc = ks_nas_enc
-        state.ks_nas_int = ks_nas_int
-        logger.info("attach flow: NAS keys derived for IMSI %s (KASME=%s)",
-                    imsi, kasme.hex())
-
-        # Step 6: Send Security Mode Command to UE
-        sec_cmd = security_mode_command(
-            ks_nas_int=ks_nas_int, ks_nas_enc=ks_nas_enc,
-            selected_enc=NEA_EEA2_AES, selected_int=NIA_EIA2_AES,
-            ksi=0, replayed_ue_security_capabilities=state.ue_network_capability)
-        logger.info("SMC: enc=%s int=%s replayed_caps_len=%d hex=%s",
-                    NEA_EEA2_AES, NIA_EIA2_AES,
-                    len(state.ue_network_capability),
-                    state.ue_network_capability.hex())
-        logger.info("SMC full hex=%s", sec_cmd.hex())
-        _send_downlink_nas(state, sec_cmd)
-        logger.info("attach flow: Security Mode Command sent to IMSI %s", imsi)
-
-        # Step 7: Wait for Security Mode Complete
-        deadline = time.monotonic() + 10.0
-        while time.monotonic() < deadline:
-            state_ref = _get_attach_state(imsi)
-            if state_ref is None:
-                return
-            if state_ref.security_complete:
-                break
-            time.sleep(0.1)
-        else:
-            logger.error("attach flow: Security Mode Complete timeout for IMSI %s", imsi)
-            return
-
         # Step 8: Send Attach Accept + Activate Default EPS Bearer Context Request
         tai = state.cell.plmn + state.tac
+        # Allocate S-TMSI (M-TMSI from GUTI) for Service Request lookup
+        global _m_tmsi_counter
+        with _m_tmsi_lock:
+            _m_tmsi_counter = (_m_tmsi_counter + 1) & 0xFFFFFFFF
+            state.s_tmsi = struct.pack("!I", _m_tmsi_counter)
+        with s_tmsi_lock:
+            s_tmsi_to_imsi[state.s_tmsi] = state.imsi
+        # Publish the assigned S-TMSI on the S1 UE context so that paging
+        # (after release to idle) addresses the UE by S-TMSI instead of IMSI.
+        if s1_server is not None:
+            with s1_server._lock:
+                ue = s1_server._ues.get(state.mme_ue_id)
+                if ue is not None:
+                    ue.s_tmsi = (bytes([s1_server.mme_code]), state.s_tmsi)
         accept_msg = attach_accept(
             tai=tai,
             eps_bearer_id=state.eps_bearer_id,
             pdn_ipv4=state.pdn_ipv4 or "10.60.0.2",
-            apn=apn)
+            apn=apn,
+            m_tmsi=state.s_tmsi)
         # Protect Attach Accept: cipher + integrity (downlink COUNT 1)
         accept_msg = protect_downlink(accept_msg, state.ks_nas_int,
                                      state.ks_nas_enc, count=1)
         _send_downlink_nas(state, accept_msg)
+        state.dl_nas_count = 2  # SMC used 0, Attach Accept 1
         logger.info("attach flow: Attach Accept sent to IMSI %s, PDN IP=%s",
                     imsi, state.pdn_ipv4)
 
@@ -740,6 +892,18 @@ def _send_downlink_nas(state: AttachState, nas_pdu: bytes) -> None:
     state.association.connection.send(pdu)
 
 
+def _send_service_reject(connection: wire.Connection, mme_ue_id: int,
+                         enb_ue_id: int) -> None:
+    """Send Service Reject via Downlink NAS Transport."""
+    rej = service_reject(0x09)  # UE identity cannot be derived
+    pdu = s1ap.downlink_nas_transport(
+        mme_ue_id=mme_ue_id, enb_ue_id=enb_ue_id, nas_pdu=rej)
+    try:
+        connection.send(pdu)
+    except Exception as exc:
+        logger.warning("Service Reject send failed: %s", exc)
+
+
 def _get_attach_state_by_mme_id(mme_ue_id: int) -> Optional[AttachState]:
     with attach_lock:
         for state in attach_states.values():
@@ -763,7 +927,7 @@ def _handle_initial_context_setup_response(message: s1ap.S1apMessage) -> None:
                     state.imsi, e_rab_id, dl_teid, dl_ip)
 
 
-def _setup_default_bearer(state: AttachState) -> None:
+def _setup_default_bearer(state: AttachState, nas_count: int = 0) -> None:
     """Set up the default EPS bearer: S1AP Initial Context Setup + S11 Modify Bearer."""
     imsi = state.imsi
     s1u_ip = SGW_S1U_IP
@@ -771,7 +935,7 @@ def _setup_default_bearer(state: AttachState) -> None:
     if state.kasme is None:
         logger.error("bearer setup: no KASME for IMSI %s", imsi)
         return
-    k_enb = kdf(state.kasme, 0x11, (0).to_bytes(4, "big"))
+    k_enb = kdf(state.kasme, 0x11, nas_count.to_bytes(4, "big"))
     pdu = s1ap.initial_context_setup_request(
         mme_ue_id=state.mme_ue_id,
         enb_ue_id=state.enb_ue_id,
@@ -822,9 +986,266 @@ def _setup_default_bearer(state: AttachState) -> None:
                 imsi, cause_val)
 
 
+def _begin_service_request(state: AttachState, enb_ue_id: int,
+                           association: s1_link.EnbAssociation,
+                           cell: s1ap.Ecgi, tac: bytes,
+                           connection: wire.Connection) -> None:
+    """Re-establish bearer for idle UE after Service Request.
+
+    Allocates new S1AP IDs, sends Initial Context Setup with fresh K_eNB,
+    then Modify Bearer to SGW with the eNB's downlink TEID.
+    """
+    imsi = state.imsi
+
+    # Reset eNB DL TEID (will be set by InitialContextSetupResponse)
+    state.enb_dl_teid = None
+    state.enb_dl_ip = None
+    state.association = association
+
+    # Create/update S1 UE context with new MME-UE-ID
+    with s1_server._lock:
+        old_mme_id = s1_server._by_imsi.get(imsi)
+        if old_mme_id is not None:
+            old_ue = s1_server._ues.pop(old_mme_id, None)
+            if old_ue is not None:
+                s1_server._forget(old_ue)
+        mme_ue_id = s1_server._allocate_mme_id()
+        ue = s1_link.S1Ue(
+            mme_ue_id=mme_ue_id, enb_ue_id=enb_ue_id,
+            association=association, imsi=imsi, plmn=cell.plmn,
+            cell=cell.cell_id, tac=tac,
+            s_tmsi=(bytes([s1_server.mme_code]), state.s_tmsi)
+            if state.s_tmsi else None)
+        s1_server._ues[mme_ue_id] = ue
+        s1_server._by_pair[(association.connection, enb_ue_id)] = mme_ue_id
+        s1_server._by_imsi[imsi] = mme_ue_id
+    state.mme_ue_id = mme_ue_id
+    state.enb_ue_id = enb_ue_id
+
+    # Update UE context RRC state
+    existing = CONTEXTS.get(imsi)
+    CONTEXTS.upsert(ue_contexts.UeContext(
+        imsi=imsi, plmn=cell.plmn, cell=cell.cell_id,
+        rrc_state=ue_contexts.RRC_CONNECTED,
+        answers_pages=(existing.answers_pages if existing else True),
+        nas_url=(existing.nas_url if existing else None)))
+
+    # Re-establish bearer (Initial Context Setup + Modify Bearer)
+    _setup_default_bearer(state, state.ul_nas_count)
+
+
+def _touch_activity(imsi: str) -> None:
+    with attach_lock:
+        state = _get_attach_state(imsi)
+        if state is not None:
+            state.last_activity = time.monotonic()
+            state.idle = False
+
+
+def _release_to_idle(state) -> None:
+    """Transition a UE to idle: send UEContextReleaseCommand, mark idle."""
+    imsi = state.imsi
+    try:
+        s1_server.release(imsi)
+    except Exception as exc:
+        logger.warning("idle: release failed for IMSI %s: %s", imsi, exc)
+    state.idle = True
+    state.last_activity = time.monotonic()
+    try:
+        context = CONTEXTS.get(imsi)
+        if context is not None:
+            CONTEXTS.upsert(dataclasses.replace(context, rrc_state="idle"))
+    except Exception:
+        pass
+    logger.info("idle: UE %s transitioned to idle", imsi)
+
+
+def _handle_release_request(message: s1ap.S1apMessage) -> None:
+    """eNB requests UE context release (srsenb inactivity timer).
+
+    Send UEContextReleaseCommand back, send Release Access Bearers to SGW,
+    mark bearer idle, keep PDN session and IP.
+    """
+    mme_ue_id, enb_ue_id = s1ap.ue_ids(message)
+    state = _get_attach_state_by_mme_id(mme_ue_id)
+    if state is None:
+        logger.warning("S1AP: UEContextReleaseRequest for unknown MME-UE-ID %d",
+                       mme_ue_id)
+        return
+    _release_to_idle(state)
+    # Tell SGW to release access bearers but keep PDN session and IP.
+    bearer_ies = [
+        imsi_ie(state.imsi),
+        bearer_context_ie([
+            fteid_ie(state.enb_dl_teid or 0, state.enb_dl_ip or "172.30.0.2"),
+        ]),
+    ]
+    try:
+        s11_client.send_release_access_bearers(
+            imsi=state.imsi, bearer_ies=bearer_ies,
+            remote_teid=state.s11_teid or 0)
+    except Exception as exc:
+        logger.warning("idle: Release Access Bearers to SGW failed for %s: %s",
+                       state.imsi, exc)
+
+
+def _next_ul_count(stored: int, sn: int) -> int:
+    """Full uplink NAS COUNT from its 8-bit sequence number (TS 24.301 4.4.3.1)."""
+    count = (stored & ~0xFF) | sn
+    return count + 0x100 if count < stored else count
+
+
+def _verified_nas(state: AttachState, nas_pdu: bytes) -> Optional[bytes]:
+    """The plain message inside a protected uplink PDU, or None when this MME
+    holds no keys for the UE or the MAC is wrong. Updates the uplink COUNT."""
+    if state.ks_nas_int is None or len(nas_pdu) < 7:
+        return None
+    count = _next_ul_count(state.ul_nas_count, nas_pdu[5])
+    plain = _unwrap_uplink_nas(nas_pdu, state.ks_nas_int, state.ks_nas_enc,
+                               count=count)
+    if plain is not None:
+        state.ul_nas_count = count
+    return plain
+
+
+def _bind_s1_ue(imsi: str, enb_ue_id: int,
+                association: s1_link.EnbAssociation, cell: s1ap.Ecgi,
+                tac: bytes, mme_ue_id: Optional[int] = None) -> s1_link.S1Ue:
+    """Create the S1 UE context for this connection, replacing any older one."""
+    connection = association.connection
+    with s1_server._lock:
+        stale = {s1_server._by_imsi.get(imsi),
+                 s1_server._by_pair.get((connection, enb_ue_id))}
+        for old_id in stale - {None}:
+            old = s1_server._ues.pop(old_id, None)
+            if old is not None:
+                s1_server._forget(old)
+        if mme_ue_id is None:
+            mme_ue_id = s1_server._allocate_mme_id()
+        ue = s1_link.S1Ue(
+            mme_ue_id=mme_ue_id, enb_ue_id=enb_ue_id,
+            association=association, imsi=imsi, plmn=cell.plmn,
+            cell=cell.cell_id, tac=tac)
+        s1_server._ues[mme_ue_id] = ue
+        s1_server._by_pair[(connection, enb_ue_id)] = mme_ue_id
+        s1_server._by_imsi[imsi] = mme_ue_id
+        s1_server._paging.pop(imsi, None)
+    return ue
+
+
+def _begin_attach(imsi: str, enb_ue_id: int,
+                  association: s1_link.EnbAssociation, cell: s1ap.Ecgi,
+                  tac: bytes, attach_pdu: bytes,
+                  mme_ue_id: Optional[int] = None) -> None:
+    """Start a fresh, fully authenticated attach for a known IMSI.
+
+    A session left over from an earlier attach stays in place until the UE
+    has authenticated, so a spoofed Attach Request cannot tear it down.
+    """
+    logger.info("attach: starting IMSI %s from eNB UE-ID %d", imsi, enb_ue_id)
+    previous = _get_attach_state(imsi)
+    if previous is not None and not previous.auth_verified:
+        previous = previous.previous
+    ue = _bind_s1_ue(imsi, enb_ue_id, association, cell, tac, mme_ue_id)
+
+    existing = CONTEXTS.get(imsi)
+    CONTEXTS.upsert(ue_contexts.UeContext(
+        imsi=imsi, plmn=cell.plmn, cell=cell.cell_id,
+        rrc_state=ue_contexts.RRC_CONNECTED,
+        answers_pages=(existing.answers_pages if existing else True),
+        nas_url=(existing.nas_url if existing else None)))
+
+    state = _start_attach(ue, imsi, association, cell, tac)
+    state.previous = previous
+    try:
+        state.ue_network_capability = parse_ue_network_capability(attach_pdu)
+    except Exception:
+        logger.warning("attach: UE network capability unreadable for %s", imsi)
+    threading.Thread(target=_run_attach_flow, args=(imsi,), daemon=True).start()
+
+
+def _ask_identity(enb_ue_id: int, association: s1_link.EnbAssociation,
+                  cell: s1ap.Ecgi, tac: bytes, attach_pdu: bytes) -> None:
+    """Send Identity Request (IMSI) for a GUTI this MME cannot resolve."""
+    with s1_server._lock:
+        mme_ue_id = s1_server._allocate_mme_id()
+    with attach_lock:
+        for key in [k for k, v in pending_identity.items()
+                    if k[1] == enb_ue_id and v[0] is association]:
+            pending_identity.pop(key)
+        pending_identity[(mme_ue_id, enb_ue_id)] = (
+            association, cell, tac, attach_pdu)
+    association.connection.send(s1ap.downlink_nas_transport(
+        mme_ue_id=mme_ue_id, enb_ue_id=enb_ue_id,
+        nas_pdu=identity_request(identity_type=1)))
+    logger.info("attach: Identity Request (IMSI) sent to MME-UE-ID %d",
+                mme_ue_id)
+
+
+def _handle_identity_response(mme_ue_id: int, enb_ue_id: int,
+                              nas_pdu: bytes) -> bool:
+    """Continue a GUTI attach. Returns False when none was waiting."""
+    with attach_lock:
+        pending = pending_identity.get((mme_ue_id, enb_ue_id))
+    if pending is None:
+        return False
+    try:
+        imsi = nas.imsi_from_identity_response(nas_pdu)
+    except nas.NasError as exc:
+        logger.warning("Identity Response unreadable: %s", exc)
+        return True
+    if imsi is None:
+        logger.warning("Identity Response: no IMSI for MME-UE-ID %d", mme_ue_id)
+        return True
+    with attach_lock:
+        pending_identity.pop((mme_ue_id, enb_ue_id), None)
+    association, cell, tac, attach_pdu = pending
+    _begin_attach(imsi, enb_ue_id, association, cell, tac, attach_pdu,
+                  mme_ue_id=mme_ue_id)
+    return True
+
+
+def _handle_service_request(message: s1ap.S1apMessage, nas_pdu: bytes,
+                            enb_ue_id: int,
+                            association: s1_link.EnbAssociation,
+                            cell: s1ap.Ecgi, tac: bytes) -> None:
+    """Service Request (TS 24.301 8.2.25): 0xC7, KSI|SN, short MAC."""
+    sn = nas_pdu[1] & 0x1F
+    state = None
+    s_tmsi = s1ap.s_tmsi(message)
+    if s_tmsi is not None:
+        with s_tmsi_lock:
+            imsi = s_tmsi_to_imsi.get(s_tmsi[1])
+        state = _get_attach_state(imsi) if imsi else None
+    if state is not None and state.ks_nas_int is not None:
+        stored = state.ul_nas_count
+        count = (stored & ~0x1F) | sn
+        if count < stored:
+            count += 32
+        expected = nia2_mac(state.ks_nas_int, count=count, bearer=0,
+                            direction=0, data=nas_pdu[0:2])
+        if expected[2:4] == nas_pdu[2:4]:
+            logger.info("Service Request: IMSI %s verified, UL count %d",
+                        state.imsi, count)
+            state.ul_nas_count = count
+            state.idle = False
+            state.last_activity = time.monotonic()
+            threading.Thread(
+                target=_begin_service_request,
+                args=(state, enb_ue_id, association, cell, tac,
+                      association.connection), daemon=True).start()
+            return
+    logger.warning("Service Request: cannot verify UE, sending Service Reject")
+    with s1_server._lock:
+        mme_ue_id = s1_server._allocate_mme_id()
+    _send_service_reject(association.connection, mme_ue_id, enb_ue_id)
+    association.connection.send(
+        s1ap.ue_context_release_command(mme_ue_id, enb_ue_id))
+
+
 def _handle_initial_ue(message: s1ap.S1apMessage,
                        connection: wire.Connection) -> None:
-    """Handle InitialUEMessage from eNB - start the attach flow."""
+    """Handle InitialUEMessage: attach, Service Request or idle detach."""
     if message.kind != s1ap.INITIATING:
         return
     association = s1_server._enbs.get(connection) if s1_server else None
@@ -838,60 +1259,143 @@ def _handle_initial_ue(message: s1ap.S1apMessage,
         raise s1_link.S1LinkError("InitialUEMessage carried no E-UTRAN CGI")
     tai = s1ap.tai(message)
     tac = tai.tac if tai is not None else association.tac
+    nas_pdu = s1ap.nas_pdu(message) or b""
 
-    nas_pdu = s1ap.nas_pdu(message)
-    imsi = None
-    if nas_pdu:
-        try:
-            imsi = nas.imsi_from_attach_request(nas_pdu)
-        except nas.NasError as exc:
-            logger.warning("NAS Attach Request could not be read: %s", exc)
-    if imsi is None:
-        logger.error("attach: no IMSI in Attach Request, cannot proceed")
+    if len(nas_pdu) >= 4 and nas_pdu[0] == 0xC7:
+        _handle_service_request(message, nas_pdu, enb_ue_id, association,
+                                cell, tac)
         return
 
-    logger.info("attach: InitialUEMessage for IMSI %s from eNB UE-ID %d",
-                imsi, enb_ue_id)
+    # Integrity protected, not ciphered: header, MAC, SN, then the message.
+    protected = len(nas_pdu) > 8 and nas_pdu[0] in (0x17, 0x37)
+    inner = nas_pdu[6:] if protected else nas_pdu
+    if len(inner) < 4 or inner[0] != PROTOCOL_DISCRIMINATOR_EMM:
+        logger.error("InitialUEMessage: unsupported NAS (%s)", nas_pdu[:8].hex())
+        return
 
-    # Create UE context in S1 server
-    with s1_server._lock:
-        previous = s1_server._by_pair.get((connection, enb_ue_id))
-        if previous is not None:
-            old = s1_server._ues.pop(previous, None)
-            if old is not None:
-                s1_server._forget(old)
-        mme_ue_id = s1_server._allocate_mme_id()
-        ue = s1_link.S1Ue(
-            mme_ue_id=mme_ue_id, enb_ue_id=enb_ue_id,
-            association=association, imsi=imsi, plmn=cell.plmn,
-            cell=cell.cell_id, tac=tac)
-        s1_server._ues[mme_ue_id] = ue
-        s1_server._by_pair[(connection, enb_ue_id)] = mme_ue_id
-        if imsi is not None:
-            s1_server._by_imsi[imsi] = mme_ue_id
+    # A GUTI is trusted only when the MAC verifies with the keys behind it.
+    known = None
+    m_tmsi = nas.mtmsi_from_nas(inner)
+    if protected and m_tmsi is not None:
+        with s_tmsi_lock:
+            imsi = s_tmsi_to_imsi.get(m_tmsi)
+        state = _get_attach_state(imsi) if imsi else None
+        if state is not None and _verified_nas(state, nas_pdu) is not None:
+            known = state
 
-    # Seed UE context
-    existing = CONTEXTS.get(imsi)
-    CONTEXTS.upsert(ue_contexts.UeContext(
-        imsi=imsi, plmn=cell.plmn, cell=cell.cell_id,
-        rrc_state=ue_contexts.RRC_CONNECTED,
-        answers_pages=(existing.answers_pages if existing else True),
-        nas_url=(existing.nas_url if existing else None)))
+    if inner[1] == ATTACH_REQUEST:
+        try:
+            imsi = nas.imsi_from_attach_request(inner)
+        except nas.NasError as exc:
+            logger.warning("Attach Request unreadable: %s", exc)
+            return
+        if imsi is None and known is not None:
+            imsi = known.imsi
+        if imsi is None:
+            _ask_identity(enb_ue_id, association, cell, tac, inner)
+        else:
+            _begin_attach(imsi, enb_ue_id, association, cell, tac, inner)
+        return
 
-    # Start attach flow in a worker thread
-    state = _start_attach(ue, imsi, association, cell, tac)
+    if inner[1] == DETACH_REQUEST and known is not None:
+        ue = _bind_s1_ue(known.imsi, enb_ue_id, association, cell, tac)
+        known.mme_ue_id, known.enb_ue_id = ue.mme_ue_id, enb_ue_id
+        known.association = association
+        _handle_detach_request(known, inner)
+        return
+
+    logger.warning("InitialUEMessage: NAS type 0x%02X not handled or not "
+                   "verified", inner[1])
+
+
+def _handle_detach_request(state: AttachState, nas_pdu: bytes) -> None:
+    """UE-initiated detach. Octet 3 bit 4 set means switch off: no accept."""
+    if not nas_pdu[2] & 0x08:
+        _send_downlink_nas(state, protect_downlink(
+            bytes([PROTOCOL_DISCRIMINATOR_EMM, DETACH_ACCEPT]),
+            state.ks_nas_int, state.ks_nas_enc, count=state.dl_nas_count))
+        state.dl_nas_count += 1
+    _detach_ue(state.imsi)
+
+
+def _delete_session(state: AttachState) -> None:
+    """Delete the PDN session at the SGW (S11)."""
+    if state.s11_teid is None:
+        return
+    bearer_ies = [
+        imsi_ie(state.imsi),
+        bearer_context_ie([
+            fteid_ie(state.sgw_s1u_teid or 0, state.sgw_s1u_ip or "0.0.0.0"),
+        ]),
+    ]
     try:
-        from eps_nas import parse_ue_network_capability
-        state.ue_network_capability = parse_ue_network_capability(nas_pdu)
+        response = s11_client.send_delete_session(
+            imsi=state.imsi, remote_teid=state.s11_teid,
+            bearer_ies=bearer_ies)
+    except Exception as exc:
+        logger.warning("Delete Session failed for IMSI %s: %s", state.imsi, exc)
+        return
+    cause = find_ie(response, IE_CAUSE) if response is not None else None
+    logger.info("Delete Session for IMSI %s: cause=%s", state.imsi,
+                cause.data[0] if cause else "no answer")
+
+
+def _detach_ue(imsi: str) -> None:
+    """Detach UE: Delete Session via SGW/PGW, CCR-T on Gx and Gy, free IP/TEIDs.
+
+    TS 23.401: UE-initiated or network-initiated detach releases the PDN session
+    and all associated resources.
+    """
+    state = _get_attach_state(imsi)
+    if state is None:
+        logger.warning("detach: no attach state for IMSI %s", imsi)
+        return
+
+    logger.info("detach: starting for IMSI %s", imsi)
+
+    # 1. Delete the PDN session
+    _delete_session(state)
+
+    # 4. Free IP address (MME's allocate_ip is round-robin, no explicit free needed)
+    with _ip_lock:
+        pass
+
+    # 5. Free TEIDs (handled by S1 UE context cleanup below)
+
+    # 6. Remove attach state and S1 UE context
+    with attach_lock:
+        attach_states.pop(imsi, None)
+    with s_tmsi_lock:
+        if state.s_tmsi:
+            s_tmsi_to_imsi.pop(state.s_tmsi, None)
+
+    # 6. Send UEContextReleaseCommand and remove S1 UE context
+    try:
+        with s1_server._lock:
+            ue = next((u for u in s1_server._ues.values() if u.imsi == imsi), None)
+            if ue is not None:
+                pdu = s1ap.ue_context_release_command(ue.mme_ue_id, ue.enb_ue_id)
+                ue.association.connection.send(pdu)
+                s1_server.counters["releases_sent"] += 1
+    except Exception as exc:
+        logger.warning("detach: UEContextReleaseCommand failed for %s: %s", imsi, exc)
+    with s1_server._lock:
+        s1_server._by_imsi.pop(imsi, None)
+        s1_server._paging.pop(imsi, None)
+        # Find and remove S1Ue
+        for mme_ue_id, ue in list(s1_server._ues.items()):
+            if ue.imsi == imsi:
+                s1_server._ues.pop(mme_ue_id, None)
+                s1_server._forget(ue)
+                break
+
+    # 7. Remove UE context
+    try:
+        CONTEXTS.remove(imsi)
     except Exception:
         pass
-    thread = threading.Thread(target=_run_attach_flow, args=(imsi,), daemon=True)
-    thread.start()
 
-
-# ---------------------------------------------------------------------------
-# NAS message handling (uplink from UE)
-# ---------------------------------------------------------------------------
+    logger.info("detach: complete for IMSI %s", imsi)
 
 def _res_matches(res_star: bytes, xres: bytes) -> bool:
     """Compare RES* to XRES, accepting the truncated RES* some UEs send.
@@ -904,7 +1408,8 @@ def _res_matches(res_star: bytes, xres: bytes) -> bool:
     return res_star == xres[:len(res_star)]
 
 
-def _unwrap_uplink_nas(nas_pdu: bytes, ks_nas_int: bytes, ks_nas_enc: bytes) -> Optional[bytes]:
+def _unwrap_uplink_nas(nas_pdu: bytes, ks_nas_int: bytes, ks_nas_enc: bytes,
+                       count: Optional[int] = None) -> Optional[bytes]:
     """Unwrap a protected uplink NAS PDU. Returns the inner (plain) NAS PDU
     or None on MAC failure. Plain PDUs are returned as-is."""
     if len(nas_pdu) < 2:
@@ -920,7 +1425,7 @@ def _unwrap_uplink_nas(nas_pdu: bytes, ks_nas_int: bytes, ks_nas_enc: bytes) -> 
     mac = nas_pdu[1:5]
     seq_num = nas_pdu[5]
     payload = nas_pdu[6:]
-    count = seq_num  # overflow=0 for first SMC
+    count = seq_num if count is None else count
     # Verify EIA2 MAC (uplink, direction=0)
     expected_mac = nia2_mac(ks_nas_int, count=count, bearer=0, direction=0,
                             data=bytes([seq_num]) + payload)
@@ -945,6 +1450,9 @@ def _handle_uplink_nas(message: s1ap.S1apMessage,
     if nas_pdu_raw is None:
         return
 
+    if _handle_identity_response(mme_ue_id, enb_ue_id, nas_pdu_raw):
+        return
+
     # Find the UE
     with attach_lock:
         state = None
@@ -956,8 +1464,13 @@ def _handle_uplink_nas(message: s1ap.S1apMessage,
         logger.warning("uplink NAS: no attach state for MME-UE-ID %d", mme_ue_id)
         return
 
+    _touch_activity(state.imsi)
+
     # Unwrap protected uplink NAS if needed
-    nas_pdu = _unwrap_uplink_nas(nas_pdu_raw, state.ks_nas_int, state.ks_nas_enc)
+    if nas_pdu_raw[0] >> 4:
+        nas_pdu = _verified_nas(state, nas_pdu_raw)
+    else:
+        nas_pdu = nas_pdu_raw
     if nas_pdu is None:
         logger.warning("uplink NAS: MAC verification failed for IMSI %s (%d octets): %s",
                        state.imsi, len(nas_pdu_raw), nas_pdu_raw.hex())
@@ -981,7 +1494,7 @@ def _handle_uplink_nas(message: s1ap.S1apMessage,
                 logger.warning("attach: no authentication vector for IMSI %s", state.imsi)
             elif _res_matches(res_star, vector.xres):
                 state.auth_verified = True
-                logger.info("attach: Authentication Response verified for IMSI %s "
+                logger.debug("attach: Authentication Response verified for IMSI %s "
                             "(RES*=%s XRES=%s)", state.imsi,
                             res_star.hex(), vector.xres.hex())
             else:
@@ -1030,6 +1543,18 @@ def _handle_uplink_nas(message: s1ap.S1apMessage,
             state.attach_complete = True
             logger.info("attach: Attach Complete for IMSI %s", state.imsi)
 
+    elif header.message_type == SERVICE_REQUEST:
+        logger.info("Service Request received for IMSI %s", state.imsi)
+        state.idle = False
+        state.last_activity = time.monotonic()
+        logger.info("UE %s transitioned from idle to connected (Service Request)", state.imsi)
+        # Re-establish bearer: fresh K_eNB + Initial Context Setup + Modify Bearer
+        _setup_default_bearer(state)
+
+    elif header.message_type == DETACH_REQUEST:
+        logger.info("detach: Detach Request received for IMSI %s", state.imsi)
+        _handle_detach_request(state, nas_pdu)
+
 
 # ---------------------------------------------------------------------------
 # S1 link handler override
@@ -1068,7 +1593,7 @@ class MmeS1Server(s1_link.S1Server):
             self._released(message)
             return None
         if message.procedure == 18:  # UEContextReleaseRequest
-            logger.info("S1AP: UEContextReleaseRequest received, releasing UE context")
+            _handle_release_request(message)
             return None
         if message.procedure == s1ap.PROC_ERROR_INDICATION:
             return None
@@ -1100,6 +1625,8 @@ def _s11_response_listener() -> None:
             _handle_modify_bearer_request(message, addr)
         elif message.header.msg_type == MSG_DELETE_SESSION_REQUEST:
             _handle_delete_session_request(message, addr)
+        elif message.header.msg_type == MSG_DOWNLINK_DATA_NOTIFICATION:
+            _handle_downlink_data_notification(message, addr)
 
 
 def _handle_modify_bearer_request(message: Gtpv2cMessage,
@@ -1143,6 +1670,33 @@ def _handle_delete_session_request(message: Gtpv2cMessage,
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.sendto(response.encode(), addr)
     sock.close()
+
+
+def _handle_downlink_data_notification(message: Gtpv2cMessage,
+                                       addr: Tuple[str, int]) -> None:
+    """Handle DDN from SGW for idle UE: page UE and send Ack."""
+    seq = message.header.sequence
+    imsi_ie_val = find_ie(message, IE_IMSI)
+    imsi = decode_imsi(imsi_ie_val.data) if imsi_ie_val else "unknown"
+    logger.info("S11: Downlink Data Notification seq=%d for IMSI %s from %s",
+                seq, imsi, addr)
+    # Send DDN Ack
+    response = Gtpv2cMessage(
+        header=Gtpv2cHeader(
+            version=2, msg_type=MSG_DOWNLINK_DATA_NOTIFICATION_ACK,
+            msg_len=0, teid=MME_S11_TEID, sequence=seq,
+            has_teid=True, has_sequence=True,
+        ),
+        ies=[cause_ie(16)],
+    )
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.sendto(response.encode(), addr)
+    sock.close()
+    # Page the UE if idle
+    try:
+        s1_server.page(imsi)
+    except Exception as exc:
+        logger.warning("DDN: page failed for IMSI %s: %s", imsi, exc)
 
 
 # ---------------------------------------------------------------------------

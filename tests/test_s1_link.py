@@ -274,7 +274,7 @@ class Paging(Base):
         message = self.client.receive(2.0)
         self.assertEqual(s1ap.s_tmsi(message), TMSI)
         self.assertEqual(s1ap.ue_identity_index(message),
-                         s1ap.paging_index(TMSI[1]))
+                         s1ap.paging_index(IMSI))
 
 
 class Release(Base):

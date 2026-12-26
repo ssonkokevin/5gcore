@@ -20,11 +20,77 @@ This is not a NAS stack: no attach procedure, no authentication, no ESM.
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Optional, Tuple
 
 PROTOCOL_DISCRIMINATOR_EMM = 0x07
 SECURITY_HEADER_PLAIN = 0x00
+
+
+def security_header_type(nas_pdu: bytes) -> int:
+    """Return the security header type (high nibble of byte 0)."""
+    if not nas_pdu:
+        return 0
+    return (nas_pdu[0] >> 4) & 0x0F
+
+
+def unwrap_integrity_protected(nas_pdu: bytes) -> Optional[Tuple[int, bytes, bytes]]:
+    """Split a security-protected NAS message: header, MAC (4), SN, message.
+
+    Returns (seq_number, mac_4bytes, inner_nas) or None if the message is
+    plain (security header type 0) or too short to unwrap.
+    """
+    if len(nas_pdu) < 7:
+        return None
+    sht = security_header_type(nas_pdu)
+    if sht == SECURITY_HEADER_PLAIN:
+        return None
+    pd = nas_pdu[0] & 0x0F
+    if pd != PROTOCOL_DISCRIMINATOR_EMM:
+        return None
+    seq_number = nas_pdu[5]
+    mac = nas_pdu[1:5]
+    inner_nas = nas_pdu[6:]
+    return (seq_number, mac, inner_nas)
+
+
+def mtmsi_from_nas(nas_pdu: bytes) -> Optional[bytes]:
+    """Extract the 4-byte M-TMSI from a GUTI carried in an Attach or Detach
+    Request. Returns None if no GUTI is present or the message is not
+    recognized."""
+    # Determine the inner message (unwrap if integrity-protected)
+    unwrapped = unwrap_integrity_protected(nas_pdu)
+    data = unwrapped[2] if unwrapped else nas_pdu
+    if len(data) < 4:
+        return None
+    if data[0] & 0x0F != PROTOCOL_DISCRIMINATOR_EMM:
+        return None
+    msg_type = data[1]
+    # Attach Request: 0x41, Detach Request: 0x45
+    if msg_type not in (ATTACH_REQUEST, DETACH_REQUEST):
+        return None
+    # Attach Request: octet 2 = attach type + KSI, octet 3 = length
+    # Detach Request: octet 2 = detach type, octet 3 = length
+    idx = 3
+    if idx >= len(data):
+        return None
+    length = data[idx]
+    idx += 1
+    if length < 1 or idx + length > len(data):
+        return None
+    identity = data[idx:idx + length]
+    if not identity:
+        return None
+    type_of_identity = identity[0] & 0b111
+    if type_of_identity != IDENTITY_GUTI:
+        return None
+    # GUTI identity: PLMN(3) + MME group ID(2) + MME code(1) + M-TMSI(4)
+    # identity[0] is type+odd/even, identity[1:4] is PLMN, identity[4:6] is
+    # MME group ID, identity[6] is MME code, identity[7:11] is M-TMSI
+    if len(identity) < 11:
+        return None
+    return identity[7:11]
 ATTACH_REQUEST = 0x41
+DETACH_REQUEST = 0x45
 
 IDENTITY_IMSI = 0b001
 IDENTITY_GUTI = 0b110
@@ -97,7 +163,11 @@ def imsi_from_attach_request(nas_pdu: bytes) -> Optional[str]:
         raise NasError(f"an EPS mobile identity is 3..12 octets, not {length}")
     if len(data) < 4 + length:
         raise NasError("the EPS mobile identity runs past the message")
-    identity = data[4:4 + length]
+    return _imsi_from_identity(data[4:4 + length])
+
+
+def _imsi_from_identity(identity: bytes) -> Optional[str]:
+    """The IMSI in an EPS mobile identity value, or None for another type."""
     type_of_identity = identity[0] & 0b111
     if type_of_identity == IDENTITY_GUTI:
         return None
@@ -124,6 +194,17 @@ def imsi_from_attach_request(nas_pdu: bytes) -> Optional[str]:
     if not 6 <= len(digits) <= MAX_IMSI_DIGITS:
         raise NasError(f"an IMSI is 6..{MAX_IMSI_DIGITS} digits, not {len(digits)}")
     return "".join(digits)
+
+
+def imsi_from_identity_response(nas_pdu: bytes) -> Optional[str]:
+    """The IMSI in a plain Identity Response (TS 24.301 8.2.19), or None."""
+    data = bytes(nas_pdu)
+    if len(data) < 3 or data[0] != PROTOCOL_DISCRIMINATOR_EMM or data[1] != 0x56:
+        return None
+    length = data[2]
+    if not 1 <= length <= len(data) - 3:
+        raise NasError("the mobile identity runs past the message")
+    return _imsi_from_identity(data[3:3 + length])
 
 
 def _digit(nibble: int) -> str:

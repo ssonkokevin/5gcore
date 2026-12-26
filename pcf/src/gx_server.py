@@ -42,11 +42,8 @@ from corelib.diameter import (  # noqa: E402
     RESULT_SUCCESS, RESULT_UNABLE_TO_COMPLY,
 )
 
-try:
-    from pcf_server import PCFEngine, SmPolicyContextData  # noqa: E402
-except ImportError:  # pragma: no cover - imported standalone for testing
-    PCFEngine = None  # type: ignore[assignment]
-    SmPolicyContextData = None  # type: ignore[assignment]
+PCFEngine = None  # type: ignore[assignment]
+SmPolicyContextData = None  # type: ignore[assignment]
 
 logger = logging.getLogger("pcf-gx")
 
@@ -335,6 +332,8 @@ class GxServer:
         self._server: Optional[asyncio.AbstractServer] = None
         self.stats = {"cer": 0, "dwr": 0, "ccr_i": 0, "ccr_u": 0,
                       "ccr_t": 0, "cca": 0, "unknown": 0}
+        # Track SM policy sessions created at CCR-I for cleanup at CCR-T (item 5)
+        self._sessions: Dict[str, Any] = {}
 
     async def start(self) -> None:
         self._server = await asyncio.start_server(self._serve, self.host, self.port)
@@ -446,6 +445,9 @@ class GxServer:
 
         if ccrt == CCR_TYPE_INITIAL:
             self.stats["ccr_i"] += 1
+            # Track the session for cleanup at CCR-T (item 5). Key by the
+            # session-id string, not the AVP object.
+            self._sessions[session_id_str] = imsi
             return self._ccr_initial(request, imsi, session_id_str, ccrn)
         if ccrt == CCR_TYPE_UPDATE:
             self.stats["ccr_u"] += 1
@@ -468,8 +470,8 @@ class GxServer:
         extra: List[bytes] = []
 
         # Echo request-type and request-number
-        extra.append(_u32(AVP_CC_REQUEST_TYPE, CCR_TYPE_INITIAL, vendor=True))
-        extra.append(_u32(AVP_CC_REQUEST_NUMBER, ccrn, vendor=True))
+        extra.append(_u32(AVP_CC_REQUEST_TYPE, CCR_TYPE_INITIAL, vendor=False))
+        extra.append(_u32(AVP_CC_REQUEST_NUMBER, ccrn, vendor=False))
 
         # Session-ID
         if session_id:
@@ -490,8 +492,8 @@ class GxServer:
     def _ccr_update(self, request: Message, imsi: Optional[str],
                     session_id: str, ccrn: int) -> bytes:
         extra: List[bytes] = [
-            _u32(AVP_CC_REQUEST_TYPE, CCR_TYPE_UPDATE, vendor=True),
-            _u32(AVP_CC_REQUEST_NUMBER, ccrn, vendor=True),
+            _u32(AVP_CC_REQUEST_TYPE, CCR_TYPE_UPDATE, vendor=False),
+            _u32(AVP_CC_REQUEST_NUMBER, ccrn, vendor=False),
         ]
         if session_id:
             extra.append(_plain(AVP_SESSION_ID, session_id.encode("utf-8")))
@@ -503,11 +505,20 @@ class GxServer:
     def _ccr_terminate(self, request: Message, imsi: Optional[str],
                        session_id: str, ccrn: int) -> bytes:
         extra: List[bytes] = [
-            _u32(AVP_CC_REQUEST_TYPE, CCR_TYPE_TERMINATE, vendor=True),
-            _u32(AVP_CC_REQUEST_NUMBER, ccrn, vendor=True),
+            _u32(AVP_CC_REQUEST_TYPE, CCR_TYPE_TERMINATE, vendor=False),
+            _u32(AVP_CC_REQUEST_NUMBER, ccrn, vendor=False),
         ]
         if session_id:
             extra.append(_plain(AVP_SESSION_ID, session_id.encode("utf-8")))
+        # Delete the SM policy association created at CCR-I (item 1 fix)
+        sm_policy_id = self._sessions.pop(session_id, None)
+        if sm_policy_id is not None and self.engine is not None:
+            try:
+                if hasattr(self.engine, "delete_policy"):
+                    self.engine.delete_policy(sm_policy_id)
+            except Exception as exc:
+                logger.warning("Gx: delete_policy failed for %s: %s",
+                               session_id, exc)
         self.stats["cca"] += 1
         return _build_cca(request, GX_RESULT_SUCCESS, self.origin_host,
                           self.origin_realm, extra_avps=extra)
@@ -515,8 +526,8 @@ class GxServer:
     def _ccr_event(self, request: Message, imsi: Optional[str],
                    session_id: str, ccrn: int) -> bytes:
         extra: List[bytes] = [
-            _u32(AVP_CC_REQUEST_TYPE, CCR_TYPE_EVENT, vendor=True),
-            _u32(AVP_CC_REQUEST_NUMBER, ccrn, vendor=True),
+            _u32(AVP_CC_REQUEST_TYPE, CCR_TYPE_EVENT, vendor=False),
+            _u32(AVP_CC_REQUEST_NUMBER, ccrn, vendor=False),
         ]
         if session_id:
             extra.append(_plain(AVP_SESSION_ID, session_id.encode("utf-8")))
@@ -530,6 +541,13 @@ class GxServer:
     def _build_policy_avps(self, imsi: Optional[str],
                            session_id: str) -> List[bytes]:
         """Convert PCF engine policy decisions into Gx CCA AVPs."""
+        global SmPolicyContextData
+        if SmPolicyContextData is None:
+            try:  # lazy import breaks circular import with pcf_server
+                from pcf_server import SmPolicyContextData as _SPCD  # noqa: E402
+                SmPolicyContextData = _SPCD
+            except Exception:  # pragma: no cover - pcf_server unavailable
+                pass
         avps: List[bytes] = []
 
         if self.engine is None:
@@ -547,7 +565,10 @@ class GxServer:
 
         try:
             if context is not None and hasattr(self.engine, "create_policy"):
-                decision, _sm_policy_id = self.engine.create_policy(context)
+                decision, sm_policy_id = self.engine.create_policy(context)
+                # Store policy id for cleanup at CCR-T (item 1 fix)
+                if session_id and sm_policy_id is not None:
+                    self._sessions[session_id] = sm_policy_id
             else:
                 decision = None
         except Exception as exc:

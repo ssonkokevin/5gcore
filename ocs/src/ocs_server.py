@@ -368,8 +368,8 @@ class OcsServer:
                     rating_group or 0, service_identifier or 0)
 
         extra: List[bytes] = [
-            _u32(AVP_CC_REQUEST_TYPE, ccrt or CCR_TYPE_INITIAL),
-            _u32(AVP_CC_REQUEST_NUMBER, ccrn),
+            _u32(AVP_CC_REQUEST_TYPE, ccrt or CCR_TYPE_INITIAL, vendor=False),
+            _u32(AVP_CC_REQUEST_NUMBER, ccrn, vendor=False),
         ]
         if session_id_str:
             extra.append(_plain(AVP_SESSION_ID, session_id_str.encode("utf-8")))

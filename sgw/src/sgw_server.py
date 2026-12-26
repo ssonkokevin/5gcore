@@ -47,11 +47,15 @@ from s11 import (  # noqa: E402
     MSG_CREATE_SESSION_RESPONSE, MSG_MODIFY_BEARER_REQUEST,
     MSG_MODIFY_BEARER_RESPONSE, MSG_DELETE_SESSION_REQUEST,
     MSG_DELETE_SESSION_RESPONSE, MSG_ECHO_REQUEST, MSG_ECHO_RESPONSE,
+    MSG_DOWNLINK_DATA_NOTIFICATION, MSG_DOWNLINK_DATA_NOTIFICATION_ACK,
+    MSG_RELEASE_ACCESS_BEARERS_REQUEST,
+    MSG_RELEASE_ACCESS_BEARERS_RESPONSE,
     decode_header as decode_gtpc_header, decode_message as decode_gtpc_message,
     decode_ies as decode_gtpc_ies, imsi_ie, cause_ie, fteid_ie,
     apn_ie, selection_mode_ie, rat_type_ie, pdn_address_ie,
     bearer_context_ie, apn_ambr_ie, charging_characteristics_ie,
     ue_time_zone_ie, find_ie, find_ie_all, create_session_request,
+    delete_session_request,
     decode_imsi, Gtpv2cError,
     IE_IMSI, IE_CAUSE, IE_F_TEID, IE_PDN_ADDRESS, IE_APN,
     IE_SELECTION_MODE, IE_RAT_TYPE, IE_BEARER_CONTEXT,
@@ -110,6 +114,7 @@ class BearerContext:
     pdn_ipv4: str
     apn: str
     qci: int = 9
+    idle: bool = False
     created_at: float = field(default_factory=time.monotonic)
 
 
@@ -226,6 +231,8 @@ class S11Server:
             self._handle_modify_bearer(message, addr, seq)
         elif msg_type == MSG_DELETE_SESSION_REQUEST:
             self._handle_delete_session(message, addr, seq)
+        elif msg_type == MSG_RELEASE_ACCESS_BEARERS_REQUEST:
+            self._handle_release_access_bearers(message, addr, seq)
         elif msg_type == MSG_ECHO_REQUEST:
             echo = Gtpv2cMessage(
                 header=Gtpv2cHeader(
@@ -309,9 +316,39 @@ class S11Server:
                     bearer.enb_port = SGW_S1U_PORT
                     logger.info("SGW: updated bearer for IMSI %s: eNB DL TEID=%d, IP=%s",
                                 imsi, bearer.enb_dl_teid, bearer.enb_ip)
+                # Check for cause=16 (Normal release) → mark bearer idle
+                cause = next((ie for ie in inner if ie.type == IE_CAUSE), None)
+                if cause is not None and len(cause.data) >= 1 and cause.data[0] == 16:
+                    bearer.idle = True
+                    logger.info("SGW: bearer %s marked idle (Release Access Bearers)", imsi)
+                else:
+                    # A bearer context update with a new TEID means the UE
+                    # re-connected (Service Request); clear idle so DL flows again.
+                    bearer.idle = False
         response = Gtpv2cMessage(
             header=Gtpv2cHeader(
                 version=2, msg_type=MSG_MODIFY_BEARER_RESPONSE,
+                msg_len=0, teid=self.teid, sequence=seq,
+                has_teid=True, has_sequence=True,
+            ),
+            ies=[cause_ie(16)],
+        )
+        self._send(response, addr)
+
+    def _handle_release_access_bearers(self, message: Gtpv2cMessage,
+                                       addr: Tuple[str, int], seq: int) -> None:
+        imsi_ie_val = find_ie(message, IE_IMSI)
+        imsi = decode_imsi(imsi_ie_val.data) if imsi_ie_val else "unknown"
+        logger.info("SGW: Release Access Bearers Request for IMSI %s (seq=%d)", imsi, seq)
+        bearer = None
+        with bearers_lock:
+            bearer = bearers.get(imsi)
+        if bearer is not None:
+            bearer.idle = True
+            logger.info("SGW: bearer %s marked idle via Release Access Bearers", imsi)
+        response = Gtpv2cMessage(
+            header=Gtpv2cHeader(
+                version=2, msg_type=MSG_RELEASE_ACCESS_BEARERS_RESPONSE,
                 msg_len=0, teid=self.teid, sequence=seq,
                 has_teid=True, has_sequence=True,
             ),
@@ -324,6 +361,28 @@ class S11Server:
         imsi_ie_val = find_ie(message, IE_IMSI)
         imsi = decode_imsi(imsi_ie_val.data) if imsi_ie_val else "unknown"
         logger.info("SGW: Delete Session Request for IMSI %s (seq=%d)", imsi, seq)
+        # Forward Delete Session Request to PGW-C on S5/S8
+        try:
+            pgw_teid = None
+            bearer = None
+            with bearers_lock:
+                bearer = bearers.get(imsi)
+                if bearer is not None:
+                    pgw_teid = bearer.s5s8_c_teid
+            if pgw_teid is not None:
+                from s11 import delete_session_request
+                pgw_msg = delete_session_request(
+                    imsi, seq, teid=pgw_teid,
+                    bearer_ies=[imsi_ie(imsi),
+                                bearer_context_ie([cause_ie(16)])])
+                self.forward_sock.sendto(pgw_msg.encode(),
+                                         (PGW_C_HOST, PGW_C_PORT))
+                logger.info("SGW: forwarded Delete Session Request to PGW-C "
+                            "for IMSI %s", imsi)
+        except Exception as exc:
+            logger.warning("SGW: failed to forward Delete Session to PGW-C "
+                           "for IMSI %s: %s", imsi, exc)
+        # Clean up local bearer state
         with bearers_lock:
             bearers.pop(imsi, None)
         response = Gtpv2cMessage(
@@ -562,6 +621,24 @@ class GtuForwarder:
             bearer = self._by_pgw_teid.get(teid)
         if bearer is None:
             self.stats["unknown_teid"] += 1
+            return
+        if bearer.idle:
+            # Send Downlink Data Notification to MME instead of forwarding
+            logger.info("SGW: DL data for idle UE %s, sending DDN", bearer.imsi)
+            try:
+                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                msg = Gtpv2cMessage(
+                    header=Gtpv2cHeader(
+                        version=2, msg_type=MSG_DOWNLINK_DATA_NOTIFICATION,
+                        msg_len=0, teid=bearer.s11_teid, sequence=0,
+                        has_teid=True, has_sequence=True,
+                    ),
+                    ies=[imsi_ie(bearer.imsi)],
+                )
+                sock.sendto(msg.encode(), (MME_HOST, MME_S11_PORT))
+                sock.close()
+            except Exception as exc:
+                logger.warning("SGW: DDN send failed for %s: %s", bearer.imsi, exc)
             return
         # Re-encapsulate with the eNB downlink GTP-U TEID (from Modify Bearer)
         inner = packet[8:]

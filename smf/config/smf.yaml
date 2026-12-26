@@ -24,8 +24,8 @@ smf:
     topology_file: "/app/config/upf_topology.json"
   ip_pools:
     - name: "default-ipv4"
-      cidr: "10.60.0.0/16"
-      gateway: "10.60.0.1"
+      cidr: "10.61.0.0/16"
+      gateway: "10.61.0.1"
       dns_primary: "8.8.8.8"
       dns_secondary: "8.8.4.4"
       blackout_seconds: 60  # quarantine after release before dynamic reuse (IPLOOK pool standard)
