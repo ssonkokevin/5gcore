@@ -56,7 +56,7 @@ class ActiveIpTracking(unittest.TestCase):
         first = pgw.allocate_ip()
         second = pgw.allocate_ip()
         # simulate release by freeing via _ip_active directly (no bearer registered)
-        pgw._ip_active.discard(first)
+        pgw._ip_active.pop(first, None)
         self.assertEqual(pgw.allocate_ip(), first)
 
     def test_preferred_ip_not_reissued_while_active(self):
