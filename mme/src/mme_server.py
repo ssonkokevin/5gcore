@@ -75,6 +75,7 @@ from eps_nas import (  # noqa: E402
     identity_request,
     imsi_from_identity_response,
     DETACH_REQUEST,
+    NasError,
 )
 from s11 import (  # noqa: E402
     Gtpv2cMessage, Gtpv2cHeader, MSG_CREATE_SESSION_REQUEST,
@@ -82,6 +83,8 @@ from s11 import (  # noqa: E402
     MSG_MODIFY_BEARER_RESPONSE, MSG_DELETE_SESSION_REQUEST,
     MSG_DELETE_SESSION_RESPONSE, MSG_ECHO_REQUEST, MSG_ECHO_RESPONSE,
     MSG_DOWNLINK_DATA_NOTIFICATION, MSG_DOWNLINK_DATA_NOTIFICATION_ACK,
+    MSG_RELEASE_ACCESS_BEARERS_REQUEST,
+    MSG_RELEASE_ACCESS_BEARERS_RESPONSE,
     decode_header as decode_gtpc_header, decode_message as decode_gtpc_message,
     decode_ies as decode_gtpc_ies, imsi_ie, cause_ie, fteid_ie,
     apn_ie, selection_mode_ie, rat_type_ie, pdn_address_ie,
@@ -202,6 +205,8 @@ class AttachState:
     last_activity: float = field(default_factory=time.monotonic)
     created_at: float = field(default_factory=time.monotonic)
     s_tmsi: Optional[bytes] = None  # S-TMSI from GUTI, for Service Request lookup
+    ul_nas_count: int = 0  # Uplink NAS COUNT (TS 33.401)
+    dl_nas_count: int = 0  # Downlink NAS COUNT (TS 33.401)
 
 
 @dataclass
@@ -987,6 +992,49 @@ def _begin_service_request(state: AttachState, enb_ue_id: int,
     _setup_default_bearer(state)
 
 
+def _begin_guti_attach(state: AttachState, inner_nas: bytes, enb_ue_id: int,
+                       association: s1_link.EnbAssociation,
+                       cell: s1ap.Ecgi, tac: bytes,
+                       connection: wire.Connection) -> None:
+    """Handle integrity-protected GUTI Attach Request: send Identity Request.
+
+    The unwrapped inner NAS PDU is an Attach Request carrying GUTI. MME
+    cannot derive IMSI from GUTI, so it requests it via Identity Request.
+    """
+    imsi = state.imsi
+
+    # Create/update S1 UE context
+    with s1_server._lock:
+        old_mme_id = s1_server._by_imsi.get(imsi)
+        if old_mme_id is not None:
+            old_ue = s1_server._ues.pop(old_mme_id, None)
+            if old_ue is not None:
+                s1_server._forget(old_ue)
+        mme_ue_id = s1_server._allocate_mme_id()
+        ue = s1_link.S1Ue(
+            mme_ue_id=mme_ue_id, enb_ue_id=enb_ue_id,
+            association=association, imsi=imsi, plmn=cell.plmn,
+            cell=cell.cell_id, tac=tac)
+        s1_server._ues[mme_ue_id] = ue
+        s1_server._by_pair[(association.connection, enb_ue_id)] = mme_ue_id
+        s1_server._by_imsi[imsi] = mme_ue_id
+    state.mme_ue_id = mme_ue_id
+    state.enb_ue_id = enb_ue_id
+
+    # Send Identity Request (IMSI) via Downlink NAS Transport
+    id_req = identity_request(identity_type=1)  # Identity type = IMSI
+    pdu = s1ap.downlink_nas_transport(
+        mme_ue_id=mme_ue_id, enb_ue_id=enb_ue_id, nas_pdu=id_req)
+    association.connection.send(pdu)
+    logger.info("attach: Identity Request (IMSI) sent to MME-UE-ID %d",
+                mme_ue_id)
+
+    # Store pending identity info for when Identity Response arrives
+    with attach_lock:
+        pending_identity[(mme_ue_id, enb_ue_id)] = (
+            association, cell, tac, inner_nas)
+
+
 def _touch_activity(imsi: str) -> None:
     with attach_lock:
         state = _get_attach_state(imsi)
@@ -1011,14 +1059,6 @@ def _release_to_idle(state) -> None:
     except Exception:
         pass
     logger.info("idle: UE %s transitioned to idle", imsi)
-
-
-def _touch_activity(imsi: str) -> None:
-    with attach_lock:
-        state = _get_attach_state(imsi)
-        if state is not None:
-            state.last_activity = time.monotonic()
-            state.idle = False
 
 
 def _handle_release_request(message: s1ap.S1apMessage) -> None:
@@ -1076,10 +1116,15 @@ def _handle_initial_ue(message: s1ap.S1apMessage,
             logger.warning("NAS Attach Request could not be read: %s", exc)
     if imsi is None:
         # Try Service Request (TS 24.301 8.2.25) from an idle UE.
-        # The NAS PDU may be integrity-protected: header | MAC(4) | SN(1) | inner.
-        # Try each known UE's keys to unwrap and find a matching S-TMSI.
+        # Real Service Request: integrity protected, header(1) | MAC(4) | SN(1) |
+        # inner NAS message. No message-type byte at the start of the raw PDU;
+        # the first octet is 0xC7 (PD=EMM, SHT=12). Find UE by S-TMSI from the
+        # S1AP InitialUEMessage, verify short MAC, derive K_eNB from uplink
+        # NAS COUNT.
         service_state = None
         inner_nas = None
+        ul_nas_count = 0
+        guti_state = None  # For integrity-protected GUTI Attach Request
         with attach_lock:
             candidates = list(attach_states.values())
         for cand in candidates:
@@ -1090,16 +1135,26 @@ def _handle_initial_ue(message: s1ap.S1apMessage,
                     nas_pdu, cand.ks_nas_int, cand.ks_nas_enc)
                 if candidate_inner is None:
                     continue
-                if (len(candidate_inner) >= 2
-                        and candidate_inner[0] & 0x0F == PROTOCOL_DISCRIMINATOR_EMM
-                        and candidate_inner[1] == SERVICE_REQUEST):
+                # After unwrapping, first byte is message type (PD not repeated
+                # inside protection).
+                if (len(candidate_inner) >= 1
+                        and candidate_inner[0] == SERVICE_REQUEST):
                     service_state = cand
                     inner_nas = candidate_inner
+                    if len(nas_pdu) >= 6:
+                        ul_nas_count = nas_pdu[5]
                     break
+                # Integrity-protected GUTI Attach Request: unwrapped PDU
+                # starts with PD|ATTACH_REQUEST.
+                if (len(candidate_inner) >= 2
+                        and candidate_inner[0] & 0x0F == PROTOCOL_DISCRIMINATOR_EMM
+                        and candidate_inner[1] == ATTACH_REQUEST):
+                    guti_state = cand
+                    inner_nas = candidate_inner
             except Exception:
                 continue
-        if service_state is None:
-            # Try GUTI Attach Request (TS 24.301 9.2.1.2) - UE uses GUTI instead of IMSI
+        if service_state is None and guti_state is None:
+            # Try raw GUTI Attach Request (unprotected) - TS 24.301 9.2.1.2
             if (nas_pdu and len(nas_pdu) >= 2
                     and nas_pdu[0] & 0x0F == PROTOCOL_DISCRIMINATOR_EMM
                     and nas_pdu[1] == ATTACH_REQUEST):
@@ -1109,19 +1164,39 @@ def _handle_initial_ue(message: s1ap.S1apMessage,
             logger.error("attach: no IMSI in Attach Request and no valid "
                          "Service Request, cannot proceed")
             return
-        imsi = service_state.imsi
-        logger.info("attach: Service Request for IMSI %s from eNB UE-ID %d "
-                    "(re-activating idle UE)", imsi, enb_ue_id)
+        if service_state is not None:
+            imsi = service_state.imsi
+            logger.info("attach: Service Request for IMSI %s from eNB UE-ID %d "
+                        "(re-activating idle UE)", imsi, enb_ue_id)
+            # Mark UE as active again
+            service_state.idle = False
+            service_state.last_activity = time.monotonic()
+            # Derive fresh K_eNB from uplink NAS COUNT (TS 33.401)
+            service_state.ul_nas_count = ul_nas_count
+            k_enb = kdf(service_state.kasme, 0x11,
+                        service_state.ul_nas_count.to_bytes(4, "big"))
+            logger.info("Service Request: derived K_eNB for IMSI %s, "
+                        "ul_nas_count=%d", imsi, ul_nas_count)
+            # Re-use existing S1AP IDs and eNB TEID (same radio connection)
+            # Start bearer re-establishment
+            _begin_service_request(service_state, enb_ue_id, association, cell, tac,
+                                   connection)
+            return
+        # guti_state is not None: integrity-protected GUTI Attach Request
+        state = guti_state
+        imsi = state.imsi
+        logger.info("attach: integrity-protected GUTI Attach Request for "
+                    "MME-UE-ID %d (imsi=%s)", state.mme_ue_id or 0, imsi)
         # Mark UE as active again
-        service_state.idle = False
-        service_state.last_activity = time.monotonic()
-        # Derive fresh K_eNB from uplink NAS COUNT = 0
-        k_enb = kdf(service_state.kasme, 0x11, (0).to_bytes(4, "big"))
-        logger.info("Service Request: derived K_eNB for IMSI %s", imsi)
-        # Re-use existing S1AP IDs and eNB TEID (same radio connection)
-        # Start bearer re-establishment
-        _begin_service_request(service_state, enb_ue_id, association, cell, tac,
-                               connection)
+        state.idle = False
+        state.last_activity = time.monotonic()
+        # Derive fresh K_eNB from uplink NAS COUNT = 0 (first message after
+        # security is established, or re-using last known count)
+        k_enb = kdf(state.kasme, 0x11, (0).to_bytes(4, "big"))
+        logger.info("GUTI Attach: derived K_eNB for IMSI %s", imsi)
+        # Start bearer re-establishment with the unwrapped inner NAS PDU
+        _begin_guti_attach(state, inner_nas, enb_ue_id, association, cell, tac,
+                           connection)
         return
 
     logger.info("attach: InitialUEMessage for IMSI %s from eNB UE-ID %d",
@@ -1244,6 +1319,9 @@ def _handle_identity_response(message: s1ap.S1apMessage,
     # Retrieve pending identity info
     with attach_lock:
         pending = pending_identity.pop((mme_ue_id, enb_ue_id), None)
+        # Re-key attach_states from "unknown" to the real IMSI
+        attach_states.pop("unknown", None)
+        attach_states[imsi] = state
     if pending is None:
         logger.warning("Identity Response: no pending identity for MME-UE-ID %d",
                        mme_ue_id)
@@ -1318,29 +1396,9 @@ def _detach_ue(imsi: str) -> None:
         logger.warning("detach: Delete Session Request failed for IMSI %s: %s",
                        imsi, exc)
 
-    # 2. CCR-T on Gx (PCF)
-    if gx_client is not None and gx_client.connected:
-        try:
-            gx_client.credit_control_terminate(state.gx_session_id or "")
-        except Exception as exc:
-            logger.warning("detach: Gx CCR-T failed for IMSI %s: %s", imsi, exc)
-
-    # 3. CCR-T on Gy (OCS)
-    if gy_client is not None and gy_client.connected:
-        try:
-            gy_client.credit_control_terminate(state.gy_session_id or "")
-        except Exception as exc:
-            logger.warning("detach: Gy CCR-T failed for IMSI %s: %s", imsi, exc)
-
-    # 4. Free IP address
-    try:
-        from pgw.src.pgw_server import remove_bearer as pgw_remove_bearer
-        pgw_remove_bearer(imsi)
-    except Exception:
-        pass
+    # 4. Free IP address (MME's allocate_ip is round-robin, no explicit free needed)
     with _ip_lock:
-        # Also free from MME's own pool if present
-        pass  # MME's allocate_ip is round-robin, no explicit free needed
+        pass
 
     # 5. Free TEIDs (handled by S1 UE context cleanup below)
 

@@ -445,7 +445,12 @@ def imsi_from_identity_response(data: bytes) -> Optional[str]:
     """Extract IMSI from Identity Response (TS 24.301 9.4.19).
     
     Expects plain (unprotected) NAS PDU: header | message_type(0x56) |
-    KSI_and_spare | mobile_identity(LV).
+    KSI_and_spare | Mobile Identity IE (type 0x11 = IMSI).
+    
+    Mobile Identity IE per TS 24.301 9.9.2.3:
+      Octet 1: Type of Identity (bits 1-3), odd/even (bit 4), spare (bits 5-8)
+      Octets 2-n: digits packed BCD, two digits per octet.
+    
     Returns IMSI string or None.
     """
     if len(data) < 4:
@@ -453,26 +458,35 @@ def imsi_from_identity_response(data: bytes) -> Optional[str]:
     header = decode_header(data)
     if header.message_type != IDENTITY_RESPONSE:
         return None
-    # Mobile Identity IE (9.9.3.15): type_of_identity + digits
-    offset = 3  # skip PD|msg_type + KSI_spare
+    # Mobile Identity IE starts at octet 3 (after PD|msg_type + KSI_spare)
+    offset = 3
     if offset >= len(data):
         return None
-    type_of_identity = data[offset] & 0x07
+    # Mobile Identity IEI would be 0x11 for IMSI if present as a full IE;
+    # srsRAN sends just the value part without IEI in some cases. Skip the
+    # Type-of-Identity byte.
+    type_octet = data[offset]
+    type_of_identity = type_octet & 0x07
     if type_of_identity != 1:  # 1 = IMSI
         return None
+    odd_even = (type_octet >> 4) & 0x01
     offset += 1
-    # Odd/even indication + digits (BCD packed)
-    odd_even = data[offset] & 0x01
-    num_digits = data[offset] >> 1
-    offset += 1
-    if offset + (num_digits + 1) // 2 > len(data):
+    if offset >= len(data):
         return None
-    digit_bytes = data[offset:offset + (num_digits + 1) // 2]
+    # Digits are BCD-packed: high nibble = digit, low nibble = digit.
+    # Number of digit pairs = remaining octets. Odd/even indicates whether
+    # the last nibble is used.
+    remaining = len(data) - offset
+    if remaining == 0:
+        return None
     digits = []
-    for b in digit_bytes:
+    for b in data[offset:]:
+        digits.append(str(b >> 4))
         digits.append(str(b & 0x0F))
-        digits.append(str((b >> 4) & 0x0F))
-    if odd_even:
-        digits.pop()  # Remove last digit if odd
+    num_digits = len(digits) - 1 if odd_even else len(digits)
+    # Spare nibbles in the last octet (if odd) are F; strip them.
+    digits = [d for d in digits if d != "F"]
+    if len(digits) < num_digits:
+        return None
     imsi = "".join(digits[:num_digits])
     return imsi if imsi else None
