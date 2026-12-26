@@ -505,11 +505,11 @@ class GyClient:
         if self._ocs is None or not self.connected:
             return None
         try:
-            # Create the credit-control session on the OCS client first;
-            # use the OCS-assigned session id for subsequent lookups.
-            self._ocs_session_id = self._ocs.create_session(imsi, "internet")
+            # Use the PGW-assigned session_id (RFC 6733 8.8 format) as the
+            # OCS session key and Diameter Session-Id AVP on the wire.
+            self._ocs_session_id = self._ocs.create_session(imsi, "internet", session_id=session_id)
             fut = asyncio.run_coroutine_threadsafe(
-                self._ocs.credit_control_initial(self._ocs_session_id, None, service_identifier, rating_group),
+                self._ocs.credit_control_initial(session_id, None, service_identifier, rating_group),
                 self._loop)
             return fut.result(timeout=self.timeout)
         except Exception as exc:
@@ -792,7 +792,9 @@ class S5S8CServer:
         pgw_teid = allocate_teid()
 
         # Gx: request policy from the PCF before anchoring the bearer.
-        gx_session_id = f"gx-{imsi}-{pgw_teid:x}"
+        # Session-Id per RFC 6733 8.8: starts with Origin-Host (DiameterIdentity)
+        # plus a random component so it is unique across PGW restarts.
+        gx_session_id = f"{PGW_GX_ORIGIN_HOST};gx-{imsi}-{pgw_teid:x}-{secrets.token_hex(8)}"
         gx_decision: Optional[Dict] = None
         if gx_client is not None and gx_client.connected:
             try:
@@ -821,7 +823,9 @@ class S5S8CServer:
             )
 
         # Gy: request online charging from the OCS before anchoring the bearer.
-        gy_session_id = f"gy-{imsi}-{pgw_teid:x}"
+        # Session-Id per RFC 6733 8.8: starts with Origin-Host (DiameterIdentity)
+        # plus a random component so it is unique across PGW restarts.
+        gy_session_id = f"{PGW_GY_ORIGIN_HOST};gy-{imsi}-{pgw_teid:x}-{secrets.token_hex(8)}"
         gy_decision: Optional[Dict] = None
         if gy_client is not None and gy_client.connected:
             try:

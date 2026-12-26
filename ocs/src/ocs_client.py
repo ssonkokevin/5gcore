@@ -57,6 +57,7 @@ AVP_CC_MULTIPLE_SERVICE_INDICATOR = 456
 AVP_CC_RESULT_CODE = 268  # Result-Code (base)
 AVP_CC_ORIGIN_HOST = 264
 AVP_CC_ORIGIN_REALM = 296
+AVP_SESSION_ID = 263  # Session-Id (RFC 6733)
 AVP_CC_DESTINATION_HOST = 293
 AVP_CC_DESTINATION_REALM = 283
 AVP_CC_AUTH_APPLICATION_ID = 258
@@ -338,9 +339,11 @@ class OCSClient:
             self.writer.write(msg)
             await self.writer.drain()
     
-    def create_session(self, imsi: str, service_context_id: str) -> str:
+    def create_session(self, imsi: str, service_context_id: str,
+                       session_id: Optional[str] = None) -> str:
         """Create a new credit-control session."""
-        session_id = f"ocs-{secrets.token_hex(16)}"
+        if session_id is None:
+            session_id = f"ocs-{secrets.token_hex(16)}"
         session = CreditControlSession(session_id, imsi, service_context_id)
         self.sessions[session_id] = session
         return session_id
@@ -365,6 +368,7 @@ class OCSClient:
             encode_uint32_avp(AVP_CC_AUTH_APPLICATION_ID, APP_3GPP_Gy),
             encode_utf8_avp(AVP_CC_ORIGIN_HOST, ocs_config.origin_host),
             encode_utf8_avp(AVP_CC_ORIGIN_REALM, ocs_config.origin_realm),
+            encode_utf8_avp(AVP_SESSION_ID, session_id),
             encode_uint32_avp(AVP_CC_REQUEST_TYPE, cc_request_type),
             encode_uint32_avp(AVP_CC_REQUEST_NUMBER, cc_request_number),
             encode_utf8_avp(AVP_CC_SUBSCRIPTION_ID_TYPE, "1"),  # END_USER_E164
