@@ -1,6 +1,6 @@
 # 4G E2E Test Report
 
-**Commit:** fd164e4 (step 1.2 fix 9)
+**Commit:** 5dd018d (step 1.2 close)
 **Branch:** phase-1-4g-attach-data
 **Date:** 2026-12-26
 **Environment:** VM `root@onboarding:/opt/net/5gcore`, Docker Compose + srsRAN 26.10
