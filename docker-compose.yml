@@ -1271,8 +1271,8 @@ services:
       - PGW_C_PORT=2125
       - PGW_U_HOST=127.0.0.1
       - PGW_U_PORT=2154
-      - MME_HOST=127.0.0.1
-      - MME_S11_PORT=2123
+      - MME_HOST=s3c-mme
+      - MME_S11_PORT=2124
       - LOG_LEVEL=${LOG_LEVEL:-info}
     volumes:
       - ./sgw/src:/app/src

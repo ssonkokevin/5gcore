@@ -1155,23 +1155,34 @@ def _handle_initial_ue(message: s1ap.S1apMessage,
                                "Service Reject")
                 _send_service_reject(connection, 0, enb_ue_id)
                 return
-            # Verify short MAC: EIA2-MAC(KSI, COUNT=SN, dir=0, data=octets 0-1)
-            expected = nia2_mac(state.ks_nas_int, count=sn, bearer=0,
-                                direction=0, data=nas_pdu[0:2])
+            # Estimate full 32-bit NAS COUNT from 5-bit SN (TS 33.401).
+            # SN is the low 5 bits of COUNT; estimate the upper bits from
+            # the stored COUNT, adding 32 if the estimate wrapped behind.
+            stored = state.ul_nas_count
+            estimated = (stored & ~0x1F) | sn
+            if estimated < stored - 16:
+                estimated += 32
+            # Verify short MAC: EIA2-MAC(KSI, COUNT=estimated, dir=0,
+            # data=octets 0-1)
+            expected = nia2_mac(state.ks_nas_int, count=estimated,
+                                bearer=0, direction=0, data=nas_pdu[0:2])
             if expected[2:] != short_mac:
                 logger.warning("Service Request: short MAC mismatch for "
-                               "IMSI %s", imsi)
+                               "IMSI %s (sn=%d, estimated_count=%d)",
+                               imsi, sn, estimated)
                 _send_service_reject(connection, state.mme_ue_id, enb_ue_id)
                 return
             logger.info("Service Request: IMSI %s from eNB UE-ID %d, "
                         "KSI=%d SN=%d short_mac=%s verified",
                         imsi, enb_ue_id, ksi, sn, short_mac.hex())
+            state.ul_nas_count = estimated
             # Mark UE as active again
             state.idle = False
             state.last_activity = time.monotonic()
-            state.ul_nas_count = sn
+            # Derive fresh K_eNB from uplink NAS COUNT (TS 33.401)
+            k_enb = kdf(state.kasme, 0x11, estimated.to_bytes(4, "big"))
             logger.info("Service Request: derived K_eNB for IMSI %s, "
-                        "ul_nas_count=%d", imsi, sn)
+                        "ul_nas_count=%d (sn=%d)", imsi, estimated, sn)
             # Start bearer re-establishment in a worker thread (blocks on
             # InitialContextSetupResponse which only this thread can read)
             thread = threading.Thread(
