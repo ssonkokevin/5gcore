@@ -51,7 +51,7 @@ from corelib import diameter as d  # noqa: E402
 from corelib import sls  # noqa: E402
 from corelib import wire  # noqa: E402
 from lib.codecs import lcsap, nas, s1ap  # noqa: E402
-from corelib.milenage import nea2_decrypt, nia2_mac  # noqa: E402
+from corelib.milenage import Milenage, nea2_decrypt, nia2_mac  # noqa: E402
 from eps_nas import (  # noqa: E402
     ATTACH_ACCEPT, ATTACH_COMPLETE, ATTACH_REQUEST,
     AUTHENTICATION_REQUEST, AUTHENTICATION_RESPONSE, AUTHENTICATION_REJECT,
@@ -91,7 +91,7 @@ from s11 import (  # noqa: E402
     apn_ie, selection_mode_ie, rat_type_ie, pdn_address_ie,
     bearer_context_ie, apn_ambr_ie, charging_characteristics_ie,
     ue_time_zone_ie, find_ie, find_ie_all, create_session_request,
-    delete_session_request, release_access_bearers_request,
+    delete_session_request, release_access_bearers_request, echo_request,
     decode_imsi, Gtpv2cError,
     IE_IMSI, IE_CAUSE, IE_F_TEID, IE_PDN_ADDRESS, IE_APN,
     IE_SELECTION_MODE, IE_RAT_TYPE, IE_BEARER_CONTEXT,
