@@ -24,7 +24,76 @@ from typing import Optional
 
 PROTOCOL_DISCRIMINATOR_EMM = 0x07
 SECURITY_HEADER_PLAIN = 0x00
+
+
+def security_header_type(nas_pdu: bytes) -> int:
+    """Return the security header type (high nibble of byte 0)."""
+    if not nas_pdu:
+        return 0
+    return (nas_pdu[0] >> 4) & 0x0F
+
+
+def unwrap_integrity_protected(nas_pdu: bytes) -> Optional[Tuple[int, bytes, bytes]]:
+    """Unwrap an integrity-protected NAS message.
+
+    Returns (seq_number, mac_4bytes, inner_nas) or None if the message is
+    plain (security header type 0) or too short to unwrap.
+    """
+    if len(nas_pdu) < 7:
+        return None
+    sht = security_header_type(nas_pdu)
+    if sht == SECURITY_HEADER_PLAIN:
+        return None
+    pd = nas_pdu[0] & 0x0F
+    if pd != PROTOCOL_DISCRIMINATOR_EMM:
+        return None
+    seq_number = nas_pdu[1]
+    mac = nas_pdu[2:6]
+    inner_nas = nas_pdu[6:]
+    return (seq_number, mac, inner_nas)
+
+
+def mtmsi_from_nas(nas_pdu: bytes) -> Optional[bytes]:
+    """Extract the 4-byte M-TMSI from a GUTI carried in an Attach or Detach
+    Request. Returns None if no GUTI is present or the message is not
+    recognized."""
+    # Determine the inner message (unwrap if integrity-protected)
+    unwrapped = unwrap_integrity_protected(nas_pdu)
+    data = unwrapped[2] if unwrapped else nas_pdu
+    if len(data) < 4:
+        return None
+    if data[0] & 0x0F != PROTOCOL_DISCRIMINATOR_EMM:
+        return None
+    msg_type = data[1]
+    # Attach Request: 0x41, Detach Request: 0x45
+    if msg_type not in (ATTACH_REQUEST, DETACH_REQUEST):
+        return None
+    # Find the EPS mobile identity LV field
+    # Attach Request: octet 2 = attach type + KSI, octet 3 = length
+    # Detach Request: octet 2 = detach type, octet 3 = length (if present)
+    idx = 2
+    if msg_type == ATTACH_REQUEST:
+        idx = 3  # skip attach type/KSI octet
+    if idx >= len(data):
+        return None
+    length = data[idx]
+    idx += 1
+    if length < 1 or idx + length > len(data):
+        return None
+    identity = data[idx:idx + length]
+    if not identity:
+        return None
+    type_of_identity = identity[0] & 0b111
+    if type_of_identity != IDENTITY_GUTI:
+        return None
+    # GUTI identity: PLMN(3) + MME group ID(2) + MME code(1) + M-TMSI(4)
+    # identity[0] is type+odd/even, identity[1:4] is PLMN, identity[4:6] is
+    # MME group ID, identity[6] is MME code, identity[7:11] is M-TMSI
+    if len(identity) < 11:
+        return None
+    return identity[7:11]
 ATTACH_REQUEST = 0x41
+DETACH_REQUEST = 0x45
 
 IDENTITY_IMSI = 0b001
 IDENTITY_GUTI = 0b110

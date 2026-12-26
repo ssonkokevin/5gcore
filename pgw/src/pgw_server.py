@@ -290,8 +290,8 @@ class GxClient:
             _gx_u32(d.AVP_CC_REQUEST_TYPE, 1, vendor=False),  # INITIAL
             _gx_u32(d.AVP_CC_REQUEST_NUMBER, 0, vendor=False),
             _gx_utf8(d.AVP_USER_NAME, imsi, vendor=False),
-            _gx_utf8(d.AVP_CC_SERVICE_CONTEXT_ID, "internet@3gpp.org", vendor=True),
-            _gx_u32(d.AVP_RAT_TYPE, 0 if rat_type == "LTE" else 6, vendor=True),
+            _gx_utf8(d.AVP_CC_SERVICE_CONTEXT_ID, "internet@3gpp.org", vendor=False),
+            _gx_u32(d.AVP_RAT_TYPE, 1004 if rat_type == "LTE" else 6, vendor=True),
         ]
 
         # Track CC-Request-Number per session: CCR-I starts at 0.
@@ -513,9 +513,9 @@ class GyClient:
         if self._ocs is None or not self.connected:
             return None
         try:
-            # Use the PGW-assigned session_id (RFC 6733 8.8 format) as the
-            # OCS session key and Diameter Session-Id AVP on the wire.
-            self._ocs_session_id = self._ocs.create_session(imsi, "internet", session_id=session_id)
+            # Use the per-bearer session_id (not a shared one) for OCS
+            # session key and Diameter Session-Id AVP (item 4).
+            self._ocs.create_session(imsi, "internet", session_id=session_id)
             fut = asyncio.run_coroutine_threadsafe(
                 self._ocs.credit_control_initial(session_id, None, service_identifier, rating_group),
                 self._loop)
@@ -537,7 +537,7 @@ class GyClient:
             units["cc_input_octets"] = used_input_octets
         if used_output_octets is not None:
             units["cc_output_octets"] = used_output_octets
-        sid = self._ocs_session_id or session_id
+        sid = session_id
         fut = asyncio.run_coroutine_threadsafe(
             self._ocs.credit_control_update(sid, units if units else None,
                                             service_identifier, rating_group),
@@ -552,7 +552,7 @@ class GyClient:
         """Send CCR-T (Terminate) to OCS."""
         if self._ocs is None or not self.connected:
             return None
-        sid = self._ocs_session_id or session_id
+        sid = session_id
         fut = asyncio.run_coroutine_threadsafe(
             self._ocs.credit_control_terminate(sid), self._loop)
         try:
@@ -601,9 +601,10 @@ def allocate_ip(preferred: Optional[str] = None,
     import time as _t
     now = _t.monotonic()
     with _ip_lock:
-        # Reclaim IPs whose lease has expired
+        # Reclaim IPs whose lease has expired, but never reclaim an IP
+        # that still has a live bearer (item 3).
         expired = [ip for ip, ts in _ip_active.items()
-                   if now - ts > IP_LEASE_TTL]
+                   if now - ts > IP_LEASE_TTL and ip not in bearers_by_ip]
         for ip in expired:
             del _ip_active[ip]
         if preferred is not None and preferred in _ip_pool:

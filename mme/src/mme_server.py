@@ -693,7 +693,7 @@ def _run_attach_flow(imsi: str) -> None:
                     len(answer.vectors), imsi)
         if answer.vectors:
             first = answer.vectors[0]
-            logger.info("attach flow: vector 0 RAND=%s AUTN=%s XRES=%s KASME=%s",
+            logger.debug("attach flow: vector 0 RAND=%s AUTN=%s XRES=%s KASME=%s",
                         first.rand.hex(), first.autn.hex(), first.xres.hex(),
                         first.kasme.hex() if first.kasme else None)
 
@@ -748,7 +748,7 @@ def _run_attach_flow(imsi: str) -> None:
         nas_rand = vector.rand
         nas_autn = vector.autn
         auth_msg = authentication_request(rand=nas_rand, autn=nas_autn)
-        logger.info("attach flow: Authentication Request hex=%s (RAND=%s AUTN=%s)",
+        logger.debug("attach flow: Authentication Request hex=%s (RAND=%s AUTN=%s)",
                     auth_msg.hex(), nas_rand.hex(), nas_autn.hex())
         _send_downlink_nas(state, auth_msg)
         state.auth_sent = True
@@ -781,7 +781,7 @@ def _run_attach_flow(imsi: str) -> None:
         ks_nas_enc, ks_nas_int = derive_nas_keys(kasme)
         state.ks_nas_enc = ks_nas_enc
         state.ks_nas_int = ks_nas_int
-        logger.info("attach flow: NAS keys derived for IMSI %s (KASME=%s)",
+        logger.debug("attach flow: NAS keys derived for IMSI %s (KASME=%s)",
                     imsi, kasme.hex())
 
         # Step 6: Send Security Mode Command to UE
@@ -1206,6 +1206,80 @@ def _handle_initial_ue(message: s1ap.S1apMessage,
             _handle_guti_attach(nas_pdu, enb_ue_id, association, cell, tac,
                                 connection)
             return
+
+        # Handle integrity-protected NAS (security header type != 0).
+        # The UE sends Attach/Detach Requests integrity-protected when it has
+        # an existing security context (e.g. GUTI re-attach, idle detach).
+        unwrapped = nas.unwrap_integrity_protected(nas_pdu) if nas_pdu else None
+        if unwrapped is not None:
+            seq_number, mac, inner_nas = unwrapped
+            m_tmsi = nas.mtmsi_from_nas(nas_pdu)
+            if m_tmsi is not None:
+                with s_tmsi_lock:
+                    imsi = s_tmsi_to_imsi.get(m_tmsi)
+            else:
+                imsi = None
+            if inner_nas and len(inner_nas) >= 2:
+                inner_type = inner_nas[1]
+                if inner_type == ATTACH_REQUEST:
+                    # GUTI attach (integrity-protected)
+                    state = None
+                    if imsi is not None:
+                        state = _get_attach_state(imsi)
+                    if state is None:
+                        # Unknown IMSI: create a new GUTI attach state
+                        state = AttachState(
+                            imsi="unknown", enb_ue_id=enb_ue_id,
+                            mme_ue_id=0, association=association,
+                            cell=cell, tac=tac)
+                    # Verify MAC if we have a stored KNAS_int
+                    if state.ks_nas_int is not None:
+                        try:
+                            from corelib.milenage import nia2_mac
+                            from eps_nas import derive_nas_keys
+                            if state.ks_nas_int is None and state.kasme:
+                                _, state.ks_nas_int = derive_nas_keys(
+                                    state.kasme)
+                            mac_input = bytes([seq_number]) + inner_nas
+                            expected = nia2_mac(state.ks_nas_int, count=seq_number,
+                                                bearer=0, direction=0,
+                                                data=mac_input)
+                            if expected[:4] != mac:
+                                logger.warning("attach: MAC mismatch for "
+                                               "integrity-protected GUTI attach")
+                        except Exception as exc:
+                            logger.warning("attach: MAC verify error: %s", exc)
+                    _begin_guti_attach(state, inner_nas, enb_ue_id,
+                                       association, cell, tac, connection)
+                    return
+                elif inner_type == DETACH_REQUEST:
+                    # Integrity-protected detach
+                    if imsi is not None:
+                        # Verify MAC if possible
+                        state = _get_attach_state(imsi)
+                        if state is not None and state.ks_nas_int is not None:
+                            try:
+                                from corelib.milenage import nia2_mac
+                                mac_input = bytes([seq_number]) + inner_nas
+                                expected = nia2_mac(state.ks_nas_int,
+                                                    count=seq_number,
+                                                    bearer=0, direction=0,
+                                                    data=mac_input)
+                                if expected[:4] != mac:
+                                    logger.warning("detach: MAC mismatch for "
+                                                   "IMSI %s", imsi)
+                                    return
+                            except Exception as exc:
+                                logger.warning("detach: MAC verify error: %s",
+                                               exc)
+                        _detach_ue(imsi)
+                        # Send UEContextReleaseCommand (item 2)
+                        try:
+                            s1_server.release(imsi)
+                        except Exception as exc:
+                            logger.warning("detach: release failed for %s: %s",
+                                           imsi, exc)
+                    return
         logger.error("attach: no IMSI in Attach Request and no valid "
                      "Service Request, cannot proceed (NAS=%s)",
                      nas_pdu.hex() if nas_pdu else "None")
@@ -1428,6 +1502,16 @@ def _detach_ue(imsi: str) -> None:
         if state.s_tmsi:
             s_tmsi_to_imsi.pop(state.s_tmsi, None)
 
+    # 6. Send UEContextReleaseCommand and remove S1 UE context
+    try:
+        with s1_server._lock:
+            ue = next((u for u in s1_server._ues.values() if u.imsi == imsi), None)
+            if ue is not None:
+                pdu = s1ap.ue_context_release_command(ue.mme_ue_id, ue.enb_ue_id)
+                ue.association.connection.send(pdu)
+                s1_server.counters["releases_sent"] += 1
+    except Exception as exc:
+        logger.warning("detach: UEContextReleaseCommand failed for %s: %s", imsi, exc)
     with s1_server._lock:
         s1_server._by_imsi.pop(imsi, None)
         s1_server._paging.pop(imsi, None)
@@ -1536,7 +1620,7 @@ def _handle_uplink_nas(message: s1ap.S1apMessage,
                 logger.warning("attach: no authentication vector for IMSI %s", state.imsi)
             elif _res_matches(res_star, vector.xres):
                 state.auth_verified = True
-                logger.info("attach: Authentication Response verified for IMSI %s "
+                logger.debug("attach: Authentication Response verified for IMSI %s "
                             "(RES*=%s XRES=%s)", state.imsi,
                             res_star.hex(), vector.xres.hex())
             else:

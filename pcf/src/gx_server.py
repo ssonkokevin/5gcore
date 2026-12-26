@@ -332,6 +332,8 @@ class GxServer:
         self._server: Optional[asyncio.AbstractServer] = None
         self.stats = {"cer": 0, "dwr": 0, "ccr_i": 0, "ccr_u": 0,
                       "ccr_t": 0, "cca": 0, "unknown": 0}
+        # Track SM policy sessions created at CCR-I for cleanup at CCR-T (item 5)
+        self._sessions: Dict[str, Any] = {}
 
     async def start(self) -> None:
         self._server = await asyncio.start_server(self._serve, self.host, self.port)
@@ -443,6 +445,8 @@ class GxServer:
 
         if ccrt == CCR_TYPE_INITIAL:
             self.stats["ccr_i"] += 1
+            # Track the session for cleanup at CCR-T (item 5)
+            self._sessions[session_id] = imsi
             return self._ccr_initial(request, imsi, session_id_str, ccrn)
         if ccrt == CCR_TYPE_UPDATE:
             self.stats["ccr_u"] += 1
@@ -505,6 +509,8 @@ class GxServer:
         ]
         if session_id:
             extra.append(_plain(AVP_SESSION_ID, session_id.encode("utf-8")))
+        # Delete the SM policy association created at CCR-I (item 5)
+        self._sessions.pop(session_id, None)
         self.stats["cca"] += 1
         return _build_cca(request, GX_RESULT_SUCCESS, self.origin_host,
                           self.origin_realm, extra_avps=extra)

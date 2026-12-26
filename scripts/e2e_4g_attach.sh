@@ -152,6 +152,10 @@ sleep 10
 if ! pgrep -x srsenb >/dev/null; then fail "srsenb not running"; fi
 
 for ((n = 1; n <= CYCLES; n++)); do
+  log "cycle $n/$CYCLES: restart eNB"
+  start_enb
+  sleep 6
+  if ! pgrep -x srsenb >/dev/null; then fail "cycle $n: srsenb not running"; fi
   log "cycle $n/$CYCLES: start UE"
   start_ue
 
