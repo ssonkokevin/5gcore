@@ -146,6 +146,7 @@ class S1Server:
         self._ues: Dict[int, S1Ue] = {}
         self._by_imsi: Dict[str, int] = {}
         self._by_pair: Dict[Tuple[wire.Connection, int], int] = {}
+        self._paging: Dict[str, dict] = {}
         self._next_mme = 0
         self._started = False
         self.counters: Dict[str, int] = {
@@ -448,22 +449,41 @@ class S1Server:
         """
         with self._lock:
             ue = self._ues.get(self._by_imsi.get(imsi))
-            if ue is None:
+            paging_info = self._paging.get(imsi)
+            if ue is None and paging_info is None:
                 raise S1LinkError(f"no S1 UE context for IMSI {imsi}")
-            if ue.s_tmsi is not None:
-                index = s1ap.paging_index(ue.s_tmsi[1])
-                pdu = s1ap.paging(index, s_tmsi=ue.s_tmsi, plmn=ue.plmn,
-                                  tac=ue.tac)
-                identity = "s-tmsi"
+            if ue is not None:
+                # Connected UE: page via S1 context
+                if ue.s_tmsi is not None:
+                    index = s1ap.paging_index(ue.s_tmsi[1])
+                    pdu = s1ap.paging(index, s_tmsi=ue.s_tmsi, plmn=ue.plmn,
+                                      tac=ue.tac)
+                    identity = "s-tmsi"
+                else:
+                    index = int(imsi) & 0x3FF
+                    pdu = s1ap.paging(index, imsi=lcsap.tbcd(imsi), plmn=ue.plmn,
+                                      tac=ue.tac)
+                    identity = "imsi"
+                connection = ue.association.connection
+                ue.pages += 1
+                ue.association.pages += 1
+                self.counters["pages"] += 1
             else:
-                index = int(imsi) & 0x3FF
-                pdu = s1ap.paging(index, imsi=lcsap.tbcd(imsi), plmn=ue.plmn,
-                                  tac=ue.tac)
-                identity = "imsi"
-            connection = ue.association.connection
-            ue.pages += 1
-            ue.association.pages += 1
-            self.counters["pages"] += 1
+                # Idle UE: page via stored paging info from release()
+                s_tmsi = paging_info["s_tmsi"]
+                if s_tmsi is not None:
+                    index = s1ap.paging_index(s_tmsi[1])
+                    pdu = s1ap.paging(index, s_tmsi=s_tmsi, plmn=paging_info["plmn"],
+                                      tac=paging_info["tac"])
+                    identity = "s-tmsi"
+                else:
+                    index = int(imsi) & 0x3FF
+                    pdu = s1ap.paging(index, imsi=lcsap.tbcd(imsi),
+                                      plmn=paging_info["plmn"],
+                                      tac=paging_info["tac"])
+                    identity = "imsi"
+                connection = paging_info["connection"]
+                self.counters["pages"] += 1
         connection.send(pdu)
         return {"imsi": imsi, "identity": identity, "ue_index": index}
 
@@ -475,6 +495,16 @@ class S1Server:
             pdu = s1ap.ue_context_release_command(ue.mme_ue_id, ue.enb_ue_id)
             connection = ue.association.connection
             self.counters["releases_sent"] += 1
+            # Store paging info before dropping the S1 context, so paging can
+            # find the UE after release (idle mode).
+            self._paging[imsi] = {
+                "s_tmsi": ue.s_tmsi,
+                "plmn": ue.plmn,
+                "tac": ue.tac,
+                "connection": connection,
+                "mme_ue_id": ue.mme_ue_id,
+                "enb_ue_id": ue.enb_ue_id,
+            }
         connection.send(pdu)
         return {"imsi": imsi, "mme_ue_id": ue.mme_ue_id,
                 "enb_ue_id": ue.enb_ue_id}

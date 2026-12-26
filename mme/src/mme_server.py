@@ -1221,6 +1221,7 @@ def _handle_initial_ue(message: s1ap.S1apMessage,
         s1_server._by_pair[(connection, enb_ue_id)] = mme_ue_id
         if imsi is not None:
             s1_server._by_imsi[imsi] = mme_ue_id
+            s1_server._paging.pop(imsi, None)
 
     # Seed UE context
     existing = CONTEXTS.get(imsi)
@@ -1416,6 +1417,7 @@ def _detach_ue(imsi: str) -> None:
 
     with s1_server._lock:
         s1_server._by_imsi.pop(imsi, None)
+        s1_server._paging.pop(imsi, None)
         # Find and remove S1Ue
         for mme_ue_id, ue in list(s1_server._ues.items()):
             if ue.imsi == imsi:
