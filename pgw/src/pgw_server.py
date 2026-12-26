@@ -814,6 +814,14 @@ class S5S8CServer:
         if pdn_ie_val is not None and len(pdn_ie_val.data) >= 5:
             pdn_data = pdn_ie_val.data
             pdn_ipv4 = f"{pdn_data[1]}.{pdn_data[2]}.{pdn_data[3]}.{pdn_data[4]}"
+        # Free any stale bearer for this IMSI before allocating a new one,
+        # so the old IP and Gx/Gy sessions don't leak (step 1.3 item 1).
+        with bearers_lock:
+            if imsi in bearers:
+                logger.warning("PGW: duplicate Create Session for IMSI %s; "
+                               "removing stale bearer", imsi)
+        remove_bearer(imsi)
+
         pdn_ipv4 = allocate_ip(pdn_ipv4, imsi=imsi)
         if pdn_ipv4 is None:
             logger.warning("PGW: no free IP in pool for IMSI %s; rejecting session", imsi)
@@ -1042,7 +1050,8 @@ class _Handler(BaseHTTPRequestHandler):
                     for b in bearers.values()
                 ]
             import json
-            body = json.dumps({"bearers": items, "count": len(items)}).encode()
+            body = json.dumps({"bearers": items, "count": len(items),
+                               "allocated": len(_ip_active)}).encode()
             self._respond(200, "application/json", body)
         else:
             self._respond(404, "text/plain", b"not found")

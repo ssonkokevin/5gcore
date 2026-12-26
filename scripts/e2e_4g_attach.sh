@@ -138,22 +138,28 @@ check_http() {
 
 check_no_leaks() {
   # Query PGW /bearers from inside the container (port 8077 is not published
-  # to the host). Fail hard if unreachable or if "count" is missing.
+  # to the host). Fail hard if unreachable or if "count"/"allocated" missing.
   local output
   output=$(docker exec s3c-pgw python3 -c "
 import urllib.request, json, sys
 try:
     with urllib.request.urlopen('http://127.0.0.1:8077/bearers', timeout=5) as r:
         d = json.load(r)
-        print(str(d.get('count', 'MISSING')))
+        print(str(d.get('count', 'MISSING')) + ' ' + str(d.get('allocated', 'MISSING')))
 except Exception as e:
     print('ERROR:' + str(e))
 " 2>/dev/null) || output="ERROR"
-  if [[ "$output" == ERROR* || "$output" == "MISSING" || -z "$output" ]]; then
-    fail "PGW /bearers unreachable or missing count ('$output'): cannot verify no leaked sessions"
+  if [[ "$output" == ERROR* || "$output" == *MISSING* || -z "$output" ]]; then
+    fail "PGW /bearers unreachable or missing count/allocated ('$output'): cannot verify no leaked sessions"
   fi
-  if [[ "$output" != "0" ]]; then
-    fail "PGW reports $output active bearer(s) after detach: possible IP/session leak"
+  local count allocated
+  count=$(echo "$output" | awk '{print $1}')
+  allocated=$(echo "$output" | awk '{print $2}')
+  if [[ "$count" != "0" ]]; then
+    fail "PGW reports $count active bearer(s) after detach: possible IP/session leak"
+  fi
+  if [[ "$allocated" != "0" ]]; then
+    fail "PGW reports $allocated allocated IP(s) after detach: possible IP leak"
   fi
 }
 
