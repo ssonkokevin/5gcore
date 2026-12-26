@@ -311,6 +311,46 @@ class GxClient:
 
         return self._parse_cca(result)
 
+    def send_ccr_terminate(self, session_id: str,
+                           imsi: str = "") -> Optional[Dict]:
+        """Send CCR-T and block until CCA arrives (or timeout)."""
+        if self._loop is None:
+            return None
+
+        e2e = self._next_e2e()
+        fut: asyncio.Future = self._loop.create_future()
+        self._pending[e2e] = fut
+
+        avps: List[bytes] = [
+            _gx_utf8(d.AVP_SESSION_ID, session_id),
+            _gx_utf8(d.AVP_ORIGIN_HOST, self.origin_host),
+            _gx_utf8(d.AVP_ORIGIN_REALM, self.origin_realm),
+            _gx_utf8(d.AVP_DESTINATION_HOST, "pcf.core.local"),
+            _gx_utf8(d.AVP_DESTINATION_REALM, self.origin_realm),
+            _gx_u32(d.AVP_AUTH_APPLICATION_ID, d.APP_GX, vendor=False),
+            _gx_u32(d.AVP_CC_REQUEST_TYPE, 4, vendor=True),  # TERMINATION
+            _gx_u32(d.AVP_CC_REQUEST_NUMBER, 0, vendor=True),
+        ]
+        if imsi:
+            avps.append(_gx_utf8(d.AVP_USER_NAME, imsi))
+
+        body = b"".join(avps)
+        msg = self._build_message(d.CMD_CCR, 0x80, d.APP_GX, body)
+        h2h = 0
+        msg = msg[:12] + struct.pack("!II", h2h, e2e) + msg[20:]
+
+        asyncio.run_coroutine_threadsafe(self._write(msg), self._loop)
+
+        try:
+            result = asyncio.run_coroutine_threadsafe(
+                self._await_cca(fut), self._loop).result(timeout=self.timeout)
+        except Exception as exc:
+            logger.error("Gx CCR-T timed out or failed: %s", exc)
+            self._pending.pop(e2e, None)
+            return None
+
+        return self._parse_cca(result)
+
     async def _write(self, data: bytes) -> None:
         if self._writer:
             self._writer.write(data)
@@ -597,6 +637,12 @@ def remove_bearer(imsi: str) -> None:
         if bearer is not None:
             bearers_by_ip.pop(bearer.ip, None)
     if bearer is not None:
+        # Gx: terminate the credit-control session.
+        if gx_client is not None and gx_client.connected:
+            try:
+                gx_client.send_ccr_terminate(bearer.gx_session_id)
+            except Exception as exc:  # pragma: no cover - Gx is best-effort
+                logger.warning("Gx CCR-T failed for IMSI %s: %s", imsi, exc)
         # Gy: terminate the credit-control session.
         if gy_client is not None and gy_client.connected:
             try:

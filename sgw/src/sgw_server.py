@@ -55,6 +55,7 @@ from s11 import (  # noqa: E402
     apn_ie, selection_mode_ie, rat_type_ie, pdn_address_ie,
     bearer_context_ie, apn_ambr_ie, charging_characteristics_ie,
     ue_time_zone_ie, find_ie, find_ie_all, create_session_request,
+    delete_session_request,
     decode_imsi, Gtpv2cError,
     IE_IMSI, IE_CAUSE, IE_F_TEID, IE_PDN_ADDRESS, IE_APN,
     IE_SELECTION_MODE, IE_RAT_TYPE, IE_BEARER_CONTEXT,
@@ -354,9 +355,34 @@ class S11Server:
             ies=[cause_ie(16)],
         )
         self._send(response, addr)
+
+    def _handle_delete_session(self, message: Gtpv2cMessage,
+                               addr: Tuple[str, int], seq: int) -> None:
         imsi_ie_val = find_ie(message, IE_IMSI)
         imsi = decode_imsi(imsi_ie_val.data) if imsi_ie_val else "unknown"
         logger.info("SGW: Delete Session Request for IMSI %s (seq=%d)", imsi, seq)
+        # Forward Delete Session Request to PGW-C on S5/S8
+        try:
+            pgw_teid = None
+            bearer = None
+            with bearers_lock:
+                bearer = bearers.get(imsi)
+                if bearer is not None:
+                    pgw_teid = bearer.pgw_s5s8_c_teid
+            if pgw_teid is not None:
+                from s11 import delete_session_request
+                pgw_msg = delete_session_request(
+                    imsi, seq, teid=pgw_teid,
+                    bearer_ies=[imsi_ie(imsi),
+                                bearer_context_ie([cause_ie(16)])])
+                self.s5s8_c_sock.sendto(pgw_msg.encode(),
+                                        (PGW_C_HOST, PGW_C_PORT))
+                logger.info("SGW: forwarded Delete Session Request to PGW-C "
+                            "for IMSI %s", imsi)
+        except Exception as exc:
+            logger.warning("SGW: failed to forward Delete Session to PGW-C "
+                           "for IMSI %s: %s", imsi, exc)
+        # Clean up local bearer state
         with bearers_lock:
             bearers.pop(imsi, None)
         response = Gtpv2cMessage(
