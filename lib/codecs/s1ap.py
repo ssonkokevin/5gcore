@@ -223,11 +223,9 @@ def _check_s_tmsi(value: Tuple[bytes, bytes]) -> Dict[str, bytes]:
     return {"mMEC": bytes(mmec), "m-TMSI": bytes(mtmsi)}
 
 
-def paging_index(m_tmsi: bytes) -> int:
-    """TS 36.413 9.1.6: the UE Identity Index is the ten least significant
-    bits of the S-TMSI, which are the low bits of the M-TMSI."""
-    m_tmsi = _check_octets(m_tmsi, "an M-TMSI", 4, 4)
-    return int.from_bytes(m_tmsi, "big") & 0x3FF
+def paging_index(imsi: str) -> int:
+    """TS 36.304 7.1: UE Identity Index = IMSI mod 1024."""
+    return int(imsi) & 0x3FF
 
 
 def s1_setup_request(plmn: bytes = LAB_PLMN, enb_id: int = 0,

@@ -446,6 +446,10 @@ class S1Server:
 
         This is the signalling only: whether the UE answers is the eNB's and
         the UE's business, and the MME does not invent an answer.
+
+        The UE Identity Index is IMSI mod 1024 (TS 36.304 7.1) in every
+        branch, regardless of whether the paging identity is an S-TMSI or an
+        IMSI.
         """
         with self._lock:
             ue = self._ues.get(self._by_imsi.get(imsi))
@@ -455,12 +459,12 @@ class S1Server:
             if ue is not None:
                 # Connected UE: page via S1 context
                 if ue.s_tmsi is not None:
-                    index = s1ap.paging_index(ue.s_tmsi[1])
+                    index = s1ap.paging_index(ue.imsi or imsi)
                     pdu = s1ap.paging(index, s_tmsi=ue.s_tmsi, plmn=ue.plmn,
                                       tac=ue.tac)
                     identity = "s-tmsi"
                 else:
-                    index = int(imsi) & 0x3FF
+                    index = s1ap.paging_index(imsi)
                     pdu = s1ap.paging(index, imsi=lcsap.tbcd(imsi), plmn=ue.plmn,
                                       tac=ue.tac)
                     identity = "imsi"
@@ -472,12 +476,12 @@ class S1Server:
                 # Idle UE: page via stored paging info from release()
                 s_tmsi = paging_info["s_tmsi"]
                 if s_tmsi is not None:
-                    index = s1ap.paging_index(s_tmsi[1])
+                    index = s1ap.paging_index(imsi)
                     pdu = s1ap.paging(index, s_tmsi=s_tmsi, plmn=paging_info["plmn"],
                                       tac=paging_info["tac"])
                     identity = "s-tmsi"
                 else:
-                    index = int(imsi) & 0x3FF
+                    index = s1ap.paging_index(imsi)
                     pdu = s1ap.paging(index, imsi=lcsap.tbcd(imsi),
                                       plmn=paging_info["plmn"],
                                       tac=paging_info["tac"])
@@ -485,6 +489,8 @@ class S1Server:
                 connection = paging_info["connection"]
                 self.counters["pages"] += 1
         connection.send(pdu)
+        logger.info("Paging sent for IMSI %s, identity=%s, ue_index=%d",
+                    imsi, identity, index)
         return {"imsi": imsi, "identity": identity, "ue_index": index}
 
     def release(self, imsi: str) -> dict:

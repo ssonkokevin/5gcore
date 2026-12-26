@@ -6,7 +6,7 @@
 # Usage:
 #   scripts/e2e_4g_attach.sh                 # default 50 cycles
 #   CYCLES=3 scripts/e2e_4g_attach.sh         # short smoke
-#   STRICT_DATA=1 ...                          # also require DNS+HTTP
+#   STRICT_DATA=1 ...                          # also require DNS+HTTP through tun_srsue
 #
 # Exits non-zero the first time any step fails. Each cycle restarts the UE so
 # the MME sees a fresh attach; after a detach the next cycle re-attaches.
@@ -16,8 +16,8 @@ CYCLES="${CYCLES:-50}"
 STRICT_DATA="${STRICT_DATA:-0}"
 IMSI="${IMSI:-001010000000192}"
 PING_HOST="${PING_HOST:-8.8.8.8}"
-DNS_HOST="${DNS_HOST:-nef}"
-HTTP_URL="${HTTP_URL:-http://nef/}"
+DNS_HOST="${DNS_HOST:-8.8.8.8}"
+HTTP_URL="${HTTP_URL:-http://example.com/}"
 UE_CONFIRM_TIMEOUT="${UE_CONFIRM_TIMEOUT:-40}"
 SRSUE_LOG="${SRSUE_LOG:-/tmp/srsue.log}"
 SRSENB_LOG="${SRSENB_LOG:-/tmp/srsenb.log}"
@@ -25,33 +25,74 @@ TUN="${TUN:-tun_srsue}"
 
 PASS=0
 FAIL=0
+ENB_PID=""
+UE_PID=""
 
 log()  { echo "[$(date +%T)] $*"; }
-fail() { echo "[$(date +%T)] FAIL: $*" >&2; exit 1; }
+fail() { echo "[$(date +%T)] FAIL: $*" >&2; cleanup; exit 1; }
+
+cleanup() {
+  # Stop UE and eNB on any exit, waiting for them to end first.
+  if [[ -n "${UE_PID:-}" ]] && kill -0 "$UE_PID" 2>/dev/null; then
+    kill -TERM "$UE_PID" 2>/dev/null || true
+    for i in $(seq 1 10); do
+      kill -0 "$UE_PID" 2>/dev/null || break
+      sleep 1
+    done
+    kill -9 "$UE_PID" 2>/dev/null || true
+  fi
+  if [[ -n "${ENB_PID:-}" ]] && kill -0 "$ENB_PID" 2>/dev/null; then
+    kill -TERM "$ENB_PID" 2>/dev/null || true
+    for i in $(seq 1 10); do
+      kill -0 "$ENB_PID" 2>/dev/null || break
+      sleep 1
+    done
+    kill -9 "$ENB_PID" 2>/dev/null || true
+  fi
+  pkill -TERM -f srsue 2>/dev/null || true
+  pkill -TERM -f srsenb 2>/dev/null || true
+  sleep 2
+  pkill -9 -f srsue 2>/dev/null || true
+  pkill -9 -f srsenb 2>/dev/null || true
+}
+trap cleanup EXIT
 
 # ---------- helpers ----------
 start_enb() {
   pkill -9 -f srsenb 2>/dev/null || true
   sleep 1
   setsid /usr/local/bin/srsenb /opt/net/5gcore/config/srsenb.conf > "$SRSENB_LOG" 2>&1 &
+  ENB_PID=$!
 }
 
 start_ue() {
   pkill -9 -f srsue 2>/dev/null || true
   sleep 1
   setsid /usr/local/bin/srsue /opt/net/5gcore/config/srsue.conf > "$SRSUE_LOG" 2>&1 &
+  UE_PID=$!
 }
 
 stop_ue() {
+  # Detach cleanly: TERM first, wait, then KILL if needed.
+  if [[ -n "${UE_PID:-}" ]] && kill -0 "$UE_PID" 2>/dev/null; then
+    kill -TERM "$UE_PID" 2>/dev/null || true
+    for i in $(seq 1 10); do
+      kill -0 "$UE_PID" 2>/dev/null || break
+      sleep 1
+    done
+    kill -9 "$UE_PID" 2>/dev/null || true
+  fi
+  pkill -TERM -f srsue 2>/dev/null || true
+  sleep 2
   pkill -9 -f srsue 2>/dev/null || true
-  sleep 1
+  UE_PID=""
 }
 
 ue_ip() { ip -4 -o addr show "$TUN" 2>/dev/null | awk '{print $4}' | cut -d/ -f1; }
 
 wait_ip() {
   local i
-  for ((i = 0; i < 60; i++)); do
+  for ((i = 0; i < UE_CONFIRM_TIMEOUT; i++)); do
     [[ -n "$(ue_ip)" ]] && return 0
     sleep 1
   done
@@ -69,15 +110,28 @@ check_ping() {
 }
 
 check_dns() {
-  # Resolve a name through the tunnel (uses the UE DNS if reachable).
-  getent hosts "$DNS_HOST" >/dev/null 2>&1 \
-    || dig +short +time=2 +tries=1 "$DNS_HOST" >/dev/null 2>&1 \
-    || fail "DNS lookup of $DNS_HOST failed"
+  # Resolve a name through the tunnel by sending DNS to DNS_HOST via tun.
+  dig @"$DNS_HOST" +short +time=2 +tries=1 example.com >/dev/null 2>&1 \
+    || fail "DNS lookup via $DNS_HOST through $TUN failed"
 }
 
 check_http() {
-  curl -fsS -m 5 "$HTTP_URL" >/dev/null 2>&1 \
-    || fail "HTTP GET $HTTP_URL failed"
+  curl -fsS -m 5 --interface "$TUN" "$HTTP_URL" >/dev/null 2>&1 \
+    || fail "HTTP GET $HTTP_URL through $TUN failed"
+}
+
+check_no_leaks() {
+  # Each attached UE should have released its SGW/PGW bearer. Query the PGW
+  # health endpoint and fail if the bearer count is non-zero (leaked session).
+  local body code
+  code=$(curl -s -o /tmp/pgw_health.body -w "%{http_code}" -m 5 http://127.0.0.1:8077/health 2>/dev/null || echo "000")
+  if [[ "$code" == "200" ]]; then
+    local bearers
+    bearers=$(python3 -c "import json,sys; d=json.load(open('/tmp/pgw_health.body')); print(d.get('bearers', -1))" 2>/dev/null || echo "-1")
+    if [[ "$bearers" != "0" && "$bearers" != "-1" ]]; then
+      fail "PGW reports $bearers active bearer(s) after detach: possible IP/session leak"
+    fi
+  fi
 }
 
 # ---------- main ----------
@@ -106,17 +160,15 @@ for ((n = 1; n <= CYCLES; n++)); do
   log "cycle $n/$CYCLES: stop UE (detach)"
   stop_ue
   wait_detach
+  check_no_leaks
 done
 
 # ---------- leak checks ----------
 log "checking for leaked sessions/addresses"
-# Each attached UE should have released its SGW/PGW bearer; a leaked IP shows
-# up as an active PGW bearer without a matching live UE. We do not fail on a
-# single cached entry (detach may lag), but we require the pool not to be
-# exhausted and the core to still answer.
 if ! docker compose ps --status running | grep -q s3c-pgw; then
   fail "s3c-pgw not running at end"
 fi
+check_no_leaks
 
 log "RESULT: $PASS passed, $FAIL failed"
 if [[ "$FAIL" != "0" ]]; then fail "$FAIL step(s) failed"; fi

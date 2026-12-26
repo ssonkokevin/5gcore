@@ -368,15 +368,15 @@ class S11Server:
             with bearers_lock:
                 bearer = bearers.get(imsi)
                 if bearer is not None:
-                    pgw_teid = bearer.pgw_s5s8_c_teid
+                    pgw_teid = bearer.s5s8_c_teid
             if pgw_teid is not None:
                 from s11 import delete_session_request
                 pgw_msg = delete_session_request(
                     imsi, seq, teid=pgw_teid,
                     bearer_ies=[imsi_ie(imsi),
                                 bearer_context_ie([cause_ie(16)])])
-                self.s5s8_c_sock.sendto(pgw_msg.encode(),
-                                        (PGW_C_HOST, PGW_C_PORT))
+                self.forward_sock.sendto(pgw_msg.encode(),
+                                         (PGW_C_HOST, PGW_C_PORT))
                 logger.info("SGW: forwarded Delete Session Request to PGW-C "
                             "for IMSI %s", imsi)
         except Exception as exc:

@@ -819,6 +819,13 @@ def _run_attach_flow(imsi: str) -> None:
             state.s_tmsi = struct.pack("!I", _m_tmsi_counter)
         with s_tmsi_lock:
             s_tmsi_to_imsi[state.s_tmsi] = state.imsi
+        # Publish the assigned S-TMSI on the S1 UE context so that paging
+        # (after release to idle) addresses the UE by S-TMSI instead of IMSI.
+        if s1_server is not None:
+            with s1_server._lock:
+                ue = s1_server._ues.get(state.mme_ue_id)
+                if ue is not None:
+                    ue.s_tmsi = (bytes([s1_server.mme_code]), state.s_tmsi)
         accept_msg = attach_accept(
             tai=tai,
             eps_bearer_id=state.eps_bearer_id,
@@ -900,7 +907,7 @@ def _handle_initial_context_setup_response(message: s1ap.S1apMessage) -> None:
                     state.imsi, e_rab_id, dl_teid, dl_ip)
 
 
-def _setup_default_bearer(state: AttachState) -> None:
+def _setup_default_bearer(state: AttachState, nas_count: int = 0) -> None:
     """Set up the default EPS bearer: S1AP Initial Context Setup + S11 Modify Bearer."""
     imsi = state.imsi
     s1u_ip = SGW_S1U_IP
@@ -908,7 +915,7 @@ def _setup_default_bearer(state: AttachState) -> None:
     if state.kasme is None:
         logger.error("bearer setup: no KASME for IMSI %s", imsi)
         return
-    k_enb = kdf(state.kasme, 0x11, (0).to_bytes(4, "big"))
+    k_enb = kdf(state.kasme, 0x11, nas_count.to_bytes(4, "big"))
     pdu = s1ap.initial_context_setup_request(
         mme_ue_id=state.mme_ue_id,
         enb_ue_id=state.enb_ue_id,
@@ -1002,7 +1009,7 @@ def _begin_service_request(state: AttachState, enb_ue_id: int,
         nas_url=(existing.nas_url if existing else None)))
 
     # Re-establish bearer (Initial Context Setup + Modify Bearer)
-    _setup_default_bearer(state)
+    _setup_default_bearer(state, state.ul_nas_count)
 
 
 def _begin_guti_attach(state: AttachState, inner_nas: bytes, enb_ue_id: int,
@@ -1256,8 +1263,10 @@ def _handle_guti_attach(nas_pdu: bytes, enb_ue_id: int,
         mme_ue_id = s1_server._allocate_mme_id()
         ue = s1_link.S1Ue(
             mme_ue_id=mme_ue_id, enb_ue_id=enb_ue_id,
-            association=association, imsi="unknown", plmn=cell.plmn,
-            cell=cell.cell_id, tac=tac)
+            association=association, imsi=imsi, plmn=cell.plmn,
+            cell=cell.cell_id, tac=tac,
+            s_tmsi=(bytes([s1_server.mme_code]), state.s_tmsi)
+            if state.s_tmsi else None)
         s1_server._ues[mme_ue_id] = ue
         s1_server._by_pair[(connection, enb_ue_id)] = mme_ue_id
 
