@@ -993,7 +993,9 @@ def _begin_service_request(state: AttachState, enb_ue_id: int,
         ue = s1_link.S1Ue(
             mme_ue_id=mme_ue_id, enb_ue_id=enb_ue_id,
             association=association, imsi=imsi, plmn=cell.plmn,
-            cell=cell.cell_id, tac=tac)
+            cell=cell.cell_id, tac=tac,
+            s_tmsi=(bytes([s1_server.mme_code]), state.s_tmsi)
+            if state.s_tmsi else None)
         s1_server._ues[mme_ue_id] = ue
         s1_server._by_pair[(association.connection, enb_ue_id)] = mme_ue_id
         s1_server._by_imsi[imsi] = mme_ue_id
@@ -1258,15 +1260,17 @@ def _handle_guti_attach(nas_pdu: bytes, enb_ue_id: int,
     TS 24.301 8.2.25 - UE uses GUTI instead of IMSI in Attach Request.
     MME cannot derive IMSI from GUTI, so it requests it via Identity Request.
     """
-    # Allocate MME-UE-ID and create S1 UE context
+    # Allocate MME-UE-ID and create S1 UE context.
+    # imsi is unknown for GUTI attach; it is set on Identity Response.
+    # s_tmsi is not set here either: the MME assigned S-TMSI only exists
+    # after a previous successful attach, which a GUTI-attaching UE may not
+    # have had. Leave it None until the attach flow assigns one.
     with s1_server._lock:
         mme_ue_id = s1_server._allocate_mme_id()
         ue = s1_link.S1Ue(
             mme_ue_id=mme_ue_id, enb_ue_id=enb_ue_id,
-            association=association, imsi=imsi, plmn=cell.plmn,
-            cell=cell.cell_id, tac=tac,
-            s_tmsi=(bytes([s1_server.mme_code]), state.s_tmsi)
-            if state.s_tmsi else None)
+            association=association, imsi="unknown", plmn=cell.plmn,
+            cell=cell.cell_id, tac=tac)
         s1_server._ues[mme_ue_id] = ue
         s1_server._by_pair[(connection, enb_ue_id)] = mme_ue_id
 

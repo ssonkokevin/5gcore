@@ -110,9 +110,9 @@ check_ping() {
 }
 
 check_dns() {
-  # Resolve a name through the tunnel by sending DNS to DNS_HOST via tun.
-  dig @"$DNS_HOST" +short +time=2 +tries=1 example.com >/dev/null 2>&1 \
-    || fail "DNS lookup via $DNS_HOST through $TUN failed"
+  # Send a DNS query through tun_srsue (bind to the tunnel's source address).
+  dig +short +time=2 +tries=1 -b "$(ue_ip)" @"$DNS_HOST" example.com >/dev/null 2>&1 \
+    || fail "DNS lookup via tun_srsue to $DNS_HOST failed"
 }
 
 check_http() {
@@ -121,16 +121,16 @@ check_http() {
 }
 
 check_no_leaks() {
-  # Each attached UE should have released its SGW/PGW bearer. Query the PGW
-  # health endpoint and fail if the bearer count is non-zero (leaked session).
-  local body code
-  code=$(curl -s -o /tmp/pgw_health.body -w "%{http_code}" -m 5 http://127.0.0.1:8077/health 2>/dev/null || echo "000")
-  if [[ "$code" == "200" ]]; then
-    local bearers
-    bearers=$(python3 -c "import json,sys; d=json.load(open('/tmp/pgw_health.body')); print(d.get('bearers', -1))" 2>/dev/null || echo "-1")
-    if [[ "$bearers" != "0" && "$bearers" != "-1" ]]; then
-      fail "PGW reports $bearers active bearer(s) after detach: possible IP/session leak"
-    fi
+  # Query PGW /bearers and fail if the bearer count is non-zero (leaked
+  # session/IP). Fail hard if /bearers is unreachable.
+  local code bearers
+  code=$(curl -s -o /tmp/pgw_bearers.body -w "%{http_code}" -m 5 http://127.0.0.1:8077/bearers 2>/dev/null || echo "000")
+  if [[ "$code" != "200" ]]; then
+    fail "PGW /bearers unreachable (HTTP $code): cannot verify no leaked sessions"
+  fi
+  bearers=$(python3 -c "import json,sys; d=json.load(open('/tmp/pgw_bearers.body')); print(d.get('count', -1))" 2>/dev/null || echo "-1")
+  if [[ "$bearers" != "0" && "$bearers" != "-1" ]]; then
+    fail "PGW reports $bearers active bearer(s) after detach: possible IP/session leak"
   fi
 }
 
