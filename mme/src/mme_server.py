@@ -75,6 +75,8 @@ from eps_nas import (  # noqa: E402
     identity_request,
     imsi_from_identity_response,
     DETACH_REQUEST,
+    SERVICE_REJECT,
+    service_reject,
     NasError,
 )
 from s11 import (  # noqa: E402
@@ -84,7 +86,6 @@ from s11 import (  # noqa: E402
     MSG_DELETE_SESSION_RESPONSE, MSG_ECHO_REQUEST, MSG_ECHO_RESPONSE,
     MSG_DOWNLINK_DATA_NOTIFICATION, MSG_DOWNLINK_DATA_NOTIFICATION_ACK,
     MSG_RELEASE_ACCESS_BEARERS_REQUEST,
-    MSG_RELEASE_ACCESS_BEARERS_RESPONSE,
     decode_header as decode_gtpc_header, decode_message as decode_gtpc_message,
     decode_ies as decode_gtpc_ies, imsi_ie, cause_ie, fteid_ie,
     apn_ie, selection_mode_ie, rat_type_ie, pdn_address_ie,
@@ -864,6 +865,18 @@ def _send_downlink_nas(state: AttachState, nas_pdu: bytes) -> None:
     state.association.connection.send(pdu)
 
 
+def _send_service_reject(connection: wire.Connection, mme_ue_id: int,
+                         enb_ue_id: int) -> None:
+    """Send Service Reject via Downlink NAS Transport."""
+    rej = service_reject()
+    pdu = s1ap.downlink_nas_transport(
+        mme_ue_id=mme_ue_id, enb_ue_id=enb_ue_id, nas_pdu=rej)
+    try:
+        connection.send(pdu)
+    except Exception as exc:
+        logger.warning("Service Reject send failed: %s", exc)
+
+
 def _get_attach_state_by_mme_id(mme_ue_id: int) -> Optional[AttachState]:
     with attach_lock:
         for state in attach_states.values():
@@ -1116,87 +1129,67 @@ def _handle_initial_ue(message: s1ap.S1apMessage,
             logger.warning("NAS Attach Request could not be read: %s", exc)
     if imsi is None:
         # Try Service Request (TS 24.301 8.2.25) from an idle UE.
-        # Real Service Request: integrity protected, header(1) | MAC(4) | SN(1) |
-        # inner NAS message. No message-type byte at the start of the raw PDU;
-        # the first octet is 0xC7 (PD=EMM, SHT=12). Find UE by S-TMSI from the
-        # S1AP InitialUEMessage, verify short MAC, derive K_eNB from uplink
-        # NAS COUNT.
-        service_state = None
-        inner_nas = None
-        ul_nas_count = 0
-        guti_state = None  # For integrity-protected GUTI Attach Request
-        with attach_lock:
-            candidates = list(attach_states.values())
-        for cand in candidates:
-            if not cand.ks_nas_int or not cand.ks_nas_enc:
-                continue
-            try:
-                candidate_inner = _unwrap_uplink_nas(
-                    nas_pdu, cand.ks_nas_int, cand.ks_nas_enc)
-                if candidate_inner is None:
-                    continue
-                # After unwrapping, first byte is message type (PD not repeated
-                # inside protection).
-                if (len(candidate_inner) >= 1
-                        and candidate_inner[0] == SERVICE_REQUEST):
-                    service_state = cand
-                    inner_nas = candidate_inner
-                    if len(nas_pdu) >= 6:
-                        ul_nas_count = nas_pdu[5]
-                    break
-                # Integrity-protected GUTI Attach Request: unwrapped PDU
-                # starts with PD|ATTACH_REQUEST.
-                if (len(candidate_inner) >= 2
-                        and candidate_inner[0] & 0x0F == PROTOCOL_DISCRIMINATOR_EMM
-                        and candidate_inner[1] == ATTACH_REQUEST):
-                    guti_state = cand
-                    inner_nas = candidate_inner
-            except Exception:
-                continue
-        if service_state is None and guti_state is None:
-            # Try raw GUTI Attach Request (unprotected) - TS 24.301 9.2.1.2
-            if (nas_pdu and len(nas_pdu) >= 2
-                    and nas_pdu[0] & 0x0F == PROTOCOL_DISCRIMINATOR_EMM
-                    and nas_pdu[1] == ATTACH_REQUEST):
-                _handle_guti_attach(nas_pdu, enb_ue_id, association, cell, tac,
-                                    connection)
+        # Real Service Request with short MAC (TS 24.301 9.9.3.28):
+        #   octet 0: PD=EMM(7) | SHT=12(0xC) = 0xC7
+        #   octet 1: KSI(3 bits) | SN(5 bits)
+        #   octet 2-3: short MAC (2 least significant octets of
+        #              128-EIA2-MAC over octets 0-1)
+        # Total: 4 octets, no inner NAS message body.
+        if (nas_pdu and len(nas_pdu) >= 4
+                and nas_pdu[0] == 0xC7):
+            ksi_sn = nas_pdu[1]
+            ksi = (ksi_sn >> 5) & 0x07
+            sn = ksi_sn & 0x1F
+            short_mac = nas_pdu[2:4]
+            # Find UE by S-TMSI from S1AP InitialUEMessage
+            s_tmsi_val = s1ap.s_tmsi(message)
+            state = None
+            if s_tmsi_val is not None:
+                m_tmsi = s_tmsi_val[1]  # 4-octet M-TMSI
+                with s_tmsi_lock:
+                    imsi = s_tmsi_to_imsi.get(m_tmsi)
+                if imsi is not None:
+                    state = _get_attach_state(imsi)
+            if state is None:
+                logger.warning("Service Request: unknown S-TMSI, sending "
+                               "Service Reject")
+                _send_service_reject(connection, 0, enb_ue_id)
                 return
-            logger.error("attach: no IMSI in Attach Request and no valid "
-                         "Service Request, cannot proceed")
-            return
-        if service_state is not None:
-            imsi = service_state.imsi
-            logger.info("attach: Service Request for IMSI %s from eNB UE-ID %d "
-                        "(re-activating idle UE)", imsi, enb_ue_id)
+            # Verify short MAC: EIA2-MAC(KSI, COUNT=SN, dir=0, data=octets 0-1)
+            expected = nia2_mac(state.ks_nas_int, count=sn, bearer=0,
+                                direction=0, data=nas_pdu[0:2])
+            if expected[2:] != short_mac:
+                logger.warning("Service Request: short MAC mismatch for "
+                               "IMSI %s", imsi)
+                _send_service_reject(connection, state.mme_ue_id, enb_ue_id)
+                return
+            logger.info("Service Request: IMSI %s from eNB UE-ID %d, "
+                        "KSI=%d SN=%d short_mac=%s verified",
+                        imsi, enb_ue_id, ksi, sn, short_mac.hex())
             # Mark UE as active again
-            service_state.idle = False
-            service_state.last_activity = time.monotonic()
-            # Derive fresh K_eNB from uplink NAS COUNT (TS 33.401)
-            service_state.ul_nas_count = ul_nas_count
-            k_enb = kdf(service_state.kasme, 0x11,
-                        service_state.ul_nas_count.to_bytes(4, "big"))
+            state.idle = False
+            state.last_activity = time.monotonic()
+            state.ul_nas_count = sn
             logger.info("Service Request: derived K_eNB for IMSI %s, "
-                        "ul_nas_count=%d", imsi, ul_nas_count)
-            # Re-use existing S1AP IDs and eNB TEID (same radio connection)
-            # Start bearer re-establishment
-            _begin_service_request(service_state, enb_ue_id, association, cell, tac,
-                                   connection)
+                        "ul_nas_count=%d", imsi, sn)
+            # Start bearer re-establishment in a worker thread (blocks on
+            # InitialContextSetupResponse which only this thread can read)
+            thread = threading.Thread(
+                target=_begin_service_request,
+                args=(state, enb_ue_id, association, cell, tac, connection),
+                daemon=True)
+            thread.start()
             return
-        # guti_state is not None: integrity-protected GUTI Attach Request
-        state = guti_state
-        imsi = state.imsi
-        logger.info("attach: integrity-protected GUTI Attach Request for "
-                    "MME-UE-ID %d (imsi=%s)", state.mme_ue_id or 0, imsi)
-        # Mark UE as active again
-        state.idle = False
-        state.last_activity = time.monotonic()
-        # Derive fresh K_eNB from uplink NAS COUNT = 0 (first message after
-        # security is established, or re-using last known count)
-        k_enb = kdf(state.kasme, 0x11, (0).to_bytes(4, "big"))
-        logger.info("GUTI Attach: derived K_eNB for IMSI %s", imsi)
-        # Start bearer re-establishment with the unwrapped inner NAS PDU
-        _begin_guti_attach(state, inner_nas, enb_ue_id, association, cell, tac,
-                           connection)
+        # Try raw GUTI Attach Request (unprotected) - TS 24.301 9.2.1.2
+        if (nas_pdu and len(nas_pdu) >= 2
+                and nas_pdu[0] & 0x0F == PROTOCOL_DISCRIMINATOR_EMM
+                and nas_pdu[1] == ATTACH_REQUEST):
+            _handle_guti_attach(nas_pdu, enb_ue_id, association, cell, tac,
+                                connection)
+            return
+        logger.error("attach: no IMSI in Attach Request and no valid "
+                     "Service Request, cannot proceed (NAS=%s)",
+                     nas_pdu.hex() if nas_pdu else "None")
         return
 
     logger.info("attach: InitialUEMessage for IMSI %s from eNB UE-ID %d",

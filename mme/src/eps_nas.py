@@ -86,6 +86,7 @@ ATTACH_COMPLETE = 0x43
 SERVICE_REQUEST = 0x4D
 ATTACH_REJECT = 0x44
 DETACH_REQUEST = 0x45
+SERVICE_REJECT = 0x4E
 AUTHENTICATION_REQUEST = 0x52
 AUTHENTICATION_RESPONSE = 0x53
 AUTHENTICATION_REJECT = 0x54
@@ -490,3 +491,15 @@ def imsi_from_identity_response(data: bytes) -> Optional[str]:
         return None
     imsi = "".join(digits[:num_digits])
     return imsi if imsi else None
+
+
+def service_reject(cause: int = 0x2F) -> bytes:
+    """Encode Service Reject (TS 24.301 9.4.18).
+    
+    cause: EMM cause code (default 0x2F = Protocol error, unspecified)
+    """
+    parts = bytearray()
+    parts.append(PROTOCOL_DISCRIMINATOR_EMM | (SECURITY_HEADER_PLAIN << 4))
+    parts.append(0x4E)  # SERVICE_REJECT
+    parts.append(cause)
+    return bytes(parts)
