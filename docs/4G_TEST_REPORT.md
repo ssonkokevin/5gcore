@@ -1,6 +1,6 @@
 # 4G E2E Test Report
 
-**Commit:** 52befcc (step 1.2 fix 8)
+**Commit:** fd164e4 (step 1.2 fix 9)
 **Branch:** phase-1-4g-attach-data
 **Date:** 2026-12-26
 **Environment:** VM `root@onboarding:/opt/net/5gcore`, Docker Compose + srsRAN 26.10
@@ -64,7 +64,33 @@ grep -i paging /tmp/srsue.log | tail -5
 
 ---
 
-## Test 3: Detach (PGW bearer cleanup)
+## Test 3b: 3 consecutive idle/paging/Service Request cycles
+
+**Purpose:** Verify the MME handles 3 back-to-back idle → paging → Service Request cycles without state corruption.
+
+**VM commit:** a3846f3
+
+**Exact VM commands:**
+```
+# After a successful attach (Test 1), repeat 3 times:
+for i in 1 2 3; do
+  UEIP=$(ip -4 -o addr show tun_srsue | awk '{print $4}' | cut -d/ -f1)
+  sleep 45
+  docker exec s3c-pgw python3 -c "import socket,sys; socket.socket(2,2).sendto(b'wake',(sys.argv[1],9999))" $UEIP
+  sleep 5
+  docker logs s3c-mme --since 30s 2>&1 | grep -iE "paging|service request" | tail -3
+done
+```
+
+**Expected log lines (each cycle):**
+- MME: `Paging sent for IMSI 001010000000192, identity=s-tmsi, ue_index=192`
+- MME: `Service Request: IMSI 001010000000192 from eNB UE-ID <n>, KSI=0 SN=<n+1> short_mac=0300 verified`
+
+**Pass/fail criteria:**
+- Pass: 3 cycles all show `identity=s-tmsi`, `ue_index=192`, verified Service Request with SN 2, 3, 4.
+- Fail: Any cycle shows `identity=imsi`, wrong index, or no verified Service Request.
+
+**Result:** Pass (3 cycles: SN 2, 3, 4; identity=s-tmsi; ue_index=192)
 
 **Purpose:** Verify the SGW forwards Delete Session Request to PGW-C on S5/S8, PGW terminates Gx/Gy sessions, and frees the IP/bearer.
 
@@ -95,15 +121,21 @@ docker exec s3c-pgw python3 -c "import urllib.request;print(urllib.request.urlop
 
 **Purpose:** Verify PGW sends Gx CCR-T to PCRF on bearer removal and logs the result.
 
-**Status:** Not yet verified on VM. Gx CCR-T send/result logging was added to `pgw/src/pgw_server.py` (`send_ccr_terminate`) but the VM test did not capture a CCR-T line in the log filter.
+**Status:** FAIL (VM at a3846f3). PCF logged CCR-T as `type=4 number=0 imsi=None` instead of `type=3 number=1 imsi=001010000000192`. Root cause: PGW sent CC-Request-Type 4 (EVENT) instead of 3 (TERMINATION), CC-Request-Number 0 instead of incrementing, and did not pass the IMSI on CCR-T. Fix committed in fd164e4 (type=3, incrementing CC-Request-Number, base AVPs no V bit, IMSI passed).
 
-**Expected log lines (when verified):**
+**PCF log line (FAIL):**
+```
+2026-12-26 18:09:56,196707 EAT / 2026-12-26 15:09:56,196707 UTC INFO pcf-gx Gx CCR type=4 number=0 session=gx-001010000000192-3001 imsi=None
+```
+
+**Expected log lines (after fix):**
 - PGW: `Gx CCR-T sending session_id=<sid> imsi=001010000000192`
 - PGW: `Gx CCR-T CCA session_id=<sid> result_code=2001`
+- PCF: `Gx CCR type=3 number=1 session=<sid> imsi=001010000000192`
 
 **Pass/fail criteria:**
-- Pass: PGW logs Gx CCR-T send and CCA result code.
-- Fail: No Gx CCR-T log lines, or CCA result code >= 3000.
+- Pass: PGW logs Gx CCR-T send and CCA result code; PCF logs type=3 with IMSI.
+- Fail: No Gx CCR-T log lines, or PCF logs type=4, or CCA result code >= 3000.
 
 ---
 
@@ -119,7 +151,45 @@ docker exec s3c-pgw python3 -c "import urllib.request;print(urllib.request.urlop
 
 ---
 
-## Unit tests
+## Test 6: GUTI re-attach
+
+**Purpose:** Verify the MME handles a GUTI-based attach (UE sends GUTI instead of IMSI in Attach Request, MME requests identity via Identity Request/Response).
+
+**Important:** Deleting `.ctxt` prevents GUTI re-attach — the UE's context file stores the GUTI assigned during the previous attach. Keep `.ctxt` to preserve the GUTI.
+
+**Exact VM commands:**
+```
+# Step 1: Attach normally (creates .ctxt with GUTI)
+cd /opt/net/5gcore
+rm -f .ctxt
+nohup srsue config/srsue.conf > /tmp/srsue.log 2>&1 &
+sleep 20
+# Verify attach succeeded and IP assigned
+ip -4 -o addr show tun_srsue
+
+# Step 2: Detach UE (preserves .ctxt for GUTI re-attach)
+pkill -x srsue; sleep 8
+
+# Step 3: Re-attach with GUTI (do NOT delete .ctxt)
+nohup srsue config/srsue.conf > /tmp/srsue.log 2>&1 &
+sleep 20
+ip -4 -o addr show tun_srsue
+
+# Step 4: Verify GUTI attach in MME logs
+docker logs s3c-mme --since 30s 2>&1 | grep -iE "guti|identity request|identity response"
+```
+
+**Expected log lines:**
+- MME: `GUTI attach: IMSI unknown, requesting identity`
+- MME: `Identity Response: IMSI 001010000000192`
+- MME: `attach flow: attach complete for IMSI 001010000000192`
+- UE: `UE has IP 10.60.0.2` (or next available IP)
+
+**Pass/fail criteria:**
+- Pass: MME logs GUTI attach, Identity Request/Response, then attach complete with correct IMSI.
+- Fail: MME crashes (NameError on `imsi`), no Identity Request, or attach fails.
+
+**Note:** If `.ctxt` is deleted before re-attach, the UE sends IMSI attach instead of GUTI attach. The MME's `_handle_guti_attach` fix (a3846f3) sets `imsi="unknown"` and `s_tmsi=None` at attach start to prevent NameError.
 
 **Command:** `py -m pytest tests/test_pgw.py tests/test_s1ap_codec.py tests/test_s1_link.py tests/test_ip_pool.py tests/test_sgw.py`
 
@@ -127,5 +197,9 @@ docker exec s3c-pgw python3 -c "import urllib.request;print(urllib.request.urlop
 
 ## Open items
 
+- Gx CCR-T on detach: FAIL at a3846f3 (type=4, number=0, imsi=None). Fix committed in fd164e4 (type=3, incrementing CC-Request-Number, IMSI passed). Awaiting VM verification.
+- Gy CCR-T on detach: not yet verified on VM (same detach path).
 - Second paging after Service Request: S-TMSI is now set on the recreated S1Ue in `_begin_service_request`, but this path has not been VM-tested.
-- e2e script: `check_no_leaks` uses `/bearers` count and fails if unreachable; DNS is sent via `dig -b $(ue_ip) @$DNS_HOST` through tun_srsue.
+- e2e script: `check_no_leaks` now queries /bearers via `docker exec` (port 8077 not published); DNS uses host route via tun_srsue. Awaiting full 50-cycle run.
+- Session-Id uniqueness: fixed in 7c6ece6 (RFC 6733 8.8 format with random component). Awaiting VM verification.
+- MME GUTI attach + S-TMSI preservation tests: no unit tests added yet (a3846f3 changes).
