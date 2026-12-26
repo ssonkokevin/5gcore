@@ -121,7 +121,7 @@ PCF_HOST = os.getenv("PCF_HOST", "s3c-pcf")
 PCF_GX_PORT = int(os.getenv("PCF_GX_PORT", "3870"))
 PGW_GX_ORIGIN_HOST = os.getenv("PGW_GX_ORIGIN_HOST", "pgw.core.local")
 PGW_GX_ORIGIN_REALM = os.getenv("PGW_GX_ORIGIN_REALM", "core.local")
-GX_REQUEST_TIMEOUT = float(os.getenv("GX_REQUEST_TIMEOUT", "5.0"))
+GX_REQUEST_TIMEOUT = float(os.getenv("GX_REQUEST_TIMEOUT", "2.0"))
 
 # ---------------------------------------------------------------------------
 # Gy client configuration (OCS online charging Diameter peer, TS 32.299)
