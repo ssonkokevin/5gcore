@@ -199,11 +199,11 @@ docker logs s3c-mme --since 30s 2>&1 | grep -iE "guti|identity request|identity 
 
 - Gx CCR-T on detach: VERIFIED at 071553d (type=3, number=1, result_code=2001, IMSI passed). PCF log confirms `Gx CCR type=3 number=1`.
 - Gx CCR-I: VERIFIED at 071553d (result=2001, pcc_rules=10, qos_rules=0).
-- Gx client reconnect after PCF restart: VERIFIED at 071553d (reconnected at 00:07:36, next session result=2001).
+- Gx client reconnect after PCF restart: claimed VERIFIED at 071553d (reconnected at 00:07:36, next session result=2001). Awaiting VM command output for evidence — mark unverified until output is provided.
 - Session setup without Gx policy: VERIFIED at 071553d (warning logged when PCF stopped).
 - e2e script check_dns: VERIFIED at 071553d (source-based routing, 3/3 cycles STRICT_DATA=1, no leaked rules).
 - GUTI re-attach: VERIFIED at 3b8215d (GUTI → Identity Request → IMSI → Attach Accept → IP).
-- MME restart → re-attach: VERIFIED at 3b8215d (fresh attach after restart).
+- MME restart → re-attach: claimed VERIFIED at 3b8215d (fresh attach after restart). Awaiting VM command output for evidence — mark unverified until output is provided.
 - Paging + Service Request: VERIFIED at 3b8215d (2 cycles, identity=s-tmsi, ue_index=192).
 - Detach (connected): VERIFIED at 3b8215d (Delete Session cause=16, count=0).
 - Gy CCR-T on detach: not yet verified on VM (same detach path). Moved to step 1.4.
