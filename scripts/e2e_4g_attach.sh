@@ -54,6 +54,13 @@ cleanup() {
   sleep 2
   pkill -9 -f srsue 2>/dev/null || true
   pkill -9 -f srsenb 2>/dev/null || true
+  # Clean up policy routing rules (source-based DNS routing)
+  local ueip
+  ueip=$(ip -4 -o addr show "${TUN:-tun_srsue}" 2>/dev/null | awk '{print $4}' | cut -d/ -f1)
+  if [[ -n "$ueip" ]]; then
+    ip rule del from "$ueip" table 100 2>/dev/null || true
+    ip route flush table 100 2>/dev/null || true
+  fi
 }
 trap cleanup EXIT
 
@@ -110,12 +117,18 @@ check_ping() {
 }
 
 check_dns() {
-  # Force DNS traffic through tun_srsue by adding a host route to the DNS
-  # server. Binding with -b alone does not override the routing table.
-  ip route add "$DNS_HOST" dev "$TUN" 2>/dev/null || true
-  dig +short +time=2 +tries=1 -b "$(ue_ip)" @"$DNS_HOST" example.com >/dev/null 2>&1 \
-    || fail "DNS lookup via tun_srsue to $DNS_HOST failed"
-  ip route del "$DNS_HOST" dev "$TUN" 2>/dev/null || true
+  # Force DNS traffic through tun_srsue by adding a policy rule so only
+  # packets sourced from the UE IP use tun_srsue. Binding with -b alone
+  # does not override the routing table, and a host route to 8.8.8.8 would
+  # loop the core's own traffic.
+  local ueip
+  ueip=$(ue_ip)
+  ip rule add from "$ueip" table 100 2>/dev/null || true
+  ip route add default dev "$TUN" table 100 2>/dev/null || true
+  dig +short +time=2 +tries=3 -b "$ueip" @"$DNS_HOST" example.com >/dev/null 2>&1 \
+    || { ip rule del from "$ueip" table 100 2>/dev/null || true; ip route flush table 100 2>/dev/null || true; fail "DNS lookup via tun_srsue to $DNS_HOST failed"; }
+  ip rule del from "$ueip" table 100 2>/dev/null || true
+  ip route flush table 100 2>/dev/null || true
 }
 
 check_http() {

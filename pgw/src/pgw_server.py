@@ -211,18 +211,31 @@ class GxClient:
             self._loop.close()
 
     async def _connect(self) -> None:
-        while True:
-            try:
-                self._reader, self._writer = await asyncio.open_connection(
-                    self.host, self.port)
-                self.connected = True
-                logger.info("Gx client connected to %s:%d", self.host, self.port)
-                await self._send_cer()
-                self._loop.create_task(self._read_loop())
-                return
-            except (OSError, ConnectionRefusedError) as exc:
-                logger.warning("Gx connect failed (%s), retrying in 2s", exc)
-                await asyncio.sleep(2)
+        self._reader, self._writer = await asyncio.open_connection(
+            self.host, self.port)
+        self.connected = True
+        logger.info("Gx client connected to %s:%d", self.host, self.port)
+        await self._send_cer()
+        await self._read_loop()
+
+    def _run_loop(self) -> None:
+        self._loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(self._loop)
+        try:
+            while True:
+                try:
+                    self._loop.run_until_complete(self._connect())
+                except Exception as exc:
+                    logger.warning("Gx connection failed (%s), retrying in 2s", exc)
+                self.connected = False
+                self._reader = None
+                self._writer = None
+                try:
+                    self._loop.run_until_complete(asyncio.sleep(2))
+                except Exception:
+                    break
+        finally:
+            self._loop.close()
 
     async def _send_cer(self) -> None:
         avps: List[bytes] = [
@@ -482,21 +495,30 @@ class GyClient:
         self._loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self._loop)
         try:
-            async def _connect_with_retry():
-                while True:
-                    try:
+            while True:
+                try:
+                    async def _connect_once():
                         self._ocs = _OCSClient(self.host, self.port)
                         await self._ocs.connect()
                         if self._ocs.connected:
                             self.connected = True
                             logger.info("Gy client connected to %s:%d", self.host, self.port)
-                            return
-                    except Exception:
-                        pass
-                    await asyncio.sleep(self.retry_delay)
+                            return True
+                        return False
 
-            self._loop.run_until_complete(_connect_with_retry())
-            self._loop.run_forever()
+                    ok = self._loop.run_until_complete(_connect_once())
+                    if ok:
+                        # Stay alive; monitor connection health.
+                        while self.connected and self._ocs is not None and self._ocs.connected:
+                            self._loop.run_until_complete(asyncio.sleep(2))
+                except Exception as exc:
+                    logger.warning("Gy connect failed (%s), retrying in %ss", exc, self.retry_delay)
+                self.connected = False
+                self._ocs = None
+                try:
+                    self._loop.run_until_complete(asyncio.sleep(self.retry_delay))
+                except Exception:
+                    break
         finally:
             self._loop.close()
 
@@ -813,6 +835,9 @@ class S5S8CServer:
                 )
             except Exception as exc:  # pragma: no cover - Gx is best-effort
                 logger.warning("Gx CCR-I failed for IMSI %s: %s", imsi, exc)
+        else:
+            logger.warning("PGW: session for IMSI %s set up without Gx policy "
+                           "(PCF unreachable or Gx client not connected)", imsi)
 
         bearer = BearerCtx(
             imsi=imsi,
