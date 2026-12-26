@@ -1244,9 +1244,10 @@ def _handle_initial_ue(message: s1ap.S1apMessage,
                             expected = nia2_mac(state.ks_nas_int, count=seq_number,
                                                 bearer=0, direction=0,
                                                 data=mac_input)
-                            if expected[:4] != mac:
-                                logger.warning("attach: MAC mismatch for "
-                                               "integrity-protected GUTI attach")
+                    if expected[:4] != mac:
+                        logger.warning("attach: MAC mismatch for "
+                                       "integrity-protected GUTI attach")
+                        return  # Do not continue on MAC mismatch (item 5)
                         except Exception as exc:
                             logger.warning("attach: MAC verify error: %s", exc)
                     _begin_guti_attach(state, inner_nas, enb_ue_id,
