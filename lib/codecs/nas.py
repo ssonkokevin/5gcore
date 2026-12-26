@@ -20,7 +20,7 @@ This is not a NAS stack: no attach procedure, no authentication, no ESM.
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Optional, Tuple
 
 PROTOCOL_DISCRIMINATOR_EMM = 0x07
 SECURITY_HEADER_PLAIN = 0x00
@@ -34,7 +34,7 @@ def security_header_type(nas_pdu: bytes) -> int:
 
 
 def unwrap_integrity_protected(nas_pdu: bytes) -> Optional[Tuple[int, bytes, bytes]]:
-    """Unwrap an integrity-protected NAS message.
+    """Split a security-protected NAS message: header, MAC (4), SN, message.
 
     Returns (seq_number, mac_4bytes, inner_nas) or None if the message is
     plain (security header type 0) or too short to unwrap.
