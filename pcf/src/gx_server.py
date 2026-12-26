@@ -445,8 +445,9 @@ class GxServer:
 
         if ccrt == CCR_TYPE_INITIAL:
             self.stats["ccr_i"] += 1
-            # Track the session for cleanup at CCR-T (item 5)
-            self._sessions[session_id] = imsi
+            # Track the session for cleanup at CCR-T (item 5). Key by the
+            # session-id string, not the AVP object.
+            self._sessions[session_id_str] = imsi
             return self._ccr_initial(request, imsi, session_id_str, ccrn)
         if ccrt == CCR_TYPE_UPDATE:
             self.stats["ccr_u"] += 1
@@ -509,8 +510,15 @@ class GxServer:
         ]
         if session_id:
             extra.append(_plain(AVP_SESSION_ID, session_id.encode("utf-8")))
-        # Delete the SM policy association created at CCR-I (item 5)
-        self._sessions.pop(session_id, None)
+        # Delete the SM policy association created at CCR-I (item 1 fix)
+        sm_policy_id = self._sessions.pop(session_id, None)
+        if sm_policy_id is not None and self.engine is not None:
+            try:
+                if hasattr(self.engine, "delete_policy"):
+                    self.engine.delete_policy(sm_policy_id)
+            except Exception as exc:
+                logger.warning("Gx: delete_policy failed for %s: %s",
+                               session_id, exc)
         self.stats["cca"] += 1
         return _build_cca(request, GX_RESULT_SUCCESS, self.origin_host,
                           self.origin_realm, extra_avps=extra)
@@ -557,7 +565,10 @@ class GxServer:
 
         try:
             if context is not None and hasattr(self.engine, "create_policy"):
-                decision, _sm_policy_id = self.engine.create_policy(context)
+                decision, sm_policy_id = self.engine.create_policy(context)
+                # Store policy id for cleanup at CCR-T (item 1 fix)
+                if session_id and sm_policy_id is not None:
+                    self._sessions[session_id] = sm_policy_id
             else:
                 decision = None
         except Exception as exc:
