@@ -47,8 +47,8 @@ def unwrap_integrity_protected(nas_pdu: bytes) -> Optional[Tuple[int, bytes, byt
     pd = nas_pdu[0] & 0x0F
     if pd != PROTOCOL_DISCRIMINATOR_EMM:
         return None
-    seq_number = nas_pdu[1]
-    mac = nas_pdu[2:6]
+    seq_number = nas_pdu[5]
+    mac = nas_pdu[1:5]
     inner_nas = nas_pdu[6:]
     return (seq_number, mac, inner_nas)
 
@@ -68,12 +68,9 @@ def mtmsi_from_nas(nas_pdu: bytes) -> Optional[bytes]:
     # Attach Request: 0x41, Detach Request: 0x45
     if msg_type not in (ATTACH_REQUEST, DETACH_REQUEST):
         return None
-    # Find the EPS mobile identity LV field
     # Attach Request: octet 2 = attach type + KSI, octet 3 = length
-    # Detach Request: octet 2 = detach type, octet 3 = length (if present)
-    idx = 2
-    if msg_type == ATTACH_REQUEST:
-        idx = 3  # skip attach type/KSI octet
+    # Detach Request: octet 2 = detach type, octet 3 = length
+    idx = 3
     if idx >= len(data):
         return None
     length = data[idx]
