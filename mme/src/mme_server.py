@@ -53,7 +53,7 @@ from corelib import wire  # noqa: E402
 from lib.codecs import lcsap, nas, s1ap  # noqa: E402
 from corelib.milenage import Milenage, nea2_decrypt, nia2_mac  # noqa: E402
 from eps_nas import (  # noqa: E402
-    ATTACH_ACCEPT, ATTACH_COMPLETE, ATTACH_REQUEST,
+    ATTACH_ACCEPT, ATTACH_COMPLETE, ATTACH_REQUEST, ATTACH_REJECT,
     AUTHENTICATION_REQUEST, AUTHENTICATION_RESPONSE, AUTHENTICATION_REJECT,
     AUTHENTICATION_FAILURE,
     SECURITY_MODE_COMMAND, SECURITY_MODE_COMPLETE,
@@ -74,6 +74,7 @@ from eps_nas import (  # noqa: E402
     IDENTITY_RESPONSE,
     identity_request,
     attach_reject,
+    pdn_connectivity_reject,
     DETACH_REQUEST,
     SERVICE_REJECT,
     service_reject,
@@ -166,10 +167,6 @@ UDM_PORT = int(os.getenv("UDM_PORT", "8080"))
 SERVING_NETWORK_NAME = os.getenv("SERVING_NETWORK_NAME",
                                  "5G:mnc010.mcc001.3gppnetwork.org")
 
-# UE IP pool
-UE_IP_START = os.getenv("UE_IP_START", "10.60.0.2")
-UE_IP_POOL_SIZE = int(os.getenv("UE_IP_POOL_SIZE", "254"))
-
 # ---------------------------------------------------------------------------
 # UE attach state
 # ---------------------------------------------------------------------------
@@ -210,6 +207,7 @@ class AttachState:
     ul_nas_count: int = 0  # Uplink NAS COUNT (TS 33.401)
     dl_nas_count: int = 0  # Downlink NAS COUNT (TS 33.401)
     previous: Optional["AttachState"] = None  # session this attach replaces
+    pti: int = 1  # Procedure Transaction Identity from the UE's Attach Request
 
 
 @dataclass
@@ -221,33 +219,9 @@ class PendingS11:
     created_at: float = field(default_factory=time.monotonic)
 
 
-# IP pool allocator
-_ip_pool: List[str] = []
-_ip_index = 0
-_ip_lock = threading.Lock()
-
-
-def _init_ip_pool() -> None:
-    global _ip_pool
-    parts = UE_IP_START.split(".")
-    base = int(parts[0]) << 24 | int(parts[1]) << 16 | int(parts[2]) << 8 | int(parts[3])
-    _ip_pool = []
-    for i in range(UE_IP_POOL_SIZE):
-        addr = base + i
-        _ip_pool.append(f"{(addr >> 24) & 0xFF}.{(addr >> 16) & 0xFF}.{(addr >> 8) & 0xFF}.{addr & 0xFF}")
-
-
-_init_ip_pool()
-
-
-def allocate_ip(imsi: str) -> str:
-    global _ip_index
-    with _ip_lock:
-        ip = _ip_pool[_ip_index % len(_ip_pool)]
-        _ip_index += 1
-    return ip
-
-
+# ---------------------------------------------------------------------------
+# S11 GTPv2-C client
+# ---------------------------------------------------------------------------
 def _lookup_static_ip(imsi: str, apn: str = "internet") -> Optional[str]:
     """Query UDM for a static IPv4 assignment for this IMSI+APN."""
     try:
@@ -260,10 +234,6 @@ def _lookup_static_ip(imsi: str, apn: str = "internet") -> Optional[str]:
                 ip = p.get("static_ipv4")
                 if ip:
                     return ip
-        # Fall back to first profile with static IP
-        for p in profiles or []:
-            if p.get("ipv4_addr_alloc") == "static" and p.get("static_ipv4"):
-                return p["static_ipv4"]
     except Exception as exc:
         logger.warning("UDM static IP lookup failed for %s: %s", imsi, exc)
     return None
@@ -803,10 +773,18 @@ def _attach_steps(imsi: str) -> None:
         if cause_val != 16:  # Request accepted
             logger.error("attach flow: S11 Create Session Response cause=%d for IMSI %s",
                           cause_val, imsi)
-            # Cause 84 = all dynamic addresses occupied: reject the attach.
-            if cause_val == 84:
-                rej = attach_reject(0x13)  # EMM cause 19 (ESM failure)
-                _send_downlink_nas(state, rej)
+            # Reject the attach on any non-accepted cause. Send Attach Reject
+            # integrity protected and ciphered, carrying a PDN Connectivity
+            # Reject ESM message container echoing the UE's PTI (cause 26 =
+            # insufficient resources). Then release the UE context and S1
+            # connection, and delete attach state.
+            rej_esm = pdn_connectivity_reject(pti=state.pti, esm_cause=26)
+            rej = attach_reject(0x13, esm_container=rej_esm)
+            _send_downlink_nas(state, protect_downlink(
+                rej, state.ks_nas_int, state.ks_nas_enc,
+                count=state.dl_nas_count + 1))
+            state.dl_nas_count += 1
+            _detach_ue(state.imsi)
             return
         # Extract SGW-C F-TEID from response
         sgw_fteid = find_ie(response, IE_F_TEID)
@@ -1152,6 +1130,19 @@ def _bind_s1_ue(imsi: str, enb_ue_id: int,
     return ue
 
 
+def _extract_pti(attach_pdu: bytes) -> int:
+    """Best-effort PTI extraction from the UE's Attach Request ESM container.
+
+    Scans for the PDN Connectivity Request ESM message type (0x81) preceded by
+    the EBI+PD octet (0x02) and a PTI byte: [0x02, pti, 0x81]. Returns 1 when
+    no PTI can be found.
+    """
+    for i in range(len(attach_pdu) - 2):
+        if attach_pdu[i] == 0x02 and attach_pdu[i + 2] == 0x81:
+            return attach_pdu[i + 1] & 0x0F
+    return 1
+
+
 def _begin_attach(imsi: str, enb_ue_id: int,
                   association: s1_link.EnbAssociation, cell: s1ap.Ecgi,
                   tac: bytes, attach_pdu: bytes,
@@ -1176,6 +1167,7 @@ def _begin_attach(imsi: str, enb_ue_id: int,
 
     state = _start_attach(ue, imsi, association, cell, tac)
     state.previous = previous
+    state.pti = _extract_pti(attach_pdu)
     try:
         state.ue_network_capability = parse_ue_network_capability(attach_pdu)
     except Exception:
@@ -1374,10 +1366,6 @@ def _detach_ue(imsi: str) -> None:
 
     # 1. Delete the PDN session
     _delete_session(state)
-
-    # 4. Free IP address (MME's allocate_ip is round-robin, no explicit free needed)
-    with _ip_lock:
-        pass
 
     # 5. Free TEIDs (handled by S1 UE context cleanup below)
 
