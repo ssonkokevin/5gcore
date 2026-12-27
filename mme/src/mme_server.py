@@ -1133,24 +1133,16 @@ def _bind_s1_ue(imsi: str, enb_ue_id: int,
 def _extract_pti(attach_pdu: bytes) -> int:
     """Best-effort PTI extraction from the UE's Attach Request ESM container.
 
-    Looks for the ESM message container IE (IEI 0x71) in the Attach Request,
-    then parses the PDN Connectivity Request (0xD0) inside it to extract the
-    PTI (full octet). Returns 1 when no PTI can be found.
+    The ESM message container is LV-E (2-byte length + ESM message, no IEI).
+    Inside, the PDN Connectivity Request has EBI+PD (0x02), PTI (full octet),
+    and message type 0xD0. Returns 1 when no PTI can be found.
     """
-    # Scan for ESM message container IEI 0x71 followed by 2-byte length.
-    i = 0
-    while i < len(attach_pdu) - 3:
-        if attach_pdu[i] == 0x71:
-            esm_len = (attach_pdu[i + 1] << 8) | attach_pdu[i + 2]
-            if i + 3 + esm_len <= len(attach_pdu):
-                esm = attach_pdu[i + 3:i + 3 + esm_len]
-                # ESM message: EBI+PD (0x02), PTI (full octet), type (0xD0)
-                if (len(esm) >= 3 and esm[0] == 0x02
-                        and esm[2] == 0xD0):
-                    return esm[1]
-            i += 1
-        else:
-            i += 1
+    # Scan for the PDN Connectivity Request pattern inside the ESM container:
+    # [0x02 (EBI+PD), pti (full octet), 0xD0 (PDN Connectivity Request)].
+    for i in range(2, len(attach_pdu)):
+        if (attach_pdu[i - 2] == 0x02
+                and attach_pdu[i] == 0xD0):
+            return attach_pdu[i - 1]
     return 1
 
 
