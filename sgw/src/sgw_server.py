@@ -383,8 +383,10 @@ class S11Server:
                     pgw_teid = bearer.s5s8_c_teid
             if pgw_teid is not None:
                 from s11 import delete_session_request
+                # Use SGW-allocated sequence to avoid collision with pending creates
+                pgw_seq = allocate_teid()
                 pgw_msg = delete_session_request(
-                    imsi, seq, teid=pgw_teid,
+                    imsi, pgw_seq, teid=pgw_teid,
                     bearer_ies=[imsi_ie(imsi),
                                 bearer_context_ie([cause_ie(16)])])
                 self.forward_sock.sendto(pgw_msg.encode(),
@@ -394,9 +396,12 @@ class S11Server:
         except Exception as exc:
             logger.warning("SGW: failed to forward Delete Session to PGW-C "
                            "for IMSI %s: %s", imsi, exc)
-        # Clean up local bearer state
+        # Clean up local bearer state (all three dicts)
         with bearers_lock:
-            bearers.pop(imsi, None)
+            bearer = bearers.pop(imsi, None)
+            if bearer is not None:
+                self._by_enb_teid.pop(bearer.enb_teid, None)
+                self._by_pgw_teid.pop(bearer.pgw_s5s8_u_teid, None)
         response = Gtpv2cMessage(
             header=Gtpv2cHeader(
                 version=2, msg_type=MSG_DELETE_SESSION_RESPONSE,
@@ -697,6 +702,13 @@ def _handle_pgw_create_session_response(
         message: Gtpv2cMessage, addr: Tuple[str, int]) -> None:
     """Handle Create Session Response from PGW-C (S5/S8-C)."""
     seq = message.header.sequence
+    msg_type = message.header.msg_type
+    # Dispatch by message type: Delete Session Response is logged as unknown
+    # and must not consume a pending Create Session entry.
+    if msg_type != MSG_CREATE_SESSION_RESPONSE:
+        logger.warning("SGW: S5-C response type=%d for seq=%d (not Create Session)",
+                      msg_type, seq)
+        return
     with pending_lock:
         pending = pending_sessions.pop(seq, None)
     if pending is None:
