@@ -484,7 +484,6 @@ class GyClient:
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._thread: Optional[threading.Thread] = None
         self._ocs: Optional[_OCSClient] = None
-        self._ocs_session_id: Optional[str] = None
         self.connected = False
 
     def start(self) -> None:
