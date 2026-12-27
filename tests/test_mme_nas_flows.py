@@ -30,6 +30,9 @@ ENC, INT = mme.derive_nas_keys(KASME)
 XRES = bytes.fromhex("bb4f907b835759e4")
 
 IMSI_ATTACH = bytes.fromhex("074171" "080910100000001029" "02e0e0")
+# Attach Request carrying an ESM message container with PTI=5 (PDN Connectivity
+# Request 0xD0). Used to verify PTI echo in Attach Reject.
+IMSI_ATTACH_PTI5 = IMSI_ATTACH + bytes([0x71, 0x00, 0x03, 0x02, 0x05, 0xD0])
 # Captured from srsUE: integrity-protected, M-TMSI 1.
 VM_GUTI_ATTACH = bytes.fromhex(
     "17951e500c030741010bf600f1100001010000000302f07000050201d011d191e0")
@@ -163,7 +166,7 @@ class Flows(unittest.TestCase):
     def test_attach_reject_on_non_accepted_create_session(self):
         # S11 Create Session returns a non-accepted cause (84 = no resources).
         self.s11.create_session_cause = 84
-        self.initial(1, IMSI_ATTACH)
+        self.initial(1, IMSI_ATTACH_PTI5)
         self.wait(lambda: IMSI in mme.attach_states
                   and mme.attach_states[IMSI].auth_sent, "Authentication Request")
         state = mme.attach_states[IMSI]
@@ -180,18 +183,19 @@ class Flows(unittest.TestCase):
         count = 1  # SMC used downlink count 0, reject uses 1
         plain = nea2_decrypt(ENC, count=count, bearer=0, direction=1,
                              data=rej[6:])
-        # Inner: Attach Reject (0x44) + EMM cause (0x13) + ESM container.
+        # Inner: Attach Reject (0x44) + EMM cause (0x13) + IEI 0x78 + ESM container.
         self.assertEqual(plain[0], 0x07)  # PD=0x07, sec_hdr=0x00
-        self.assertEqual(plain[1], mme.ATTACH_REJECT)
+        self.assertEqual(plain[1], 0x44)  # ATTACH_REJECT
         self.assertEqual(plain[2], 0x13)  # EMM cause 19 (ESM failure)
-        # ESM message container: 2-byte length + contents.
-        esm_len = struct.unpack("!H", plain[3:5])[0]
-        esm = plain[5:5 + esm_len]
-        # PDN Connectivity Reject: EBI+PD(0x02), PTI, type 0x83, cause 26.
+        self.assertEqual(plain[3], 0x78)  # ESM message container IEI
+        esm_len = struct.unpack("!H", plain[4:6])[0]
+        self.assertEqual(esm_len, 4)
+        esm = plain[6:6 + esm_len]
+        # PDN Connectivity Reject: EBI+PD(0x02), PTI=5, type 0xD1, cause 26.
         self.assertEqual(esm[0], 0x02)  # EBI=0, PD=ESM(0x02)
-        self.assertEqual(esm[1], state.pti)  # PTI echoed from Attach Request
-        self.assertEqual(esm[2], 0x83)  # PDN Connectivity Reject
-        self.assertEqual(esm[3], 26)  # ESM cause 26 (insufficient resources)
+        self.assertEqual(esm[1], 5)      # PTI echoed from Attach Request
+        self.assertEqual(esm[2], 0xD1)  # PDN Connectivity Reject
+        self.assertEqual(esm[3], 26)     # ESM cause 26 (insufficient resources)
         # Attach state removed and UE context released.
         self.wait(lambda: IMSI not in mme.attach_states, "attach state removed")
         self.assertTrue(any(m.procedure == s1ap.PROC_UE_CONTEXT_RELEASE
