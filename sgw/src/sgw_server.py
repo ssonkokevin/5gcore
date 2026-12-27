@@ -133,6 +133,7 @@ class PendingCreateSession:
     imsi: str
     mme_addr: Tuple[str, int]
     mme_teid: int
+    s5s8_c_teid: int      # SGW's S5/S8-C TEID for this pending create
     created_at: float = field(default_factory=time.monotonic)
 
 
@@ -294,7 +295,8 @@ class S11Server:
         # so PGW's echo response can be matched back.
         pending = PendingCreateSession(
             mme_seq=seq, pgw_seq=pgw_seq, imsi=imsi,
-            mme_addr=addr, mme_teid=message.header.teid or 0)
+            mme_addr=addr, mme_teid=message.header.teid or 0,
+            s5s8_c_teid=sgw_s5s8_c_teid)
         with pending_lock:
             pending_sessions[pgw_seq] = pending
 
@@ -402,6 +404,15 @@ class S11Server:
                 bearer = bearers.get(imsi)
                 if bearer is not None:
                     pgw_teid = bearer.s5s8_c_teid
+            if pgw_teid is None:
+                # No bearer yet: check for a pending Create Session for this
+                # IMSI and clean it up (the SGW allocated s5s8_c_teid).
+                for pgw_seq, pending in list(pending_sessions.items()):
+                    if pending.imsi == imsi:
+                        pgw_teid = pending.s5s8_c_teid
+                        logger.info("SGW: Delete Session for pending create "
+                                    "IMSI %s (pgw_seq=%d)", imsi, pgw_seq)
+                        break
             if pgw_teid is not None:
                 from s11 import delete_session_request
                 # Use SGW-allocated sequence to avoid collision with pending creates
@@ -414,6 +425,11 @@ class S11Server:
                                          (PGW_C_HOST, PGW_C_PORT))
                 logger.info("SGW: forwarded Delete Session Request to PGW-C "
                             "for IMSI %s", imsi)
+                # Remove any matching pending create
+                with pending_lock:
+                    for pending_seq, pending in list(pending_sessions.items()):
+                        if pending.imsi == imsi:
+                            pending_sessions.pop(pending_seq, None)
         except Exception as exc:
             logger.warning("SGW: failed to forward Delete Session to PGW-C "
                            "for IMSI %s: %s", imsi, exc)

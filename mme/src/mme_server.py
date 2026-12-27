@@ -787,9 +787,11 @@ def _attach_steps(imsi: str) -> None:
                          "sending Delete Session", imsi)
             # Send Delete Session to clean up any session the PGW may have created
             try:
-                s11_client.send_delete_session(imsi, state.s11_teid or 0)
-            except Exception:
-                pass
+                s11_client.send_delete_session(
+                    imsi, state.s11_teid or 0, bearer_ies=[])
+            except Exception as exc:
+                logger.warning("attach flow: Delete Session after Create "
+                               "timeout for IMSI %s failed: %s", imsi, exc)
             _reject_attach(state, imsi)
             return
         cause_ie_val = find_ie(response, IE_CAUSE)

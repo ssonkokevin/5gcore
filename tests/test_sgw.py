@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT / "mme" / "src"))
 from sgw_server import (  # noqa: E402
     BearerContext, allocate_teid,
     GtuForwarder, bearers, bearers_lock, S11Server, PGW_C_HOST, PGW_C_PORT,
+    PendingCreateSession, pending_sessions, pending_lock,
 )
 from s11 import (  # noqa: E402
     Gtpv2cMessage, Gtpv2cHeader, MSG_DELETE_SESSION_REQUEST,
@@ -167,6 +168,56 @@ class DeleteSessionForwarding(unittest.TestCase):
 
         self.assertEqual(len(self.sent), 0,
                          "No forward when no bearer exists for the IMSI")
+
+
+class PendingCreateDeleteSessionTest(unittest.TestCase):
+    """Fix 3: Delete Session for a pending Create Session (no bearer yet)
+    must still reach the PGW to clean up the pending session."""
+
+    def setUp(self):
+        self.sent = []
+        mock_sock = MagicMock()
+        mock_sock.sendto.side_effect = lambda data, addr: self.sent.append(
+            (data, addr))
+        self.server = S11Server("127.0.0.1", 0, 0x2000,
+                               forward_sock=mock_sock)
+        self.addCleanup(self.server.sock.close)
+
+    def test_delete_session_for_pending_create_reaches_pgw(self):
+        from sgw_server import pending_sessions, PendingCreateSession, pending_lock
+        imsi = "001010000000193"
+        pgw_seq = 55
+        pending = PendingCreateSession(
+            mme_seq=1, pgw_seq=pgw_seq, imsi=imsi,
+            mme_addr=("127.0.0.1", 2123), mme_teid=0x4000,
+            s5s8_c_teid=0x5000,
+        )
+        with pending_lock:
+            pending_sessions[pgw_seq] = pending
+        self.addCleanup(lambda: pending_sessions.pop(pgw_seq, None))
+
+        msg = Gtpv2cMessage(
+            header=Gtpv2cHeader(
+                version=2, msg_type=MSG_DELETE_SESSION_REQUEST,
+                msg_len=0, teid=0x4000, sequence=9,
+                has_teid=True, has_sequence=True,
+            ),
+            ies=[imsi_ie(imsi)],
+        )
+        self.server._handle_delete_session(msg, ("127.0.0.1", 2123), 9)
+
+        # Should forward to PGW-C using the pending create's s5s8_c_teid
+        self.assertEqual(len(self.sent), 1,
+                         "Delete Session for pending create must reach PGW")
+        data, addr = self.sent[0]
+        self.assertEqual(addr, (PGW_C_HOST, PGW_C_PORT))
+        forwarded = decode_message(data)
+        self.assertEqual(forwarded.header.msg_type, MSG_DELETE_SESSION_REQUEST)
+        self.assertEqual(forwarded.header.teid, 0x5000,
+                         "Must use pending create's s5s8_c_teid")
+        # Pending create must be removed
+        with pending_lock:
+            self.assertNotIn(pgw_seq, pending_sessions)
 
 
 class ModifyBearerFlushTest(unittest.TestCase):
