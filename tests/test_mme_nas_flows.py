@@ -275,6 +275,11 @@ class Flows(unittest.TestCase):
         self.wait(lambda: self.s11.calls.count("modify") == 2, "Modify Bearer")
         self.assertEqual(state.enb_ue_id, 7)
 
+    def test_unknown_service_request_is_rejected(self):
+        self.initial(7, bytes([0xC7, 0, 1, 2]), s_tmsi=(b"\x01", b"\0\0\0\x63"))
+        self.assertEqual(self.downlink()[-1], bytes([0x07, 0x4E, 0x09]))
+        self.assertEqual(self.released()[-1][1], 7)
+
     def test_extract_pti_position_based(self):
         # Capability bytes contain 02 09 d0 (false PTI=9 pattern) inside UE
         # network capability; real ESM container has PTI=5. Must return 5.

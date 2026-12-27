@@ -56,7 +56,7 @@ cleanup() {
   pkill -9 -f srsenb 2>/dev/null || true
   # Clean up policy routing rules (source-based DNS routing)
   local ueip
-  ueip=$(ip -4 -o addr show "${TUN:-tun_srsue}" 2>/dev/null | awk '{print $4}' | cut -d/ -f1)
+  ueip=$(ip -4 -o addr show "${TUN:-tun_srsue}" 2>/dev/null | awk '{print $4}' | cut -d/ -f1) || true
   if [[ -n "$ueip" ]]; then
     ip rule del from "$ueip" table 100 2>/dev/null || true
     ip route flush table 100 2>/dev/null || true
