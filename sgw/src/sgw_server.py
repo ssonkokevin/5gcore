@@ -118,6 +118,9 @@ class BearerContext:
     qci: int = 9
     idle: bool = False
     created_at: float = field(default_factory=time.monotonic)
+    dl_buffer: list = field(default_factory=list)  # buffered DL packets when enb_dl_teid==0 or idle
+    dl_buffer_drops: int = 0
+    dl_ddn_sent: bool = False  # track whether DDN already sent for current idle period
 
 
 @dataclass
@@ -315,20 +318,25 @@ class S11Server:
                 inner = decode_gtpc_ies(bearer_ie.data)
                 fteid = next((ie for ie in inner if ie.type == IE_F_TEID), None)
                 if fteid is not None and len(fteid.data) >= 9:
-                    bearer.enb_dl_teid = struct.unpack("!I", fteid.data[1:5])[0]
+                    new_teid = struct.unpack("!I", fteid.data[1:5])[0]
+                    bearer.enb_dl_teid = new_teid
                     bearer.enb_ip = f"{fteid.data[5]}.{fteid.data[6]}.{fteid.data[7]}.{fteid.data[8]}"
                     bearer.enb_port = SGW_S1U_PORT
                     logger.info("SGW: updated bearer for IMSI %s: eNB DL TEID=%d, IP=%s",
                                 imsi, bearer.enb_dl_teid, bearer.enb_ip)
+                    # Flush buffered DL packets now that we have the eNB TEID
+                    self._flush_dl_buffer(bearer)
                 # Check for cause=16 (Normal release) → mark bearer idle
                 cause = next((ie for ie in inner if ie.type == IE_CAUSE), None)
                 if cause is not None and len(cause.data) >= 1 and cause.data[0] == 16:
                     bearer.idle = True
+                    bearer.dl_ddn_sent = False
                     logger.info("SGW: bearer %s marked idle (Release Access Bearers)", imsi)
                 else:
                     # A bearer context update with a new TEID means the UE
                     # re-connected (Service Request); clear idle so DL flows again.
                     bearer.idle = False
+                    bearer.dl_ddn_sent = False
         response = Gtpv2cMessage(
             header=Gtpv2cHeader(
                 version=2, msg_type=MSG_MODIFY_BEARER_RESPONSE,
@@ -626,25 +634,48 @@ class GtuForwarder:
         if bearer is None:
             self.stats["unknown_teid"] += 1
             return
-        if bearer.idle:
-            # Send Downlink Data Notification to MME instead of forwarding
-            logger.info("SGW: DL data for idle UE %s, sending DDN", bearer.imsi)
-            try:
-                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                msg = Gtpv2cMessage(
-                    header=Gtpv2cHeader(
-                        version=2, msg_type=MSG_DOWNLINK_DATA_NOTIFICATION,
-                        msg_len=0, teid=bearer.s11_teid, sequence=0,
-                        has_teid=True, has_sequence=True,
-                    ),
-                    ies=[imsi_ie(bearer.imsi)],
-                )
-                sock.sendto(msg.encode(), (MME_HOST, MME_S11_PORT))
-                sock.close()
-            except Exception as exc:
-                logger.warning("SGW: DDN send failed for %s: %s", bearer.imsi, exc)
+        now = time.monotonic()
+        # Expire old buffered packets
+        bearer.dl_buffer = [(p, t) for p, t in bearer.dl_buffer if now - t < 10.0]
+        # If enb_dl_teid == 0 or bearer is idle, buffer the packet
+        if bearer.enb_dl_teid == 0 or bearer.idle:
+            if bearer.idle and not bearer.dl_ddn_sent:
+                # Send one DDN per idle period
+                logger.info("SGW: DL data for idle UE %s, sending DDN", bearer.imsi)
+                try:
+                    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                    msg = Gtpv2cMessage(
+                        header=Gtpv2cHeader(
+                            version=2, msg_type=MSG_DOWNLINK_DATA_NOTIFICATION,
+                            msg_len=0, teid=bearer.s11_teid, sequence=0,
+                            has_teid=True, has_sequence=True,
+                        ),
+                        ies=[imsi_ie(bearer.imsi)],
+                    )
+                    sock.sendto(msg.encode(), (MME_HOST, MME_S11_PORT))
+                    sock.close()
+                except Exception as exc:
+                    logger.warning("SGW: DDN send failed for %s: %s", bearer.imsi, exc)
+                bearer.dl_ddn_sent = True
+            # Buffer the packet (max 32, drop oldest)
+            if len(bearer.dl_buffer) >= 32:
+                bearer.dl_buffer.pop(0)
+                bearer.dl_buffer_drops += 1
+            bearer.dl_buffer.append((packet, now))
+            self.stats["downlink_buffered"] = self.stats.get("downlink_buffered", 0) + 1
             return
-        # Re-encapsulate with the eNB downlink GTP-U TEID (from Modify Bearer)
+        # Flush buffered packets first (in order, no overtaking)
+        with self._forward_lock:
+            to_flush = list(bearer.dl_buffer)
+            bearer.dl_buffer.clear()
+        for pkt, _ in to_flush:
+            inner = pkt[8:]
+            gtpu_header = struct.pack("!BBH", 0x30, 255, len(inner))
+            gtpu_header += struct.pack("!I", bearer.enb_dl_teid)
+            self.s1u_sock.sendto(gtpu_header + inner, (bearer.enb_ip, bearer.enb_port or SGW_S1U_PORT))
+            self.stats["downlink_packets"] += 1
+            self.stats["downlink_bytes"] += len(inner)
+        # Now forward the current packet
         inner = packet[8:]
         gtpu_header = struct.pack("!BBH", 0x30, 255, len(inner))
         gtpu_header += struct.pack("!I", bearer.enb_dl_teid)
