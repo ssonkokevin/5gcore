@@ -121,6 +121,8 @@ class BearerContext:
     dl_buffer: list = field(default_factory=list)  # buffered DL packets when enb_dl_teid==0 or idle
     dl_buffer_drops: int = 0
     dl_ddn_sent: bool = False  # track whether DDN already sent for current idle period
+    dl_last_activity: float = field(default_factory=time.monotonic)
+    dl_buffer_lock: threading.Lock = field(default_factory=threading.Lock)
 
 
 @dataclass
@@ -372,7 +374,11 @@ class S11Server:
             bearer = bearers.get(imsi)
         if bearer is not None:
             bearer.idle = True
-            logger.info("SGW: bearer %s marked idle via Release Access Bearers", imsi)
+            bearer.enb_dl_teid = 0
+            bearer.dl_ddn_sent = False
+            bearer.dl_last_activity = time.monotonic()
+            logger.info("SGW: bearer %s cleared on Release Access Bearers "
+                        "(enb_dl_teid=0, dl_ddn_sent reset)", imsi)
         response = Gtpv2cMessage(
             header=Gtpv2cHeader(
                 version=2, msg_type=MSG_RELEASE_ACCESS_BEARERS_RESPONSE,
@@ -649,7 +655,10 @@ class GtuForwarder:
     def _flush_dl_buffer(self, bearer: BearerContext) -> None:
         """Flush buffered DL packets in order after eNB TEID is set.
         Must be called with bearer.idle == False."""
-        with self._forward_lock:
+        now = time.monotonic()
+        with bearer.dl_buffer_lock:
+            # Expire old buffered packets
+            bearer.dl_buffer = [(p, t) for p, t in bearer.dl_buffer if now - t < 10.0]
             to_flush = list(bearer.dl_buffer)
             bearer.dl_buffer.clear()
         for pkt, _ in to_flush:
@@ -673,12 +682,15 @@ class GtuForwarder:
             self.stats["unknown_teid"] += 1
             return
         now = time.monotonic()
-        # Expire old buffered packets
-        bearer.dl_buffer = [(p, t) for p, t in bearer.dl_buffer if now - t < 10.0]
+        bearer.dl_last_activity = now
         # If enb_dl_teid == 0 or bearer is idle, buffer the packet
         if bearer.enb_dl_teid == 0 or bearer.idle:
-            if bearer.idle and not bearer.dl_ddn_sent:
-                # Send one DDN per idle period
+            # Retry DDN if no Modify Bearer follows (idle > 5s since last DDN)
+            ddn_retry = 5.0
+            if (bearer.idle and not bearer.dl_ddn_sent
+                    or (bearer.idle and bearer.dl_ddn_sent
+                        and now - bearer.dl_last_activity > ddn_retry)):
+                # Send one DDN per idle period, or retry if no Modify Bearer follows
                 logger.info("SGW: DL data for idle UE %s, sending DDN", bearer.imsi)
                 try:
                     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -695,15 +707,19 @@ class GtuForwarder:
                 except Exception as exc:
                     logger.warning("SGW: DDN send failed for %s: %s", bearer.imsi, exc)
                 bearer.dl_ddn_sent = True
-            # Buffer the packet (max 32, drop oldest)
-            if len(bearer.dl_buffer) >= 32:
-                bearer.dl_buffer.pop(0)
-                bearer.dl_buffer_drops += 1
-            bearer.dl_buffer.append((packet, now))
+            # Buffer the packet (max 32, drop oldest) with dl_buffer_lock
+            with bearer.dl_buffer_lock:
+                # Expire old buffered packets
+                bearer.dl_buffer = [(p, t) for p, t in bearer.dl_buffer
+                                    if now - t < 10.0]
+                if len(bearer.dl_buffer) >= 32:
+                    bearer.dl_buffer.pop(0)
+                    bearer.dl_buffer_drops += 1
+                bearer.dl_buffer.append((packet, now))
             self.stats["downlink_buffered"] = self.stats.get("downlink_buffered", 0) + 1
             return
         # Flush buffered packets first (in order, no overtaking)
-        with self._forward_lock:
+        with bearer.dl_buffer_lock:
             to_flush = list(bearer.dl_buffer)
             bearer.dl_buffer.clear()
         for pkt, _ in to_flush:
