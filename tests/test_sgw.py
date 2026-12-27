@@ -143,14 +143,18 @@ class DeleteSessionForwarding(unittest.TestCase):
         self.assertEqual(addr, (PGW_C_HOST, PGW_C_PORT))
 
         # Decode the forwarded message and verify it carries the bearer's
-        # s5s8_c_teid (0x5000) in the GTP header TEID field.
+        # s5s8_c_teid (0x5000) in the GTP header TEID field, and that the
+        # sequence is SGW-allocated (not the MME's seq).
         forwarded = decode_message(data)
         self.assertEqual(forwarded.header.msg_type,
                          MSG_DELETE_SESSION_REQUEST)
         self.assertEqual(forwarded.header.teid, 0x5000,
                          "Forwarded Delete Session must use the bearer's "
                          "s5s8_c_teid, not pgw_s5s8_c_teid")
-        self.assertEqual(forwarded.header.sequence, 7)
+        # SGW-allocated sequence must differ from the incoming MME seq
+        self.assertNotEqual(forwarded.header.sequence, 7,
+                            "Forwarded Delete Session must use SGW-allocated "
+                            "sequence, not the MME's sequence")
 
     def test_no_forward_when_no_bearer(self):
         imsi = "001010000000192"
