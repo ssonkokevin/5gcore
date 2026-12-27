@@ -112,9 +112,10 @@ class BearerContext:
     pgw_s5s8_u_teid: int   # S5/S8-U TEID to PGW
     pgw_s5s8_u_ip: str     # PGW S5/S8-U IP
     s11_teid: int          # S11 TEID to MME
-    s5s8_c_teid: int       # S5/S8-C TEID to PGW
+    s5s8_c_teid: int       # S5/S8-C TEID to PGW (SGW-allocated)
     pdn_ipv4: str
     apn: str
+    pgw_s5s8_c_teid: int = 0  # PGW's S5/S8-C TEID from Create Session Response
     qci: int = 9
     idle: bool = False
     created_at: float = field(default_factory=time.monotonic)
@@ -403,7 +404,9 @@ class S11Server:
             with bearers_lock:
                 bearer = bearers.get(imsi)
                 if bearer is not None:
-                    pgw_teid = bearer.s5s8_c_teid
+                    # Use the PGW's S5-C TEID from Create Session Response,
+                    # not the SGW-allocated s5s8_c_teid
+                    pgw_teid = bearer.pgw_s5s8_c_teid or bearer.s5s8_c_teid
             if pgw_teid is None:
                 # No bearer yet: check for a pending Create Session for this
                 # IMSI and clean it up (the SGW allocated s5s8_c_teid).
@@ -789,6 +792,10 @@ def _handle_pgw_create_session_response(
     bearer_ie = find_ie(message, IE_BEARER_CONTEXT)
     inner_ies = decode_gtpc_ies(bearer_ie.data) if bearer_ie is not None else []
     pgw_fteid = next((ie for ie in inner_ies if ie.type == IE_F_TEID), None)
+    # Top-level F-TEID = PGW's S5/S8-C TEID (Delete Session endpoint)
+    pgw_top_fteid = find_ie(message, IE_F_TEID)
+    pgw_s5s8_c_teid = (struct.unpack("!I", pgw_top_fteid.data[1:5])[0]
+                       if pgw_top_fteid and len(pgw_top_fteid.data) >= 5 else 0)
     if pgw_fteid is None:
         pgw_fteid = find_ie(message, IE_F_TEID)
     pdn_ie_val = next((ie for ie in inner_ies if ie.type == IE_PDN_ADDRESS), None)
@@ -859,6 +866,7 @@ def _handle_pgw_create_session_response(
         pgw_s5s8_u_ip=pgw_s5s8_u_ip,
         s11_teid=mme_teid,
         s5s8_c_teid=sgw_s5s8_c_teid,
+        pgw_s5s8_c_teid=pgw_s5s8_c_teid,
         pdn_ipv4=pdn_ipv4,
         apn=apn,
     )
