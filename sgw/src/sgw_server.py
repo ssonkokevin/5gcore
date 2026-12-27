@@ -81,6 +81,8 @@ logger = logging.getLogger("sgw")
 HOST = os.getenv("SGW_HOST", "0.0.0.0")
 SGW_S11_PORT = int(os.getenv("SGW_S11_PORT", "2123"))
 SGW_S1U_PORT = int(os.getenv("SGW_S1U_PORT", "2152"))
+SGW_S1U_IP = os.getenv("SGW_S1U_IP", "172.30.0.2")
+SGW_S5S8_U_IP = os.getenv("SGW_S5S8_U_IP", "172.30.0.3")
 SGW_S5S8_C_PORT = int(os.getenv("SGW_S5S8_C_PORT", "2124"))
 SGW_S5S8_U_PORT = int(os.getenv("SGW_S5S8_U_PORT", "2153"))
 SGW_TEID = int(os.getenv("SGW_TEID", "0x2000"), 0)
@@ -744,7 +746,7 @@ def _handle_pgw_create_session_response(
         enb_port=0,
         enb_dl_teid=0,  # set by S11 Modify Bearer (eNB downlink endpoint)
         sgw_s1u_teid=sgw_s1u_teid,
-        sgw_s1u_ip="172.30.0.2",  # SGW S1-U IP
+        sgw_s1u_ip=SGW_S1U_IP,  # SGW S1-U IP
         pgw_s5s8_u_teid=pgw_s5s8_u_teid,
         pgw_s5s8_u_ip=pgw_s5s8_u_ip,
         s11_teid=mme_teid,
@@ -770,7 +772,7 @@ def _handle_pgw_create_session_response(
             bearer_context_ie([
                 # SGW S1-U F-TEID: tells the MME where the eNB sends uplink
                 # user-plane packets (TS 29.274, bearer context).
-                fteid_ie(sgw_s1u_teid, sgw_s1u_ip),
+                fteid_ie(sgw_s1u_teid, SGW_S1U_IP),
             ]),
         ],
     )
@@ -882,13 +884,11 @@ if __name__ == "__main__":
                            forward_sock=s5s8_c_client.sock)
     s11_server.start()
 
-    sgw_s1u_ip = os.getenv("SGW_S1U_IP", "172.30.0.2")
-    sgw_s5s8_u_ip = os.getenv("SGW_S5S8_U_IP", "172.30.0.3")
     gtpu_forwarder = GtuForwarder(
         s1u_port=SGW_S1U_PORT,
         s5s8_u_port=SGW_S5S8_U_PORT,
-        sgw_s1u_ip=sgw_s1u_ip,
-        sgw_s5s8_u_ip=sgw_s5s8_u_ip,
+        sgw_s1u_ip=SGW_S1U_IP,
+        sgw_s5s8_u_ip=SGW_S5S8_U_IP,
     )
     gtpu_forwarder.start()
 
