@@ -1133,16 +1133,32 @@ def _bind_s1_ue(imsi: str, enb_ue_id: int,
 def _extract_pti(attach_pdu: bytes) -> int:
     """Best-effort PTI extraction from the UE's Attach Request ESM container.
 
-    The ESM message container is LV-E (2-byte length + ESM message, no IEI).
-    Inside, the PDN Connectivity Request has EBI+PD (0x02), PTI (full octet),
-    and message type 0xD0. Returns 1 when no PTI can be found.
+    Parses the Attach Request by position (TS 24.301 8.2.4): skip the header,
+    octet 3, and EPS mobile identity (LV), then look for the LV-E ESM message
+    container. Inside, the PDN Connectivity Request has EBI+PD (0x02), PTI
+    (full octet), and message type 0xD0. Returns 1 when no PTI can be found.
     """
-    # Scan for the PDN Connectivity Request pattern inside the ESM container:
-    # [0x02 (EBI+PD), pti (full octet), 0xD0 (PDN Connectivity Request)].
-    for i in range(2, len(attach_pdu)):
-        if (attach_pdu[i - 2] == 0x02
-                and attach_pdu[i] == 0xD0):
-            return attach_pdu[i - 1]
+    if len(attach_pdu) < 4:
+        return 1
+    # Skip header (2 bytes) + octet 3 (1 byte).
+    idx = 3
+    # EPS mobile identity (LV): 1 byte length + identity.
+    if idx >= len(attach_pdu):
+        return 1
+    id_len = attach_pdu[idx]
+    idx += 1 + id_len
+    # Scan the remaining bytes for the ESM message container (LV-E):
+    # 2-byte length followed by ESM message starting with 0x02 (EBI+PD).
+    while idx < len(attach_pdu) - 4:
+        # Try LV-E: 2-byte length + ESM message.
+        esm_len = (attach_pdu[idx] << 8) | attach_pdu[idx + 1]
+        if esm_len >= 3 and idx + 2 + esm_len <= len(attach_pdu):
+            esm = attach_pdu[idx + 2:idx + 2 + esm_len]
+            if (len(esm) >= 3 and esm[0] == 0x02 and esm[2] == 0xD0):
+                return esm[1]
+            idx += 2 + esm_len
+        else:
+            idx += 1
     return 1
 
 
