@@ -198,6 +198,7 @@ class GxClient:
         self._e2e_counter = 0
         self._cc_request_number: Dict[str, int] = {}
         self.connected = False
+        self._stopping = False
 
     def start(self) -> None:
         self._thread = threading.Thread(target=self._run_loop, daemon=True)
@@ -225,7 +226,7 @@ class GxClient:
         self._loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self._loop)
         try:
-            while True:
+            while not self._stopping:
                 try:
                     self._loop.run_until_complete(self._connect())
                 except Exception as exc:
@@ -233,6 +234,8 @@ class GxClient:
                 self.connected = False
                 self._reader = None
                 self._writer = None
+                if self._stopping:
+                    break
                 try:
                     self._loop.run_until_complete(asyncio.sleep(2))
                 except Exception:
@@ -255,19 +258,27 @@ class GxClient:
         await self._writer.drain()
 
     async def _read_loop(self) -> None:
-        while self.connected:
-            raw = await _read_diameter_message(self._reader)
-            if raw is None:
-                break
-            try:
-                msg = d.decode_message(raw)
-            except Exception as exc:
-                logger.warning("Gx: malformed message: %s", exc)
-                break
-            e2e = msg.end_to_end
-            fut = self._pending.pop(e2e, None)
-            if fut is not None and not fut.done():
-                fut.set_result(msg)
+        try:
+            while self.connected:
+                raw = await _read_diameter_message(self._reader)
+                if raw is None:
+                    break
+                try:
+                    msg = d.decode_message(raw)
+                except Exception as exc:
+                    logger.warning("Gx: malformed message: %s", exc)
+                    break
+                e2e = msg.end_to_end
+                fut = self._pending.pop(e2e, None)
+                if fut is not None and not fut.done():
+                    fut.set_result(msg)
+        finally:
+            self.connected = False
+            # Fail pending requests
+            for e2e, fut in list(self._pending.items()):
+                if not fut.done():
+                    fut.set_exception(ConnectionError("Gx connection lost"))
+            self._pending.clear()
 
     def _next_e2e(self) -> int:
         self._e2e_counter = (self._e2e_counter + 1) & 0xFFFFFFFF
@@ -433,6 +444,7 @@ class GxClient:
         }
 
     def stop(self) -> None:
+        self._stopping = True
         if self._loop and self._writer:
             self._writer.close()
 
