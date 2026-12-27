@@ -133,7 +133,7 @@ OCS_HOST = os.getenv("OCS_HOST", "s3c-ocs")
 OCS_PORT = int(os.getenv("OCS_PORT", "3869"))
 PGW_GY_ORIGIN_HOST = os.getenv("PGW_GY_ORIGIN_HOST", "pgw.core.local")
 PGW_GY_ORIGIN_REALM = os.getenv("PGW_GY_ORIGIN_REALM", "core.local")
-GY_REQUEST_TIMEOUT = float(os.getenv("GY_REQUEST_TIMEOUT", "5.0"))
+GY_REQUEST_TIMEOUT = float(os.getenv("GY_REQUEST_TIMEOUT", "1.5"))
 
 # ---------------------------------------------------------------------------
 # Gx client Diameter encoding helpers (self-contained, RFC 6733)
