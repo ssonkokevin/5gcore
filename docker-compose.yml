@@ -1247,7 +1247,8 @@ services:
       start_period: 15s
     command: ["python", "/app/src/mme_server.py"]
     networks:
-      - core-net
+      core-net:
+        ipv4_address: "${MME_CORE_IP:-172.30.100.36}"
 
   # Serving Gateway (SGW). S11 (GTPv2-C) from MME-C, S5/S8-C to PGW-C,
   # S1-U (GTP-U) from eNB, S5/S8-U (GTP-U) to PGW-U.

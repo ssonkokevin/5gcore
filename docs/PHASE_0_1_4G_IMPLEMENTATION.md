@@ -44,7 +44,7 @@ OpenAirInterface, commercial eNB).
 
 - `core-net`: shared bridge; SGW and PGW containers attach.
 - `s3c-pgw` uses `network_mode: "container:s3c-sgw"` — PGW shares SGW's network namespace, so `127.0.0.1:2152` inside SGW is reachable by PGW on the same localhost. SGW has `sysctls: net.ipv4.ip_forward=1` so it can route UL GTP-U between S1-U (eNB→SGW) and S5/S8-U (SGW→PGW).
-- `s3c-mme` publishes SCTP 36412; srsenb on the VM reaches MME at `127.0.0.1:36412` (compose publishes to host, srsenb runs on the VM host, so `127.0.0.1` = the VM itself).
+- `s3c-mme` has fixed core-net IP `${MME_CORE_IP:-172.30.100.36}`; srsenb on the VM reaches MME at `172.30.100.36:36412` (direct core-net SCTP, not docker-proxy). Real eNBs must not reach the MME through docker-proxy.
 
 ### PLMN & subscriber (lab, NOT real credentials)
 
@@ -89,7 +89,7 @@ Key fields and why each matters for attach:
 
 - `[enb] enb_id = 0x19B` — eNB Cell Identity, must match what MME expects in S1AP.
 - `mcc = 001`, `mnc = 01` — PLMN broadcast in SIB1; UE only camps if PLMN matches its USIM home PLMN.
-- `mme_addr = 127.0.0.1` — S1-MME SCTP peer (published from `s3c-mme` on host 36412).
+- `mme_addr = 172.30.100.36` — S1-MME SCTP peer (fixed core-net IP, `MME_CORE_IP` env).
 - `gtp_bind_addr = 172.30.0.1` — **critical fix**. Originally srsenb bound S1-U to `0.0.0.0`/bridge, causing srsenb to receive its own UL GTP-U (destined for SGW at `172.30.0.2:2152`) and drop replies → ping 0-reply. Bound to bridge gateway `172.30.0.1` so UL goes to SGW and DL comes back correctly.
 - `s1c_bind_addr = 0.0.0.0`, `s1c_bind_port = 0` — ephemeral S1-C local port.
 - `n_prb = 25` — 5 MHz DL/UL.
@@ -307,7 +307,7 @@ Roles: S5/S8-C (SGW→PGW Create/Modify/Delete Session), S5/S8-U GTP-U to SGW, G
 Before attaching a new RAN, verify each item:
 
 1. **PLMN match**: eNB broadcasts MCC/MNC matching the HSS/UDM subscriber (`001/010` lab). Mismatch → UE camps on no cell.
-2. **S1-C reachability**: eNB SCTP-associates to MME `MME_S1_PORT=36412` (published host port). Check `s3c-mme` is listening and firewall allows.
+2. **S1-C reachability**: eNB SCTP-associates to MME at `${MME_CORE_IP:-172.30.100.36}:36412` (direct core-net SCTP, not docker-proxy). Check `s3c-mme` is listening and firewall allows.
 3. **S1-U non-overlap**: eNB S1-U bind address/port must not equal SGW S1-U (`172.30.0.2:2152` lab). Overlap → eNB eats its own UL → zero/one-way data. Fix: bind eNB S1-U to its own interface (srsenb `gtp_bind_addr` pattern).
 4. **TAI/TAC**: cell broadcast TAC matches MME `PLMN_SUPPORT_0_TAC=1`. MME rejects unknown TAI in Attach Request.
 5. **NAS security**: RAN derives K_eNB = `kdf(KASME, 0x11, 4B)`, count 0; ciphering/integrity = 128-EEA1/EIA2 (or null only behind lab flag). Mismatch → SMC/Attach Complete fails.
