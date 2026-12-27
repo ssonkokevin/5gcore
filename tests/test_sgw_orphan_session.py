@@ -7,7 +7,9 @@ then verifies a new attach works.
 
 TS 29.274 7.6: after the last retry the failure must be reported to the
 upper layer; the MME sends Delete Session to clean up any session the PGW
-may have created.
+may have created. A late accepted Create Session Response must not
+resurrect the session (TS 29.274 7.6: duplicate responses create nothing
+new).
 """
 
 import os
@@ -24,7 +26,8 @@ import sgw_server as sgw  # noqa: E402
 import pgw_server as pgw  # noqa: E402
 from s11 import (  # noqa: E402
     create_session_request, decode_message,
-    MSG_CREATE_SESSION_REQUEST, MSG_DELETE_SESSION_REQUEST,
+    MSG_CREATE_SESSION_REQUEST, MSG_CREATE_SESSION_RESPONSE,
+    MSG_DELETE_SESSION_REQUEST,
     imsi_ie, Gtpv2cMessage, Gtpv2cHeader,
 )
 
@@ -166,12 +169,38 @@ class OrphanSessionTest(unittest.TestCase):
         self.assertNotIn(pgw_ip, pgw.bearers_by_ip,
                          "PGW must have freed the IP after timeout cleanup")
 
-        # 8. A new attach for the same IMSI must work normally.
+        # 8. Deliver the queued (late) Create Session Response now that the
+        #    session has been cleaned up. It must not resurrect any bearer
+        #    or pending entry at either node.
+        csr_responses = [
+            (msg, addr) for (msg, addr) in self.queued_pgw_responses
+            if msg.header.msg_type == MSG_CREATE_SESSION_RESPONSE]
+        self.assertEqual(len(csr_responses), 1,
+                         "exactly one queued Create Session Response expected")
+        # Restore real PGW _send so the late response reaches the SGW.
+        self.pgw_server._send = self.real_pgw_send
+        late_msg, late_addr = csr_responses[0]
+        self.pgw_server._send(late_msg, late_addr)
+        time.sleep(0.5)
+
+        # 9. Assert no bearer or pending entry reappears after the late
+        #    response (SGW's pending was already removed by Delete Session;
+        #  PGW's bearer was already removed by Delete Session).
+        self.assertNotIn(IMSI, sgw.bearers,
+                         "SGW must not recreate bearer on late Create Session "
+                         "Response")
+        self.assertFalse(
+            any(p.imsi == IMSI for p in sgw.pending_sessions.values()),
+            "SGW must not recreate pending entry on late Create Session "
+            "Response")
+        self.assertNotIn(IMSI, pgw.bearers,
+                         "PGW must not recreate bearer on late Create Session "
+                         "Response")
+
+        # 10. A new attach for the same IMSI must work normally.
         req2 = create_session_request(
             imsi=IMSI, apn="internet", rat_type=6, sequence=3,
             pdn_ip="0.0.0.0")
-        # Restore real PGW _send so the Create Session Response reaches SGW.
-        self.pgw_server._send = self.real_pgw_send
         try:
             self._send_mme(req2)
             self._wait_predicate(
