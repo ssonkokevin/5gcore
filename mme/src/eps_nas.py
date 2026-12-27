@@ -458,14 +458,15 @@ def attach_reject(emm_cause: int = 0x13,
                   esm_container: Optional[bytes] = None) -> bytes:
     """Encode Attach Reject (TS 24.301 8.2.4). Default EMM cause 19 (ESM failure).
 
-    If esm_container is provided, it is appended as a length-prefixed ESM
-    message container (srsRAN packed: 2-byte length + contents).
+    If esm_container is provided, it is appended as an optional ESM message
+    container IE (IEI 0x78, 2-byte length + contents).
     """
     parts = bytearray()
     parts.append(PROTOCOL_DISCRIMINATOR_EMM | (SECURITY_HEADER_PLAIN << 4))
     parts.append(ATTACH_REJECT)
     parts.append(emm_cause)
     if esm_container is not None:
+        parts.append(0x78)  # ESM message container IEI
         parts.extend(len(esm_container).to_bytes(2, "big"))
         parts.extend(esm_container)
     return bytes(parts)
@@ -474,7 +475,8 @@ def attach_reject(emm_cause: int = 0x13,
 def pdn_connectivity_reject(pti: int = 1, esm_cause: int = 26) -> bytes:
     """PDN Connectivity Reject ESM message (TS 24.301 8.3.2).
 
-    Returns ESM message container bytes: EBI+PD(0x02), PTI, message type 0x83,
-    ESM cause. ESM cause 26 = "insufficient resources".
+    Returns ESM message container bytes: EBI+PD(0x02), PTI (full octet),
+    message type 0xD1 (PDN Connectivity Reject), ESM cause.
+    ESM cause 26 = "insufficient resources".
     """
-    return bytes([0x02, pti & 0x0F, 0x83, esm_cause & 0xFF])
+    return bytes([0x02, pti, 0xD1, esm_cause & 0xFF])
