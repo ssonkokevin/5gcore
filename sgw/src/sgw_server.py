@@ -400,8 +400,11 @@ class S11Server:
         with bearers_lock:
             bearer = bearers.pop(imsi, None)
             if bearer is not None:
-                self._by_enb_teid.pop(bearer.enb_teid, None)
-                self._by_pgw_teid.pop(bearer.pgw_s5s8_u_teid, None)
+                # Remove from GtuForwarder index dicts (SGW-level TEIDs)
+                fwd = globals().get("gtpu_forwarder")
+                if fwd is not None:
+                    fwd._by_enb_teid.pop(bearer.enb_teid, None)
+                    fwd._by_pgw_teid.pop(bearer.pgw_s5s8_u_teid, None)
         response = Gtpv2cMessage(
             header=Gtpv2cHeader(
                 version=2, msg_type=MSG_DELETE_SESSION_RESPONSE,
