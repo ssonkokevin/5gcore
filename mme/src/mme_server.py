@@ -637,6 +637,19 @@ def _run_attach_flow(imsi: str) -> None:
                 attach_states[imsi] = state.previous
 
 
+def _reject_attach(state: AttachState, imsi: str) -> None:
+    """Send a protected Attach Reject with PDN Connectivity Reject ESM container,
+    then release the UE context and delete attach state. Used for all Create
+    Session failure paths."""
+    rej_esm = pdn_connectivity_reject(pti=state.pti, esm_cause=26)
+    rej = attach_reject(0x13, esm_container=rej_esm)
+    _send_downlink_nas(state, protect_downlink(
+        rej, state.ks_nas_int, state.ks_nas_enc,
+        count=state.dl_nas_count + 1))
+    state.dl_nas_count += 1
+    _detach_ue(state.imsi)
+
+
 def _attach_steps(imsi: str) -> None:
     """Execute the full attach procedure in a worker thread.
 
@@ -773,18 +786,7 @@ def _attach_steps(imsi: str) -> None:
         if cause_val != 16:  # Request accepted
             logger.error("attach flow: S11 Create Session Response cause=%d for IMSI %s",
                           cause_val, imsi)
-            # Reject the attach on any non-accepted cause. Send Attach Reject
-            # integrity protected and ciphered, carrying a PDN Connectivity
-            # Reject ESM message container echoing the UE's PTI (cause 26 =
-            # insufficient resources). Then release the UE context and S1
-            # connection, and delete attach state.
-            rej_esm = pdn_connectivity_reject(pti=state.pti, esm_cause=26)
-            rej = attach_reject(0x13, esm_container=rej_esm)
-            _send_downlink_nas(state, protect_downlink(
-                rej, state.ks_nas_int, state.ks_nas_enc,
-                count=state.dl_nas_count + 1))
-            state.dl_nas_count += 1
-            _detach_ue(state.imsi)
+            _reject_attach(state, imsi)
             return
         # Extract SGW-C F-TEID from response
         sgw_fteid = find_ie(response, IE_F_TEID)
@@ -812,9 +814,8 @@ def _attach_steps(imsi: str) -> None:
         elif pdn_ip == "0.0.0.0":
             # Dynamic attach and the PGW returned no address: fail.
             logger.error("attach flow: no PDN address from PGW for dynamic attach "
-                         "IMSI %s; rejecting", imsi)
-            _send_downlink_nas(state, attach_reject(0x13))
-            _delete_session(state)
+                          "IMSI %s; rejecting", imsi)
+            _reject_attach(state, imsi)
             return
         # static: keep the static IP (already set on state.pdn_ipv4)
         logger.info("attach flow: S11 Create Session Response for IMSI %s, "
@@ -839,8 +840,7 @@ def _attach_steps(imsi: str) -> None:
                     ue.s_tmsi = (bytes([s1_server.mme_code]), state.s_tmsi)
         if not state.pdn_ipv4:
             logger.error("attach flow: no PDN address for IMSI %s; rejecting", imsi)
-            _send_downlink_nas(state, attach_reject(0x13))
-            _delete_session(state)
+            _reject_attach(state, imsi)
             return
         accept_msg = attach_accept(
             tai=tai,
@@ -1133,13 +1133,24 @@ def _bind_s1_ue(imsi: str, enb_ue_id: int,
 def _extract_pti(attach_pdu: bytes) -> int:
     """Best-effort PTI extraction from the UE's Attach Request ESM container.
 
-    Scans for the PDN Connectivity Request ESM message type (0x81) preceded by
-    the EBI+PD octet (0x02) and a PTI byte: [0x02, pti, 0x81]. Returns 1 when
-    no PTI can be found.
+    Looks for the ESM message container IE (IEI 0x71) in the Attach Request,
+    then parses the PDN Connectivity Request (0xD0) inside it to extract the
+    PTI (full octet). Returns 1 when no PTI can be found.
     """
-    for i in range(len(attach_pdu) - 2):
-        if attach_pdu[i] == 0x02 and attach_pdu[i + 2] == 0x81:
-            return attach_pdu[i + 1] & 0x0F
+    # Scan for ESM message container IEI 0x71 followed by 2-byte length.
+    i = 0
+    while i < len(attach_pdu) - 3:
+        if attach_pdu[i] == 0x71:
+            esm_len = (attach_pdu[i + 1] << 8) | attach_pdu[i + 2]
+            if i + 3 + esm_len <= len(attach_pdu):
+                esm = attach_pdu[i + 3:i + 3 + esm_len]
+                # ESM message: EBI+PD (0x02), PTI (full octet), type (0xD0)
+                if (len(esm) >= 3 and esm[0] == 0x02
+                        and esm[2] == 0xD0):
+                    return esm[1]
+            i += 1
+        else:
+            i += 1
     return 1
 
 
