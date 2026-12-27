@@ -138,6 +138,16 @@ AVPs: 258(Auth-App-Id), 264(Origin-Host), 296(Origin-Realm), 263(Session-Id), 41
 2. **MSCC and nested AVPs carry vendor 10415 and V flag**: CCA-I AVP 456 (MSCC) has flags `0xc0` (vendor + mandatory). All nested AVPs inside MSCC (Rating-Group 1, Service-Identifier, Granted-Service-Unit, etc.) also carry vendor 10415 and the V flag. Per RFC 6733, the V flag indicates vendor-specific AVP; 3GPP AVPs should use vendor 10415.
 3. **CCA lacks CC-Request-Type (416) and CC-Request-Number (415)**: The CCA-I response does not echo back AVP 416 (CC-Request-Type) or AVP 415 (CC-Request-Number) from the CCR-I request. RFC 4006 §8.2 requires CCA to include CC-Request-Type and CC-Request-Number matching the request.
 
+## Report-Only Items (Phase 1 defects, no code changes)
+
+a. **S5-U uplink from SGW to PGW is raw IP, not GTP-U (TS 29.281)**: In `sgw/src/sgw_server.py` `_forward_up` (line ~603), the SGW strips the GTP-U header and sends the inner IP packet directly to the PGW-U via `self.s5s8_u_sock.sendto(inner, ...)`. Per TS 29.281, S5-U should carry GTP-U encapsulated packets. The PGW expects raw IP on its S5-U interface, so this works in practice but is not spec-compliant.
+
+b. **MME session and GUTI state is lost on restart**: In `mme/src/mme_server.py`, `s_tmsi_to_imsi` (line ~526) and `AttachState` (line ~208) are in-memory only. On MME restart, all GUTI mappings and attach states are lost, requiring full re-attach.
+
+c. **Gy findings already listed in docs/GY_OCS_AUDIT.md** (see Phase 1 Findings above).
+
+d. **UECapabilityInfoIndication (S1AP procedure 22) is not handled**: In `mme/src/mme_server.py`, S1AP procedure 22 is logged as "not handled" (warning). This is informational; the MME does not process UE capability information.
+
 ## Pass/Fail Test per Plan Phase
 
 ### Phase 1: Fix AVP codes
