@@ -204,16 +204,6 @@ class GxClient:
         self._thread = threading.Thread(target=self._run_loop, daemon=True)
         self._thread.start()
 
-    def _run_loop(self) -> None:
-        self._loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(self._loop)
-        try:
-            self._loop.run_until_complete(self._connect())
-            self._ready.set()
-            self._loop.run_forever()
-        finally:
-            self._loop.close()
-
     async def _connect(self) -> None:
         self._reader, self._writer = await asyncio.open_connection(
             self.host, self.port)
