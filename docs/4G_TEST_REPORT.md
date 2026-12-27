@@ -204,20 +204,22 @@ docker logs s3c-mme --since 30s 2>&1 | grep -iE "guti|identity request|identity 
 - Session setup without Gx policy: VERIFIED at 071553d (warning logged when PCF stopped).
 - e2e script check_dns: VERIFIED at 071553d (source-based routing, 3/3 cycles STRICT_DATA=1, no leaked rules).
 - GUTI re-attach: VERIFIED at 3b8215d (GUTI → Identity Request → IMSI → Attach Accept → IP).
-- MME restart → re-attach: VERIFIED at e59bb25 (fresh attach after restart, GUTI → Identity Request → IMSI → Attach Accept → IP).
+- MME restart → re-attach: VERIFIED at e59bb25 (IMSI attach after .ctxt removal, not GUTI → Identity Request).
 - Paging + Service Request: VERIFIED at 3b8215d (2 cycles, identity=s-tmsi, ue_index=192).
 - Detach (connected): VERIFIED at 3b8215d (Delete Session cause=16, count=0).
 - 50-cycle soak: VERIFIED at 071553d (50/50, no leaked rules).
 - Session-Id uniqueness: VERIFIED at 071553d (RFC 6733 8.8 format with random component).
 
 ### Unverified on VM (step 1.3)
-- Point 2 (Attach Reject on non-16 Create Session cause): coded at e59bb25/2ac0eb1/26214d8/d91f82c, unit-tested; VM verification pending.
-- Point 3 (PGW static/dynamic IP split, dynamic attach sends 0.0.0.0): coded at a3c7a43/26214d8/d91f82c, unit-tested; VM verification pending.
-- Point 4 (PGW Gy per-bearer session ID): coded at 01628b5, unit-tested; VM verification pending.
+- Point 2 (Attach Reject on non-16 Create Session cause): coded, unit-tested; VM verification pending (not VM-ready until fixes above).
+- Point 3 (PGW static/dynamic IP split, dynamic attach sends 0.0.0.0): coded, unit-tested; VM verification pending.
+- Point 4 (PGW static IP allocation, no cross-APN fallback): coded, unit-tested; VM verification pending.
 - PCF CCR-T change (9a4fed6): coded; VM verification pending.
 
 ### Deferred to IMS
 - Per-APN IP pools (deferred to IMS).
+
+### Open items
 - Gy CCR-T on detach: not yet verified on VM (same detach path).
 - Gy client does not detect a server drop (OCSClient has no read loop).
 - Gy CCA returns 2001 with no granted units.
