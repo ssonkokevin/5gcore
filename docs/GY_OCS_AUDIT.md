@@ -79,15 +79,17 @@
 
 ## Plan
 
-### Phase 1: Fix AVP codes (ocs_client.py + ocs_server.py)
+### Phase 1: Fix AVP codes + recursive decode + Unsigned64 (ocs_client.py + ocs_server.py)
 1. Fix GSU code: 431 (not 430) — both client and server
-2. Fix CC-Total-Octets: 421 (not 431)
-3. Fix CC-Input-Octets: 412 (not 451)
-4. Fix CC-Output-Octets: 414 (not 452)
+2. Fix CC-Total-Octets: 421 (not 431) — Unsigned64 (8 bytes, not uint32)
+3. Fix CC-Input-Octets: 412 (not 451) — Unsigned64
+4. Fix CC-Output-Octets: 414 (not 452) — Unsigned64
 5. Fix Used-Service-Unit: 446 (not 438)
 6. Fix Final-Unit-Indication: 430 (not 451)
 7. Remove Result-Code from CCR (client line 367)
 8. Add CC-Input/Output-Octets to GSU in server
+9. Implement recursive grouped-AVP decoding (MSCC 456 → GSU 431 → CC-Total/Input/Output-Octets)
+10. Use Unsigned64 encoding for CC-Total/Input/Output-Octets
 
 ### Phase 2: Parse CCR properly (ocs_server.py)
 1. Parse MSCC from request (rating group, service identifier)
@@ -129,9 +131,52 @@
 ### Phase 5: CCR-T with used units
 - **Pass**: CCR-T contains Used-Service-Unit (446) with correct byte count; server deducts final amount
 - **Fail**: Used units = 0 or not present in CCR-T
-1. CCR-I: verify CCA contains MSCC with GSU (431) containing CC-Total-Octets (421) with granted units
-2. CCR-U: send update with used units, verify server deducts correctly
-3. CCR-T: send terminate with used units, verify final deduction
-4. OCS restart: verify client detects drop and reconnects
-5. Quota exhausted: verify FUI=TERMINATE in CCA
-6. Validity time: verify re-validation triggers CCR-U
+
+## Decoded CCR-I (Credit-Control Request Initial)
+
+Top-level AVPs (current client encoding, ocs_client.py lines 366-381):
+- Result-Code (268): 2001 (PLACEHOLDER — should not be in request)
+- Auth-Application-Id (258): 16777238
+- Origin-Host (264): "ocs.core.local"
+- Origin-Realm (296): "core.local"
+- Session-Id (263): "ocs-<hex>"
+- CC-Request-Type (416): 1 (INITIAL)
+- CC-Request-Number (415): 0
+- Subscription-Id-Type (450): 1 (END_USER_E164) — WRONG CODE, should be 450 for type
+- Subscription-Id (443): grouped {450: 1, 444: imsi}
+- User-Name (1): imsi
+- Service-Context-Id (461): "internet@3gpp.org"
+- Service-Identifier (439): optional
+- Rating-Group (432): optional
+- MSCC (456): grouped {451: input_octets, 452: output_octets, 454: time} — WRONG CODES
+
+## Decoded CCA-I (Credit-Control Answer Initial)
+
+Server response (ocs_server.py lines 388-400):
+- Result-Code (268): 2001
+- Origin-Host (264): server origin host
+- Origin-Realm (296): server origin realm
+- Session-Id (263): echoed
+- CC-Request-Type (416): 1
+- CC-Request-Number (415): 0
+- MSCC (456): grouped {
+    Rating-Group (432),
+    Service-Identifier (439) [optional],
+    Granted-Service-Unit (430 — WRONG, should be 431): grouped {
+      CC-Total-Octets (431 — WRONG, should be 421): granted_units (uint32 — should be uint64)
+    },
+    Validity-Time (448): 300,
+    Final-Unit-Indication (451 — WRONG, should be 430): optional
+  }
+
+## Decoded CCR-T (Credit-Control Request Terminate)
+
+Client sends (ocs_client.py line 470-472):
+- Same top-level AVPs as CCR-I
+- CC-Request-Type (416): 3 (TERMINATE)
+- CC-Request-Number (415): incremented
+- MSCC (456): grouped {451: input, 452: output, 454: time} — WRONG CODES, no Used-Service-Unit (446)
+
+Server (ocs_server.py line 436):
+- sess["used_units"] += 10000 (HARDCODED, not from request)
+- Returns granted_units: 0, validity_time: 0
