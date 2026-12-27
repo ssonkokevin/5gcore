@@ -122,7 +122,7 @@ class BearerContext:
     dl_buffer: list = field(default_factory=list)  # buffered DL packets when enb_dl_teid==0 or idle
     dl_buffer_drops: int = 0
     dl_ddn_sent: bool = False  # track whether DDN already sent for current idle period
-    dl_last_activity: float = field(default_factory=time.monotonic)
+    dl_ddn_at: float = 0.0  # when the last DDN was sent
     dl_buffer_lock: threading.Lock = field(default_factory=threading.Lock)
 
 
@@ -344,19 +344,6 @@ class S11Server:
                     # Flush buffered DL packets immediately (not on next DL)
                     if self.gtu_forwarder is not None:
                         self.gtu_forwarder._flush_dl_buffer(bearer)
-                    else:
-                        # Fallback: flush inline with bearer state
-                        with bearer._flush_lock:
-                            to_flush = list(bearer.dl_buffer)
-                            bearer.dl_buffer.clear()
-                        for pkt, _ in to_flush:
-                            inner = pkt[8:]
-                            gtpu_header = struct.pack("!BBH", 0x30, 255, len(inner))
-                            gtpu_header += struct.pack("!I", bearer.enb_dl_teid)
-                            self.s1u_sock.sendto(gtpu_header + inner,
-                                                 (bearer.enb_ip, bearer.enb_port or SGW_S1U_PORT))
-                            self.stats["downlink_packets"] += 1
-                            self.stats["downlink_bytes"] += len(inner)
         response = Gtpv2cMessage(
             header=Gtpv2cHeader(
                 version=2, msg_type=MSG_MODIFY_BEARER_RESPONSE,
@@ -379,7 +366,6 @@ class S11Server:
             bearer.idle = True
             bearer.enb_dl_teid = 0
             bearer.dl_ddn_sent = False
-            bearer.dl_last_activity = time.monotonic()
             logger.info("SGW: bearer %s cleared on Release Access Bearers "
                         "(enb_dl_teid=0, dl_ddn_sent reset)", imsi)
         response = Gtpv2cMessage(
@@ -701,15 +687,11 @@ class GtuForwarder:
             self.stats["unknown_teid"] += 1
             return
         now = time.monotonic()
-        bearer.dl_last_activity = now
         # If enb_dl_teid == 0 or bearer is idle, buffer the packet
         if bearer.enb_dl_teid == 0 or bearer.idle:
-            # Retry DDN if no Modify Bearer follows (idle > 5s since last DDN)
-            ddn_retry = 5.0
-            if (bearer.idle and not bearer.dl_ddn_sent
-                    or (bearer.idle and bearer.dl_ddn_sent
-                        and now - bearer.dl_last_activity > ddn_retry)):
-                # Send one DDN per idle period, or retry if no Modify Bearer follows
+            # One DDN per idle period, repeated if no Modify Bearer follows
+            if bearer.idle and (not bearer.dl_ddn_sent
+                                or now - bearer.dl_ddn_at > 5.0):
                 logger.info("SGW: DL data for idle UE %s, sending DDN", bearer.imsi)
                 try:
                     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -726,6 +708,7 @@ class GtuForwarder:
                 except Exception as exc:
                     logger.warning("SGW: DDN send failed for %s: %s", bearer.imsi, exc)
                 bearer.dl_ddn_sent = True
+                bearer.dl_ddn_at = now
             # Buffer the packet (max 32, drop oldest) with dl_buffer_lock
             with bearer.dl_buffer_lock:
                 # Expire old buffered packets
@@ -989,17 +972,16 @@ def main():
                 log_level=os.getenv("LOG_LEVEL", "info").lower())
 
 
-if __name__ == "__main__":
+def start_planes() -> None:
+    """Create and start S5/S8-C, GTP-U and S11, wired to each other."""
+    global s5s8_c_client, s11_server, gtpu_forwarder
     s5s8_c_client = S5S8CClient(
         host=PGW_C_HOST, port=PGW_C_PORT, teid=SGW_TEID,
         bind_port=SGW_S5S8_C_PORT,
         on_message=_handle_pgw_create_session_response)
     s5s8_c_client.start()
 
-    s11_server = S11Server(host=HOST, port=SGW_S11_PORT, teid=SGW_TEID,
-                           forward_sock=s5s8_c_client.sock)
-    s11_server.start()
-
+    # Before S11: Modify Bearer flushes buffered packets through it.
     gtpu_forwarder = GtuForwarder(
         s1u_port=SGW_S1U_PORT,
         s5s8_u_port=SGW_S5S8_U_PORT,
@@ -1008,4 +990,12 @@ if __name__ == "__main__":
     )
     gtpu_forwarder.start()
 
+    s11_server = S11Server(host=HOST, port=SGW_S11_PORT, teid=SGW_TEID,
+                           forward_sock=s5s8_c_client.sock,
+                           gtu_forwarder=gtpu_forwarder)
+    s11_server.start()
+
+
+if __name__ == "__main__":
+    start_planes()
     main()
