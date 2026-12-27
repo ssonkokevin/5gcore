@@ -452,3 +452,12 @@ def service_reject(cause: int = 0x2F) -> bytes:
     parts.append(0x4E)  # SERVICE_REJECT
     parts.append(cause)
     return bytes(parts)
+
+
+def attach_reject(emm_cause: int = 0x13) -> bytes:
+    """Encode Attach Reject (TS 24.301 8.2.4). Default EMM cause 19 (ESM failure)."""
+    parts = bytearray()
+    parts.append(PROTOCOL_DISCRIMINATOR_EMM | (SECURITY_HEADER_PLAIN << 4))
+    parts.append(ATTACH_REJECT)
+    parts.append(emm_cause)
+    return bytes(parts)

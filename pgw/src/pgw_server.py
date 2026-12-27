@@ -824,7 +824,20 @@ class S5S8CServer:
 
         pdn_ipv4 = allocate_ip(pdn_ipv4, imsi=imsi)
         if pdn_ipv4 is None:
-            logger.warning("PGW: no free IP in pool for IMSI %s; rejecting session", imsi)
+            logger.warning("PGW: no free IP in pool for IMSI %s; rejecting session "
+                           "(cause 84)", imsi)
+            # Send Create Session Response with cause 84 (all dynamic addresses
+            # occupied) so the SGW/MME can reject the attach.
+            response = Gtpv2cMessage(
+                header=Gtpv2cHeader(
+                    version=2, msg_type=MSG_CREATE_SESSION_RESPONSE,
+                    msg_len=0, teid=message.header.teid or 0,
+                    sequence=message.header.sequence, has_teid=True,
+                    has_sequence=True,
+                ),
+                ies=[cause_ie(84)],
+            )
+            self._send(response, addr)
             return
 
         sgw_s5s8_c_teid = message.header.teid or 0

@@ -73,6 +73,7 @@ from eps_nas import (  # noqa: E402
     SERVICE_REQUEST,
     IDENTITY_RESPONSE,
     identity_request,
+    attach_reject,
     DETACH_REQUEST,
     SERVICE_REJECT,
     service_reject,
@@ -798,7 +799,11 @@ def _attach_steps(imsi: str) -> None:
         cause_val = cause_ie_val.data[0] if cause_ie_val else 0
         if cause_val != 16:  # Request accepted
             logger.error("attach flow: S11 Create Session Response cause=%d for IMSI %s",
-                         cause_val, imsi)
+                          cause_val, imsi)
+            # Cause 84 = all dynamic addresses occupied: reject the attach.
+            if cause_val == 84:
+                rej = attach_reject(0x13)  # EMM cause 19 (ESM failure)
+                _send_downlink_nas(state, rej)
             return
         # Extract SGW-C F-TEID from response
         sgw_fteid = find_ie(response, IE_F_TEID)
