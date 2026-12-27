@@ -5,10 +5,10 @@
 | AVP Name | RFC/TS Code | ocs_client.py | ocs_server.py | Status |
 |----------|-------------|---------------|---------------|--------|
 | Multiple-Services-Credit-Control (MSCC) | 456 | 456 (line 106) | 456 (line 69) | OK |
-| Granted-Service-Unit (GSU) | 431 | 430 (line 114, labeled GSU) | 431 (line 74, labeled GSU) | **MISMATCH**: client uses 430 for GSU |
-| CC-Total-Octets (inside GSU) | 421 | 431 (line 228, labeled CC-Total-Octets) | 431 (line 228) | **WRONG**: 431 is GSU, not CC-Total-Octets |
-| CC-Input-Octets (inside GSU) | 412 | 451 (line 116) | — | **WRONG**: 451 is not CC-Input-Octets |
-| CC-Output-Octets (inside GSU) | 414 | 452 (line 117) | — | **WRONG**: 452 is not CC-Output-Octets |
+| Granted-Service-Unit (GSU) | 431 | 430 (line 114, labeled GSU) | 430 (line 74, labeled GSU) | **MISMATCH**: client uses 430 for GSU, server uses 430 (should be 431) |
+| CC-Total-Octets (inside GSU) | 421 | 431 (line 228, labeled CC-Total-Octets) | 431 (line 228) | **WRONG**: 431 is GSU, not CC-Total-Octets; also Unsigned64 not uint32 |
+| CC-Input-Octets (inside GSU) | 412 | 451 (line 116) | — | **WRONG**: 451 is not CC-Input-Octets; Unsigned64 not uint32 |
+| CC-Output-Octets (inside GSU) | 414 | 452 (line 117) | — | **WRONG**: 452 is not CC-Output-Octets; Unsigned64 not uint32 |
 | Used-Service-Unit (USU) | 446 | 438 (line 108) | 438 (line 73) | **MISMATCH**: 438 is not USU |
 | Rating-Group | 432 | 432 (line 76) | 432 (line 75) | OK |
 | Service-Identifier | 439 | 439 (line 67) | 439 (line 76) | OK |
@@ -20,6 +20,14 @@
 | CC-Request-Number | 415 | 415 (line 54) | 415 (line 67) | OK |
 | Subscription-Id | 443 | 443 (line 65) | — | OK (client only) |
 | Service-Context-Id | 461 | 461 (line 68) | 461 (line 70) | OK |
+
+### Additional Notes
+
+1. **Recursive decoding required**: The client's `decode_all_avps` (ocs_client.py line 214) only decodes top-level AVPs. MSCC (456) and GSU (431) are Grouped AVPs that require recursive decoding to extract nested AVPs (CC-Total-Octets, CC-Input-Octets, CC-Output-Octets, Rating-Group, Validity-Time, Final-Unit-Indication).
+
+2. **Unsigned64 encoding**: CC-Total-Octets (421), CC-Input-Octets (412), CC-Output-Octets (414) are Unsigned64 per RFC 4006. The code uses `encode_uint32_avp` (4 bytes). Should use `encode_uint64_avp` (8 bytes).
+
+3. **Server GSU code**: ocs_server.py line 74 uses `AVP_CC_GRANTED_SERVICE_UNIT = 430` but RFC 4006 defines Granted-Service-Unit as AVP 431. The server's `_mscc_granted` (line 228) uses `_u32(431, granted_units)` which is actually correct for CC-Total-Octets, not GSU. The GSU grouped AVP (line 230) uses `AVP_CC_GRANTED_SERVICE_UNIT` (430) which is wrong — should be 431.
 
 ### Critical Issues
 
@@ -100,7 +108,27 @@
 1. Parse Used-Service-Unit from CCR-T request
 2. Deduct used units from subscriber balance
 
-## VM Test Plan
+## Pass/Fail Test per Plan Phase
+
+### Phase 1: Fix AVP codes
+- **Pass**: CCA-I contains MSCC (456) with nested GSU (431) containing CC-Total-Octets (421, Unsigned64) with granted units > 0
+- **Fail**: GSU code != 431, or CC-Total-Octets code != 421, or granted_units is None
+
+### Phase 2: Parse CCR properly
+- **Pass**: CCR-U with Used-Service-Unit (446) deducts correct amount; CCA returns remaining granted units
+- **Fail**: Used units not deducted, or granted units unchanged
+
+### Phase 3: Client reconnect + read loop
+- **Pass**: After OCS restart, client detects drop within 5s and reconnects with CER
+- **Fail**: Client stays connected=False or doesn't resend CER
+
+### Phase 4: Byte counting + CCR-U
+- **Pass**: After transferring 1MB, CCR-U is sent with used_units >= 1MB
+- **Fail**: No CCR-U sent, or used_units = 0
+
+### Phase 5: CCR-T with used units
+- **Pass**: CCR-T contains Used-Service-Unit (446) with correct byte count; server deducts final amount
+- **Fail**: Used units = 0 or not present in CCR-T
 1. CCR-I: verify CCA contains MSCC with GSU (431) containing CC-Total-Octets (421) with granted units
 2. CCR-U: send update with used units, verify server deducts correctly
 3. CCR-T: send terminate with used units, verify final deduction

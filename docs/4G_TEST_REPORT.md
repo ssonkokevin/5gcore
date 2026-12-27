@@ -209,10 +209,10 @@ docker logs s3c-mme --since 30s 2>&1 | grep -iE "guti|identity request|identity 
 - Detach (connected): VERIFIED at 3b8215d (Delete Session cause=16, count=0).
 - 50-cycle soak: VERIFIED at 071553d (50/50, no leaked rules).
 - Session-Id uniqueness: VERIFIED at 071553d (RFC 6733 8.8 format with random component).
-- Step 1.3: VERIFIED at 9d79cb1 (dynamic allocation; static in range 10.60.100.5; static out of range 10.60.0.99 cause 84 + Attach Reject; pool size 0 cause 84 + Attach Reject; normal attach after restore; e2e 3/3).
+- Step 1.3: VERIFIED at 9d79cb1 (dynamic allocation; static in range 10.60.100.5; static out of range 10.60.0.99 cause 84 + Attach Reject; pool size 0 cause 84 + Attach Reject; normal attach after restore; e2e 3/3). PTI extraction NOT verified by this run (still unverified on VM).
 
 ### Unverified on VM (step 1.3)
-- Point 2 (Attach Reject on non-16 Create Session cause): coded, unit-tested; PTI fix (0xD0, full octet, IEI 0x78) unverified on VM. Not VM-ready until PTI fix verified.
+- Point 2 (Attach Reject on non-16 Create Session cause): coded, unit-tested; PTI extraction fixed (position-based parse) but unverified on VM. Not VM-ready until PTI fix verified.
 - PCF CCR-T change (9a4fed6): coded; VM verification pending.
 
 ### Deferred to IMS
