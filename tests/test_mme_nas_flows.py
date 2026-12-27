@@ -32,7 +32,7 @@ XRES = bytes.fromhex("bb4f907b835759e4")
 IMSI_ATTACH = bytes.fromhex("074171" "080910100000001029" "02e0e0")
 # Attach Request carrying an ESM message container with PTI=5 (PDN Connectivity
 # Request 0xD0). Used to verify PTI echo in Attach Reject.
-IMSI_ATTACH_PTI5 = IMSI_ATTACH + bytes([0x71, 0x00, 0x03, 0x02, 0x05, 0xD0])
+IMSI_ATTACH_PTI5 = IMSI_ATTACH + bytes([0x00, 0x03, 0x02, 0x05, 0xD0])
 # Captured from srsUE: integrity-protected, M-TMSI 1.
 VM_GUTI_ATTACH = bytes.fromhex(
     "17951e500c030741010bf600f1100001010000000302f07000050201d011d191e0")
