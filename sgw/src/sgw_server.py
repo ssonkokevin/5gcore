@@ -168,7 +168,8 @@ class S11Server:
     """GTPv2-C server on S11 (port 2123). The SGW is the server here."""
 
     def __init__(self, host: str, port: int, teid: int,
-                 forward_sock: Optional[socket.socket] = None):
+                 forward_sock: Optional[socket.socket] = None,
+                 gtu_forwarder: Optional["GtuForwarder"] = None):
         self.host = host
         self.port = port
         self.teid = teid
@@ -176,6 +177,7 @@ class S11Server:
         self.sock.bind((host, port))
         self.sock.settimeout(0.2)
         self.forward_sock = forward_sock
+        self.gtu_forwarder = gtu_forwarder
         self.running = False
         self.sequence = 0
         self._thread: Optional[threading.Thread] = None
@@ -317,26 +319,39 @@ class S11Server:
             if bearer_ie is not None and bearer_ie.data:
                 inner = decode_gtpc_ies(bearer_ie.data)
                 fteid = next((ie for ie in inner if ie.type == IE_F_TEID), None)
-                if fteid is not None and len(fteid.data) >= 9:
+                cause = next((ie for ie in inner if ie.type == IE_CAUSE), None)
+                # Release Access Bearers: clear the old eNB TEID and reset DDN
+                if cause is not None and len(cause.data) >= 1 and cause.data[0] == 16:
+                    bearer.enb_dl_teid = 0
+                    bearer.idle = True
+                    bearer.dl_ddn_sent = False
+                    logger.info("SGW: bearer %s cleared on Release Access Bearers", imsi)
+                elif fteid is not None and len(fteid.data) >= 9:
                     new_teid = struct.unpack("!I", fteid.data[1:5])[0]
+                    # Clear idle BEFORE flushing so buffered packets are sent
+                    bearer.idle = False
                     bearer.enb_dl_teid = new_teid
                     bearer.enb_ip = f"{fteid.data[5]}.{fteid.data[6]}.{fteid.data[7]}.{fteid.data[8]}"
                     bearer.enb_port = SGW_S1U_PORT
+                    bearer.dl_ddn_sent = False
                     logger.info("SGW: updated bearer for IMSI %s: eNB DL TEID=%d, IP=%s",
                                 imsi, bearer.enb_dl_teid, bearer.enb_ip)
-                    # Flush buffered DL packets now that we have the eNB TEID
-                    self._flush_dl_buffer(bearer)
-                # Check for cause=16 (Normal release) → mark bearer idle
-                cause = next((ie for ie in inner if ie.type == IE_CAUSE), None)
-                if cause is not None and len(cause.data) >= 1 and cause.data[0] == 16:
-                    bearer.idle = True
-                    bearer.dl_ddn_sent = False
-                    logger.info("SGW: bearer %s marked idle (Release Access Bearers)", imsi)
-                else:
-                    # A bearer context update with a new TEID means the UE
-                    # re-connected (Service Request); clear idle so DL flows again.
-                    bearer.idle = False
-                    bearer.dl_ddn_sent = False
+                    # Flush buffered DL packets immediately (not on next DL)
+                    if self.gtu_forwarder is not None:
+                        self.gtu_forwarder._flush_dl_buffer(bearer)
+                    else:
+                        # Fallback: flush inline with bearer state
+                        with bearer._flush_lock:
+                            to_flush = list(bearer.dl_buffer)
+                            bearer.dl_buffer.clear()
+                        for pkt, _ in to_flush:
+                            inner = pkt[8:]
+                            gtpu_header = struct.pack("!BBH", 0x30, 255, len(inner))
+                            gtpu_header += struct.pack("!I", bearer.enb_dl_teid)
+                            self.s1u_sock.sendto(gtpu_header + inner,
+                                                 (bearer.enb_ip, bearer.enb_port or SGW_S1U_PORT))
+                            self.stats["downlink_packets"] += 1
+                            self.stats["downlink_bytes"] += len(inner)
         response = Gtpv2cMessage(
             header=Gtpv2cHeader(
                 version=2, msg_type=MSG_MODIFY_BEARER_RESPONSE,
@@ -630,6 +645,21 @@ class GtuForwarder:
         self.s5s8_u_sock.sendto(inner, (bearer.pgw_s5s8_u_ip, PGW_U_PORT))
         self.stats["uplink_packets"] += 1
         self.stats["uplink_bytes"] += len(inner)
+
+    def _flush_dl_buffer(self, bearer: BearerContext) -> None:
+        """Flush buffered DL packets in order after eNB TEID is set.
+        Must be called with bearer.idle == False."""
+        with self._forward_lock:
+            to_flush = list(bearer.dl_buffer)
+            bearer.dl_buffer.clear()
+        for pkt, _ in to_flush:
+            inner = pkt[8:]
+            gtpu_header = struct.pack("!BBH", 0x30, 255, len(inner))
+            gtpu_header += struct.pack("!I", bearer.enb_dl_teid)
+            self.s1u_sock.sendto(gtpu_header + inner,
+                                 (bearer.enb_ip, bearer.enb_port or SGW_S1U_PORT))
+            self.stats["downlink_packets"] += 1
+            self.stats["downlink_bytes"] += len(inner)
 
     def _forward_dl(self, packet: bytes, src_addr: Tuple[str, int]) -> None:
         """Forward DL packet from PGW to eNB."""
