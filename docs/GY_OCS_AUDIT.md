@@ -132,6 +132,12 @@ AVPs: 263(Session-Id), 264(Origin-Host), 296(Origin-Realm), 283(Destination-Real
 ```
 AVPs: 258(Auth-App-Id), 264(Origin-Host), 296(Origin-Realm), 263(Session-Id), 416(CC-Request-Type=3), 415(CC-Request-Number=1), 1(User-Name), 461(Service-Context-Id)
 
+## Phase 1 Findings (from decoded hex above)
+
+1. **Application ID is wrong**: CCR-I AVP 258 (Auth-Application-Id) = `0x01000016` = 16777238 (Gx vendor). Gy must be 4 (APP_3GPP_Gy). The OCS server echoes this back in CCA-I AVP 258, so the mismatch propagates.
+2. **MSCC and nested AVPs carry vendor 10415 and V flag**: CCA-I AVP 456 (MSCC) has flags `0xc0` (vendor + mandatory). All nested AVPs inside MSCC (Rating-Group 1, Service-Identifier, Granted-Service-Unit, etc.) also carry vendor 10415 and the V flag. Per RFC 6733, the V flag indicates vendor-specific AVP; 3GPP AVPs should use vendor 10415.
+3. **CCA lacks CC-Request-Type (416) and CC-Request-Number (415)**: The CCA-I response does not echo back AVP 416 (CC-Request-Type) or AVP 415 (CC-Request-Number) from the CCR-I request. RFC 4006 §8.2 requires CCA to include CC-Request-Type and CC-Request-Number matching the request.
+
 ## Pass/Fail Test per Plan Phase
 
 ### Phase 1: Fix AVP codes
