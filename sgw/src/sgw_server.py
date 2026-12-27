@@ -134,7 +134,7 @@ class PendingCreateSession:
     imsi: str
     mme_addr: Tuple[str, int]
     mme_teid: int
-    s5s8_c_teid: int      # SGW's S5/S8-C TEID for this pending create
+    s5s8_c_teid: int = 0      # SGW's S5/S8-C TEID for this pending create
     created_at: float = field(default_factory=time.monotonic)
 
 
