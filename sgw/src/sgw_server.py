@@ -264,7 +264,9 @@ class S11Server:
             pdn_data = pdn_ie_val.data
             pdn_ipv4 = f"{pdn_data[1]}.{pdn_data[2]}.{pdn_data[3]}.{pdn_data[4]}"
         if pdn_ipv4 is None:
-            pdn_ipv4 = "10.60.0.2"  # default
+            # No PDN address in the request (0.0.0.0 dynamic); pass through
+            # to the PGW (step 1.3 item 3) instead of defaulting.
+            pdn_ipv4 = "0.0.0.0"
 
         # Allocate TEIDs
         sgw_s11_teid = allocate_teid()
@@ -703,12 +705,27 @@ def _handle_pgw_create_session_response(
 
     pgw_s5s8_u_teid = struct.unpack("!I", pgw_fteid.data[1:5])[0] if pgw_fteid else allocate_teid()
     pgw_s5s8_u_ip = PGW_U_HOST
-    pdn_ipv4 = "10.60.0.2"
+    pdn_ipv4 = "0.0.0.0"
     if pdn_ie_val:
         # PDN address IE: octet0 = flags, then IPv4 octets
         pdn_data = pdn_ie_val.data
         if len(pdn_data) >= 5:
             pdn_ipv4 = f"{pdn_data[1]}.{pdn_data[2]}.{pdn_data[3]}.{pdn_data[4]}"
+    # step 1.3 item 3: no address from the PGW means the attach cannot
+    # proceed; reject instead of inventing 10.60.0.2.
+    if pdn_ipv4 == "0.0.0.0":
+        logger.error("SGW: PGW Create Session Response for IMSI %s had no PDN "
+                     "address; failing the session", imsi)
+        response = Gtpv2cMessage(
+            header=Gtpv2cHeader(
+                version=2, msg_type=MSG_CREATE_SESSION_RESPONSE,
+                msg_len=0, teid=mme_teid, sequence=pending.mme_seq,
+                has_teid=True, has_sequence=True,
+            ),
+            ies=[cause_ie(84)],
+        )
+        s11_server._send(response, mme_addr) if s11_server else None
+        return
 
     apn_ie_val = find_ie(message, IE_APN)
     apn = apn_ie_val.data.decode("ascii", "replace") if apn_ie_val else "internet"

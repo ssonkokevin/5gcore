@@ -42,10 +42,22 @@ class IpAllocation(unittest.TestCase):
         self.assertEqual(pgw.allocate_ip(), "10.60.0.3")
         self.assertEqual(pgw.allocate_ip(), "10.60.0.4")
 
-    def test_preferred_ip_honored(self):
-        self.assertEqual(pgw.allocate_ip("10.60.0.99"), "10.60.0.99")
-        # Pool allocation is unaffected by a preferred hand-out.
+    def test_zero_dot_zero_is_dynamic(self):
+        # 0.0.0.0 means "PGW chooses" -> dynamic from the pool.
+        self.assertEqual(pgw.allocate_ip("0.0.0.0"), "10.60.0.2")
+
+    def test_static_ip_in_range_honored_when_free(self):
+        self.assertEqual(pgw.allocate_ip("10.60.100.5"), "10.60.100.5")
+        # Pool allocation is unaffected by a static hand-out.
         self.assertEqual(pgw.allocate_ip(), "10.60.0.2")
+
+    def test_static_ip_outside_range_rejected(self):
+        self.assertIsNone(pgw.allocate_ip("10.60.0.99"))
+
+    def test_static_ip_already_leased_rejected(self):
+        self.assertEqual(pgw.allocate_ip("10.60.100.5"), "10.60.100.5")
+        # same static address still leased -> must not be handed out again
+        self.assertIsNone(pgw.allocate_ip("10.60.100.5"))
 
 
 class ActiveIpTracking(unittest.TestCase):
@@ -59,10 +71,10 @@ class ActiveIpTracking(unittest.TestCase):
         pgw._ip_active.pop(first, None)
         self.assertEqual(pgw.allocate_ip(), first)
 
-    def test_preferred_ip_not_reissued_while_active(self):
-        self.assertEqual(pgw.allocate_ip("10.60.0.99"), "10.60.0.99")
-        # same preferred address is still active -> must not be handed out again
-        self.assertNotEqual(pgw.allocate_ip("10.60.0.99"), "10.60.0.99")
+    def test_static_ip_not_reissued_while_active(self):
+        self.assertEqual(pgw.allocate_ip("10.60.100.99"), "10.60.100.99")
+        # same static address still active -> must not be handed out again
+        self.assertIsNone(pgw.allocate_ip("10.60.100.99"))
 
     def test_pool_exhaustion_returns_none_not_duplicate(self):
         # allocate every address in the pool

@@ -42,6 +42,8 @@ from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Dict, List, Optional, Tuple
 
+import ipaddress
+
 import asyncio
 
 for _p in (
@@ -108,6 +110,7 @@ PGW_S5S8_U_IP = os.getenv("PGW_S5S8_U_IP", "127.0.0.1")
 PGW_TEID_BASE = int(os.getenv("PGW_TEID", "0x3000"), 0)
 PGW_IP_POOL_START = os.getenv("PGW_IP_POOL_START", "10.60.0.2")
 PGW_IP_POOL_SIZE = int(os.getenv("PGW_IP_POOL_SIZE", "254"))
+PGW_STATIC_IP_RANGE = os.getenv("PGW_STATIC_IP_RANGE", "10.60.100.0/24")
 IP_LEASE_TTL = int(os.getenv("IP_LEASE_TTL", "3600"))  # seconds; dynamic IPs reclaimable after TTL
 PGW_TUN_NAME = os.getenv("PGW_TUN_NAME", "pgw-tun0")
 PGW_GATEWAY = os.getenv("PGW_GATEWAY", "10.60.0.1")
@@ -603,15 +606,17 @@ def int_to_ip(addr: int) -> str:
 
 
 _ip_pool: List[str] = []
+_static_pool: List[str] = []
 _ip_index = 0
 _ip_active: Dict[str, float] = {}  # ip -> allocation timestamp (for lease TTL)
 _ip_lock = threading.Lock()
 
 
 def _init_ip_pool() -> None:
-    global _ip_pool, _ip_active
+    global _ip_pool, _static_pool, _ip_active
     base = ip_to_int(PGW_IP_POOL_START)
     _ip_pool = [int_to_ip(base + i) for i in range(PGW_IP_POOL_SIZE)]
+    _static_pool = [str(ip) for ip in ipaddress.ip_network(PGW_STATIC_IP_RANGE)]
     _ip_active = {}
 
 
@@ -624,15 +629,24 @@ def allocate_ip(preferred: Optional[str] = None,
     now = _t.monotonic()
     with _ip_lock:
         # Reclaim IPs whose lease has expired, but never reclaim an IP
-        # that still has a live bearer (item 3).
+        # that still has a live bearer (step 1.3 item 3).
         expired = [ip for ip, ts in _ip_active.items()
                    if now - ts > IP_LEASE_TTL and ip not in bearers_by_ip]
         for ip in expired:
             del _ip_active[ip]
-        if preferred is not None and preferred in _ip_pool:
-            if preferred not in _ip_active:
-                _ip_active[preferred] = now
-                return preferred
+        # Static address: accept only inside the static range and only if free.
+        if preferred is not None and preferred != "0.0.0.0":
+            if preferred not in _static_pool:
+                logger.warning("PGW: static IP %s outside static range %s; "
+                               "rejecting", preferred, PGW_STATIC_IP_RANGE)
+                return None
+            if preferred in _ip_active:
+                logger.warning("PGW: static IP %s already leased; rejecting",
+                               preferred)
+                return None
+            _ip_active[preferred] = now
+            return preferred
+        # Dynamic address: 0.0.0.0 or None means PGW chooses from the pool.
         for ip in _ip_pool:
             if ip not in _ip_active:
                 _ip_active[ip] = now

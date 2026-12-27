@@ -791,7 +791,10 @@ def _attach_steps(imsi: str) -> None:
             pdn_ip = static_ip
             logger.info("attach: using static IP %s for IMSI %s", pdn_ip, imsi)
         else:
-            pdn_ip = allocate_ip(imsi)
+            # Dynamic: send 0.0.0.0 so the PGW chooses the address
+            # (step 1.3 item 3; MME no longer allocates).
+            pdn_ip = "0.0.0.0"
+            logger.info("attach: requesting dynamic address for IMSI %s", imsi)
         state.pdn_ipv4 = pdn_ip
         seq, response = s11_client.send_create_session(
             imsi=imsi, apn=apn, rat_type=6, pdn_ip=pdn_ip)
@@ -828,8 +831,14 @@ def _attach_steps(imsi: str) -> None:
         if pdn_from_response is not None and len(pdn_from_response.data) >= 5:
             pdn_data = pdn_from_response.data
             state.pdn_ipv4 = f"{pdn_data[1]}.{pdn_data[2]}.{pdn_data[3]}.{pdn_data[4]}"
-        else:
-            state.pdn_ipv4 = pdn_ip
+        elif pdn_ip == "0.0.0.0":
+            # Dynamic attach and the PGW returned no address: fail.
+            logger.error("attach flow: no PDN address from PGW for dynamic attach "
+                         "IMSI %s; rejecting", imsi)
+            _send_downlink_nas(state, attach_reject(0x13))
+            _delete_session(state, imsi)
+            return
+        # static: keep the static IP (already set on state.pdn_ipv4)
         logger.info("attach flow: S11 Create Session Response for IMSI %s, "
                     "SGW-C TEID=%d, PDN IP=%s",
                     imsi, state.s11_teid or 0, state.pdn_ipv4)
@@ -850,10 +859,15 @@ def _attach_steps(imsi: str) -> None:
                 ue = s1_server._ues.get(state.mme_ue_id)
                 if ue is not None:
                     ue.s_tmsi = (bytes([s1_server.mme_code]), state.s_tmsi)
+        if not state.pdn_ipv4:
+            logger.error("attach flow: no PDN address for IMSI %s; rejecting", imsi)
+            _send_downlink_nas(state, attach_reject(0x13))
+            _delete_session(state, imsi)
+            return
         accept_msg = attach_accept(
             tai=tai,
             eps_bearer_id=state.eps_bearer_id,
-            pdn_ipv4=state.pdn_ipv4 or "10.60.0.2",
+            pdn_ipv4=state.pdn_ipv4,
             apn=apn,
             m_tmsi=state.s_tmsi)
         # Protect Attach Accept: cipher + integrity (downlink COUNT 1)
