@@ -779,8 +779,19 @@ def _attach_steps(imsi: str) -> None:
             pdn_ip = "0.0.0.0"
             logger.info("attach: requesting dynamic address for IMSI %s", imsi)
         state.pdn_ipv4 = pdn_ip
-        seq, response = s11_client.send_create_session(
-            imsi=imsi, apn=apn, rat_type=6, pdn_ip=pdn_ip)
+        try:
+            seq, response = s11_client.send_create_session(
+                imsi=imsi, apn=apn, rat_type=6, pdn_ip=pdn_ip)
+        except TimeoutError:
+            logger.error("attach flow: S11 Create Session timed out for IMSI %s; "
+                         "sending Delete Session", imsi)
+            # Send Delete Session to clean up any session the PGW may have created
+            try:
+                s11_client.send_delete_session(imsi, state.s11_teid or 0)
+            except Exception:
+                pass
+            _reject_attach(state, imsi)
+            return
         cause_ie_val = find_ie(response, IE_CAUSE)
         cause_val = cause_ie_val.data[0] if cause_ie_val else 0
         if cause_val != 16:  # Request accepted
