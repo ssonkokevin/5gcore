@@ -445,9 +445,8 @@ class GxServer:
 
         if ccrt == CCR_TYPE_INITIAL:
             self.stats["ccr_i"] += 1
-            # Track the session for cleanup at CCR-T (item 5). Key by the
-            # session-id string, not the AVP object.
-            self._sessions[session_id_str] = imsi
+            # The SM policy id is stored for cleanup at CCR-T by
+            # _build_policy_avps (only when a policy is actually created).
             return self._ccr_initial(request, imsi, session_id_str, ccrn)
         if ccrt == CCR_TYPE_UPDATE:
             self.stats["ccr_u"] += 1
