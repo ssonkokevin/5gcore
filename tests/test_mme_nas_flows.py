@@ -7,6 +7,8 @@ The captured GUTI Attach Request is the one srsUE sent on the lab VM.
 
 import os
 import sys
+import struct
+import json
 import time
 import unittest
 from types import SimpleNamespace as NS
@@ -51,13 +53,15 @@ class Conn:
 class S11Stub:
     def __init__(self):
         self.calls = []
+        self.create_session_cause = 16  # Request accepted by default
 
     def _reply(self, *ies):
         return NS(ies=list(ies))
 
     def send_create_session(self, imsi, **kw):
         self.calls.append("create")
-        return 1, self._reply(mme.cause_ie(16), mme.fteid_ie(0x55, "10.0.0.1"),
+        return 1, self._reply(mme.cause_ie(self.create_session_cause),
+                              mme.fteid_ie(0x55, "10.0.0.1"),
                               mme.pdn_address_ie("10.60.0.2"))
 
     def send_modify_bearer_request(self, **kw):
@@ -156,6 +160,44 @@ class Flows(unittest.TestCase):
         self.attach()
         self.assertEqual(self.s11.calls, ["create", "modify"])
 
+    def test_attach_reject_on_non_accepted_create_session(self):
+        # S11 Create Session returns a non-accepted cause (84 = no resources).
+        self.s11.create_session_cause = 84
+        self.initial(1, IMSI_ATTACH)
+        self.wait(lambda: IMSI in mme.attach_states
+                  and mme.attach_states[IMSI].auth_sent, "Authentication Request")
+        state = mme.attach_states[IMSI]
+        self.uplink(bytes([0x07, 0x53, len(XRES)]) + XRES)
+        self.ul = 0
+        self.wait(lambda: self.downlink()[-1][0] == 0x37, "Security Mode Command")
+        self.uplink(self.protect(bytes([0x07, 0x5E]), 0x47))
+        # Wait for the protected Attach Reject downlink (header 0x27).
+        self.wait(lambda: self.downlink() and self.downlink()[-1][0] == 0x27,
+                  "Attach Reject")
+        rej = self.downlink()[-1]
+        self.assertEqual(rej[0], 0x27)
+        # Unwrap: header(1) + MAC(4) + SN(1) = 6 bytes, then ciphertext.
+        count = 1  # SMC used downlink count 0, reject uses 1
+        plain = nea2_decrypt(ENC, count=count, bearer=0, direction=1,
+                             data=rej[6:])
+        # Inner: Attach Reject (0x44) + EMM cause (0x13) + ESM container.
+        self.assertEqual(plain[0], 0x07)  # PD=0x07, sec_hdr=0x00
+        self.assertEqual(plain[1], mme.ATTACH_REJECT)
+        self.assertEqual(plain[2], 0x13)  # EMM cause 19 (ESM failure)
+        # ESM message container: 2-byte length + contents.
+        esm_len = struct.unpack("!H", plain[3:5])[0]
+        esm = plain[5:5 + esm_len]
+        # PDN Connectivity Reject: EBI+PD(0x02), PTI, type 0x83, cause 26.
+        self.assertEqual(esm[0], 0x02)  # EBI=0, PD=ESM(0x02)
+        self.assertEqual(esm[1], state.pti)  # PTI echoed from Attach Request
+        self.assertEqual(esm[2], 0x83)  # PDN Connectivity Reject
+        self.assertEqual(esm[3], 26)  # ESM cause 26 (insufficient resources)
+        # Attach state removed and UE context released.
+        self.wait(lambda: IMSI not in mme.attach_states, "attach state removed")
+        self.assertTrue(any(m.procedure == s1ap.PROC_UE_CONTEXT_RELEASE
+                            for m in self.conn.sent),
+                        "UEContextReleaseCommand not sent")
+
     def test_session_is_created_only_after_authentication(self):
         self.initial(1, IMSI_ATTACH)
         self.wait(lambda: mme.attach_states[IMSI].auth_sent, "auth")
@@ -233,6 +275,47 @@ class Flows(unittest.TestCase):
         self.initial(7, bytes([0xC7, 0, 1, 2]), s_tmsi=(b"\x01", b"\0\0\0\x63"))
         self.assertEqual(self.downlink()[-1], bytes([0x07, 0x4E, 0x09]))
         self.assertEqual(self.released()[-1][1], 7)
+
+
+class StaticIpLookup(unittest.TestCase):
+    """_lookup_static_ip: no cross-APN fallback (step 1.3 item 4B)."""
+
+    def setUp(self):
+        self.patcher = mock.patch("urllib.request.urlopen")
+        self.mock_urlopen = self.patcher.start()
+        self.addCleanup(self.patcher.stop)
+
+    def _mock_profiles(self, profiles):
+        mock_resp = mock.Mock()
+        mock_resp.read.return_value = json.dumps(profiles).encode()
+        self.mock_urlopen.return_value.__enter__.return_value = mock_resp
+
+    def test_static_ip_returned_for_matching_apn(self):
+        self._mock_profiles([
+            {"apn": "internet", "ipv4_addr_alloc": "static",
+             "static_ipv4": "10.60.100.5"},
+        ])
+        self.assertEqual(mme._lookup_static_ip("001010000000192", "internet"),
+                         "10.60.100.5")
+
+    def test_no_fallback_to_other_apn(self):
+        # internet APN is dynamic; ims APN has a static IP. Must not fall back.
+        self._mock_profiles([
+            {"apn": "internet", "ipv4_addr_alloc": "dynamic"},
+            {"apn": "ims", "ipv4_addr_alloc": "static",
+             "static_ipv4": "10.60.100.99"},
+        ])
+        self.assertIsNone(mme._lookup_static_ip("001010000000192", "internet"))
+
+    def test_no_static_ip_when_not_allocated(self):
+        self._mock_profiles([
+            {"apn": "internet", "ipv4_addr_alloc": "dynamic"},
+        ])
+        self.assertIsNone(mme._lookup_static_ip("001010000000192", "internet"))
+
+    def test_udm_unavailable_returns_none(self):
+        self.mock_urlopen.side_effect = OSError("connection refused")
+        self.assertIsNone(mme._lookup_static_ip("001010000000192", "internet"))
 
 
 if __name__ == "__main__":
