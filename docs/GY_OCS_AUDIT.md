@@ -1,0 +1,109 @@
+# Gy/OCS Charging Audit (Step 1.4 — audit only, no code)
+
+## AVP Code Audit (ocs_client.py vs ocs_server.py vs RFC 8506 / TS 32.299)
+
+| AVP Name | RFC/TS Code | ocs_client.py | ocs_server.py | Status |
+|----------|-------------|---------------|---------------|--------|
+| Multiple-Services-Credit-Control (MSCC) | 456 | 456 (line 106) | 456 (line 69) | OK |
+| Granted-Service-Unit (GSU) | 431 | 430 (line 114, labeled GSU) | 431 (line 74, labeled GSU) | **MISMATCH**: client uses 430 for GSU |
+| CC-Total-Octets (inside GSU) | 421 | 431 (line 228, labeled CC-Total-Octets) | 431 (line 228) | **WRONG**: 431 is GSU, not CC-Total-Octets |
+| CC-Input-Octets (inside GSU) | 412 | 451 (line 116) | — | **WRONG**: 451 is not CC-Input-Octets |
+| CC-Output-Octets (inside GSU) | 414 | 452 (line 117) | — | **WRONG**: 452 is not CC-Output-Octets |
+| Used-Service-Unit (USU) | 446 | 438 (line 108) | 438 (line 73) | **MISMATCH**: 438 is not USU |
+| Rating-Group | 432 | 432 (line 76) | 432 (line 75) | OK |
+| Service-Identifier | 439 | 439 (line 67) | 439 (line 76) | OK |
+| Validity-Time | 448 | 448 (line 73) | 448 (line 77) | OK |
+| Final-Unit-Indication | 430 | — | 451 (line 79) | **WRONG**: 451 is not Final-Unit-Indication |
+| Result-Code | 268 | 268 (line 57) | 268 (imported) | OK |
+| Session-Id | 263 | 263 (line 60) | 263 (imported) | OK |
+| CC-Request-Type | 416 | 416 (line 53) | 416 (line 66) | OK |
+| CC-Request-Number | 415 | 415 (line 54) | 415 (line 67) | OK |
+| Subscription-Id | 443 | 443 (line 65) | — | OK (client only) |
+| Service-Context-Id | 461 | 461 (line 68) | 461 (line 70) | OK |
+
+### Critical Issues
+
+1. **Granted-Service-Unit AVP code wrong**: Client uses 430 for GSU (should be 431). Server uses 431 for GSU but sends CC-Total-Octets as 431 (should be 421). Granted units are effectively lost because the client looks for AVP 430 in CCA responses (line 436: `AVP_CC_MSCC_GSU_TOTAL_CCM = 430`).
+
+2. **Used-Service-Unit AVP code wrong**: Client labels 438 as Used-Service-Unit (should be 446). Server never sends USU in CCA.
+
+3. **Client sends Result-Code in CCR** (line 367): `encode_uint32_avp(AVP_CC_RESULT_CODE, CCA_RESULT_CODE_SUCCESS)` is a response AVP, not a request AVP. Should not be in CCR.
+
+4. **No CCR-U ever sent**: `credit_control_update()` exists (client line 463) but is never called from pgw_server.py. Only CCR-I and CCR-T are used.
+
+5. **No read loop / reconnect**: OCSClient has no background read loop (line 296-298: `reader`/`writer` set but no read task). If OCS restarts, client doesn't detect it. `connected` flag stays True.
+
+6. **Granted units parsing wrong**: Client parses `AVP_CC_MSCC_GSU_TOTAL_CCM` (430) for granted units (line 436-437). Server sends 431 for GSU with 431 for CC-Total-Octets. Mismatch means granted_units is always None.
+
+7. **Final-Unit-Indication wrong code**: Server uses 451 (line 79) but FUI is AVP 430 per RFC 4006.
+
+8. **No Granted-Service-Unit with CC-Input/Output-Octets**: Server only sends CC-Total-Octets (431, wrong code). Per TS 32.299, GSU should contain CC-Total-Octets (421), CC-Input-Octets (412), CC-Output-Octets (414).
+
+### Usage: Who counts bytes per bearer?
+
+- pgw/src/pgw_server.py: `credit_control_initial` is called per bearer creation (line 897-902). No byte counting happens during data transfer.
+- No CCR-U is sent during data transfer. `credit_control_update` is never called.
+- On detach, `credit_control_terminate` is called (line 702) but `used_units` is not populated (hardcoded 0 in server line 436).
+
+### CCR-T on detach
+
+- pgw/src/pgw_server.py line 702: `gy_client.credit_control_terminate(session_id=bearer.gy_session_id)`
+- Server line 436: `sess["used_units"] += 10000` (hardcoded, not from request)
+- Server doesn't parse Used-Service-Unit from CCR-T request
+
+### Behaviour on OCS down
+
+- Client `connect()` catches exception and sets `connected=False` (line 311-314)
+- But `send_ccr` checks `if not self.connected: await self.connect()` (line 361) — reconnects but doesn't resend CER
+- No retry logic for failed CCR
+
+### Quota exhausted
+
+- Server returns `granted_units: 0, validity_time: 0` when quota exhausted (line 432-433)
+- Client sets `session.granted_units = 0` (line 441)
+- No Final-Unit-Indication handling in client
+
+### Validity time expiry
+
+- Server sends validity_time=300 (line 419) for initial, 300 (line 448) for update
+- Client stores `session.validity_time` (line 442)
+- No re-validation timer triggers CCR-U
+
+## Plan
+
+### Phase 1: Fix AVP codes (ocs_client.py + ocs_server.py)
+1. Fix GSU code: 431 (not 430) — both client and server
+2. Fix CC-Total-Octets: 421 (not 431)
+3. Fix CC-Input-Octets: 412 (not 451)
+4. Fix CC-Output-Octets: 414 (not 452)
+5. Fix Used-Service-Unit: 446 (not 438)
+6. Fix Final-Unit-Indication: 430 (not 451)
+7. Remove Result-Code from CCR (client line 367)
+8. Add CC-Input/Output-Octets to GSU in server
+
+### Phase 2: Parse CCR properly (ocs_server.py)
+1. Parse MSCC from request (rating group, service identifier)
+2. Parse Used-Service-Unit from CCR-U/CCR-T
+3. Return granted units in MSCC format (grouped AVP 456 with nested GSU 431)
+
+### Phase 3: Client reconnect + read loop (ocs_client.py)
+1. Add background read loop to detect server drop
+2. Reconnect with CER on drop
+3. Retry failed CCR
+
+### Phase 4: Byte counting + CCR-U (pgw_server.py)
+1. Track bytes per bearer (uplink + downlink)
+2. Send CCR-U when quota threshold reached
+3. Handle validity time expiry with re-validation
+
+### Phase 5: CCR-T with used units (pgw_server.py + ocs_server.py)
+1. Parse Used-Service-Unit from CCR-T request
+2. Deduct used units from subscriber balance
+
+## VM Test Plan
+1. CCR-I: verify CCA contains MSCC with GSU (431) containing CC-Total-Octets (421) with granted units
+2. CCR-U: send update with used units, verify server deducts correctly
+3. CCR-T: send terminate with used units, verify final deduction
+4. OCS restart: verify client detects drop and reconnects
+5. Quota exhausted: verify FUI=TERMINATE in CCA
+6. Validity time: verify re-validation triggers CCR-U
