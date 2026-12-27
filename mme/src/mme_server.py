@@ -836,7 +836,7 @@ def _attach_steps(imsi: str) -> None:
             logger.error("attach flow: no PDN address from PGW for dynamic attach "
                          "IMSI %s; rejecting", imsi)
             _send_downlink_nas(state, attach_reject(0x13))
-            _delete_session(state, imsi)
+            _delete_session(state)
             return
         # static: keep the static IP (already set on state.pdn_ipv4)
         logger.info("attach flow: S11 Create Session Response for IMSI %s, "
@@ -862,7 +862,7 @@ def _attach_steps(imsi: str) -> None:
         if not state.pdn_ipv4:
             logger.error("attach flow: no PDN address for IMSI %s; rejecting", imsi)
             _send_downlink_nas(state, attach_reject(0x13))
-            _delete_session(state, imsi)
+            _delete_session(state)
             return
         accept_msg = attach_accept(
             tai=tai,

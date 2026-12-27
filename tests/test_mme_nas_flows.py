@@ -57,7 +57,8 @@ class S11Stub:
 
     def send_create_session(self, imsi, **kw):
         self.calls.append("create")
-        return 1, self._reply(mme.cause_ie(16), mme.fteid_ie(0x55, "10.0.0.1"))
+        return 1, self._reply(mme.cause_ie(16), mme.fteid_ie(0x55, "10.0.0.1"),
+                              mme.pdn_address_ie("10.60.0.2"))
 
     def send_modify_bearer_request(self, **kw):
         self.calls.append("modify")
