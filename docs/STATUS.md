@@ -2,7 +2,7 @@
 
 | ID | Item | Status | Commit | Evidence | Date |
 |---|---|---|---|---|---|
-| A0 | Baseline | not started | - | - | - |
+| A0 | Baseline | passed locally | 59b04cc | Action plan + STATUS.md committed; no UERANSIM in repo | 2026-12-28 |
 | A1 | SMF_UE_SUBNET | not started | - | - | - |
 | A2 | Registration | not started | - | - | - |
 | A3 | PDU session | not started | - | - | - |
