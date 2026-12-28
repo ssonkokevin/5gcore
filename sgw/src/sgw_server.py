@@ -61,6 +61,7 @@ from s11 import (  # noqa: E402
     IE_SELECTION_MODE, IE_RAT_TYPE, IE_BEARER_CONTEXT,
     IE_CHARGING_CHARACTERISTICS, IE_APN_AMBR, IE_UE_TIME_ZONE,
     IE_EPS_BEARER_ID, IE_BEARER_QOS,
+)
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
