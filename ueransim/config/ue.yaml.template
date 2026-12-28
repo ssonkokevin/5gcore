@@ -1,0 +1,7 @@
+supi: 'imsi-001010000000192'
+key: ${UE_KEY}
+op: ${UE_OPC}
+dnn: 'internet'
+sst: 1
+sd: '010203'
+
