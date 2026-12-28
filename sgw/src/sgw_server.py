@@ -291,18 +291,33 @@ class S11Server:
         # S5/S8-U SGW F-TEID, instance 2, is sent in Create Session Request).
         sgw_s5s8_u_teid = allocate_teid()
 
+        # Extract bearer context from MME request (EPS Bearer ID + Bearer QoS)
+        bearer_ie = find_ie(message, IE_BEARER_CONTEXT)
+        inner_ies = decode_gtpc_ies(bearer_ie.data) if bearer_ie is not None else []
+        eps_bearer_id = 5
+        qci = 9
+        arp = 1
+        for ie in inner_ies:
+            if ie.type == IE_EPS_BEARER_ID and ie.data:
+                eps_bearer_id = ie.data[0]
+            if ie.type == IE_BEARER_QOS and len(ie.data) >= 2:
+                arp = ie.data[0] & 0x0F
+                qci = ie.data[1]
+
         # Forward to PGW-C via S5/S8-C
         pgw_seq = self.next_sequence()
         forward = create_session_request(
             imsi=imsi, apn=apn, rat_type=6,
-            sequence=pgw_seq, pdn_ip=pdn_ipv4)
+            sequence=pgw_seq, pdn_ip=pdn_ipv4,
+            bearer_id=eps_bearer_id, qci=qci, arp=arp)
         forward.header.teid = sgw_s5s8_c_teid
         forward.header.has_teid = True
         # Bearer Context with S5/S8-U SGW F-TEID (instance 2) so the PGW knows
         # which TEID to use in downlink G-PDUs toward the SGW.
+        forward.ies = [ie for ie in forward.ies if ie.type != IE_BEARER_CONTEXT]
         forward.ies.append(bearer_context_ie([
-            eps_bearer_id_ie(5, instance=0),
-            bearer_qos_ie(9, instance=0),
+            eps_bearer_id_ie(eps_bearer_id, instance=0),
+            bearer_qos_ie(qci, arp, instance=0),
             fteid_ie(sgw_s5s8_u_teid, SGW_S5S8_U_IP, instance=2),
         ]))
 
@@ -892,7 +907,7 @@ def _handle_pgw_create_session_response(
             fteid_ie(sgw_s11_teid, "172.30.0.2"),
             pdn_address_ie(pdn_ipv4),
             bearer_context_ie([
-                eps_bearer_id_ie(5, instance=0),
+                eps_bearer_id_ie(eps_bearer_id, instance=0),
                 cause_ie(16, instance=0),
                 # SGW S1-U F-TEID: tells the MME where the eNB sends uplink
                 # user-plane packets (TS 29.274, bearer context).

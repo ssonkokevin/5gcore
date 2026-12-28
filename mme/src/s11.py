@@ -344,9 +344,11 @@ def find_ie_all(message: Gtpv2cMessage, ie_type: int) -> List[Ie]:
 
 
 def create_session_request(imsi: str, apn: str, rat_type: int = 6,
-                           msisdn: Optional[str] = None,
-                           sequence: int = 0,
-                           pdn_ip: Optional[str] = None) -> Gtpv2cMessage:
+                            msisdn: Optional[str] = None,
+                            sequence: int = 0,
+                            pdn_ip: Optional[str] = None,
+                            bearer_id: int = 5,
+                            qci: int = 9, arp: int = 1) -> Gtpv2cMessage:
     ies: List[Ie] = [
         imsi_ie(imsi),
         apn_ie(apn),
@@ -359,6 +361,12 @@ def create_session_request(imsi: str, apn: str, rat_type: int = 6,
         ies.append(pdn_address_ie(pdn_ip))
     if msisdn is not None:
         ies.append(imsi_ie(msisdn, instance=0))  # MSISDN shares IE 701 differently
+    # Bearer Context (TS 29.274 7.2.1) with EPS Bearer ID + Bearer QoS
+    bearer_ies = [
+        eps_bearer_id_ie(bearer_id, instance=0),
+        bearer_qos_ie(qci, arp, instance=0),
+    ]
+    ies.append(bearer_context_ie(bearer_ies, instance=0))
     return Gtpv2cMessage(
         header=Gtpv2cHeader(
             version=GTPV2_VERSION, msg_type=MSG_CREATE_SESSION_REQUEST,
