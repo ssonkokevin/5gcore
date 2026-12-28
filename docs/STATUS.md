@@ -2,8 +2,8 @@
 
 | ID | Item | Status | Commit | Evidence | Date |
 |---|---|---|---|---|---|
-| A0 | Baseline | passed locally | e1c9477 | VM: 5G NFs up; no UERANSIM in repo | 2026-12-28 |
-| A1 | SMF_UE_SUBNET | coded | 5843ea1 | UPF default 10.61.0.0/16; SMF_UE_SUBNET removed | 2026-12-28 |
+| A0 | Baseline | coded | e1c9477 | VM: 5G NFs up; no UERANSIM in repo; PLMN_MNC read by udm/ausf/amf/amf; AMF_SCP_ADDR default scp5g vs s3c-scp | 2026-12-28 |
+| A1 | SMF_UE_SUBNET | coded | f3abac8 | UPF default 10.61.0.0/16; SMF_UE_SUBNET removed; test reads source | 2026-12-28 |
 | A2 | Registration | not started | - | - | - |
 | A3 | PDU session | not started | - | - | - |
 | A4 | Policy from PCF | not started | - | - | - |

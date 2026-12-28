@@ -708,7 +708,6 @@ services:
       - SMF_PORT=7777
       - SMF_REALM=${SMF_REALM:-core.local}
       - SMF_DNN=${SMF_DNN:-internet}
-
       - SMF_PFCP_NODE_ID=${SMF_PFCP_NODE_ID:-smf.core.local}
       - URR_VOLUME_THRESHOLD_BYTES=${URR_VOLUME_THRESHOLD_BYTES:-1048576}
       - URR_TIME_THRESHOLD_SEC=${URR_TIME_THRESHOLD_SEC:-60}
@@ -761,6 +760,7 @@ services:
       - DPI_ENABLED=${DPI_ENABLED:-false}
       - CGNAT_ENABLED=${CGNAT_ENABLED:-true}
       - UPF_UE_SUBNET=${UPF_UE_SUBNET:-10.61.0.0/16}
+      - LOG_LEVEL=${LOG_LEVEL:-info}
     volumes:
       - ./upf/config:/app/config:ro
       - ./upf/src:/app/src
