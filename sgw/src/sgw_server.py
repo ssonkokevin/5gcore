@@ -138,6 +138,8 @@ class PendingCreateSession:
     mme_teid: int
     s5s8_c_teid: int = 0      # SGW's S5/S8-C TEID for this pending create
     s5s8_u_teid: int = 0      # SGW's own S5/S8-U TEID sent to PGW in CSR
+    eps_bearer_id: int = 5    # EPS Bearer ID from the MME's request
+    qci: int = 9
     created_at: float = field(default_factory=time.monotonic)
 
 
@@ -327,7 +329,8 @@ class S11Server:
             mme_seq=seq, pgw_seq=pgw_seq, imsi=imsi,
             mme_addr=addr, mme_teid=message.header.teid or 0,
             s5s8_c_teid=sgw_s5s8_c_teid,
-            s5s8_u_teid=sgw_s5s8_u_teid)
+            s5s8_u_teid=sgw_s5s8_u_teid,
+            eps_bearer_id=eps_bearer_id, qci=qci)
         with pending_lock:
             pending_sessions[pgw_seq] = pending
 
@@ -582,9 +585,11 @@ class GtuForwarder:
 
         self.s1u_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.s1u_sock.bind(("0.0.0.0", s1u_port))
+        self.s1u_sock.settimeout(0.2)  # so stop() can end the listener thread
 
         self.s5s8_u_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.s5s8_u_sock.bind(("0.0.0.0", s5s8_u_port))
+        self.s5s8_u_sock.settimeout(0.2)  # so stop() can end the listener thread
 
         self.running = False
         self._thread_s1u: Optional[threading.Thread] = None
@@ -645,6 +650,8 @@ class GtuForwarder:
         while self.running:
             try:
                 data, addr = self.s1u_sock.recvfrom(65535)
+            except socket.timeout:
+                continue
             except OSError:
                 break
             self._forward_ul(data, addr)
@@ -654,6 +661,8 @@ class GtuForwarder:
         while self.running:
             try:
                 data, addr = self.s5s8_u_sock.recvfrom(65535)
+            except socket.timeout:
+                continue
             except OSError:
                 break
             self._forward_dl(data, addr)
@@ -875,7 +884,8 @@ def _handle_pgw_create_session_response(
     # Create bearer context
     bearer = BearerContext(
         imsi=imsi,
-        eps_bearer_id=5,
+        eps_bearer_id=pending.eps_bearer_id,
+        qci=pending.qci,
         enb_teid=sgw_s1u_teid,  # eNB sends uplink GTP-U to the SGW S1-U TEID
         enb_ip="0.0.0.0",
         enb_port=0,
@@ -907,7 +917,7 @@ def _handle_pgw_create_session_response(
             fteid_ie(sgw_s11_teid, "172.30.0.2"),
             pdn_address_ie(pdn_ipv4),
             bearer_context_ie([
-                eps_bearer_id_ie(eps_bearer_id, instance=0),
+                eps_bearer_id_ie(pending.eps_bearer_id, instance=0),
                 cause_ie(16, instance=0),
                 # SGW S1-U F-TEID: tells the MME where the eNB sends uplink
                 # user-plane packets (TS 29.274, bearer context).

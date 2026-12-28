@@ -235,3 +235,22 @@ docker logs s3c-mme --since 30s 2>&1 | grep -iE "guti|identity request|identity 
 - 3/3 idle/paging/Service Request cycles: PASS
 - DL flush on Modify Bearer: verified
 
+## VM results at fa75bef (phase-1-4g-attach-data), 2026-12-27
+
+- 50-cycle attach/detach soak (`CYCLES=50 STRICT_DATA=1`): PASS, 50/50, no SGW errors.
+- Attach, then detach: PASS (PGW bearer count 0).
+- UE-initiated Service Request from idle: PASS, but only 3 of 4 pings were answered.
+- Paging on downlink data: PASS. DDN 23:47:12.473, Paging .477, Service Request .627, eNB TEID .932, 1 buffered packet delivered.
+- S1 Setup: one soak failed at cycle 15 when the eNB's S1 Setup was lost. docker-proxy on the SCTP port is the likely cause (not proven). fa75bef gives s3c-mme a static IP and points srsenb at it; the soak then passed with that path.
+
+## Known gaps, accepted for Phase 1
+
+- The MME paged a UE that was already reconnecting.
+- One ping of four was lost in the wake-up test. Cause unknown.
+- The MME loses its sessions when it restarts.
+
+## phase-1-4g-followup: NOT TESTED ON VM
+
+- SGW-PGW user plane: at fa75bef, uplink packets went from SGW to PGW without a GTP-U header. This branch adds GTP-U in both directions, with TEIDs allocated by the receiver.
+- At 877189b the SGW raised NameError (`eps_bearer_id`) on every Create Session Response, so no UE could attach. Fixed in the commit that adds this section.
+- The SGW GTP-U listeners now stop cleanly and release their ports.
