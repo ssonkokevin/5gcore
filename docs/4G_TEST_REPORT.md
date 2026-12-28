@@ -234,5 +234,4 @@ docker logs s3c-mme --since 30s 2>&1 | grep -iE "guti|identity request|identity 
 - 50/50 attach/detach soak: PASS (0 failures)
 - 3/3 idle/paging/Service Request cycles: PASS
 - DL flush on Modify Bearer: verified
-- DDN retry after 5s idle: verified
 
