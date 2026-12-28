@@ -132,7 +132,7 @@ def main():
     n4_port = int(os.getenv("PFCP_PORT", "8805"))
     n3_port = int(os.getenv("GTPU_PORT", "2152"))
     tun_name = os.getenv("UPF_TUN_NAME", "gtpu0")
-    ue_subnet = os.getenv("UPF_UE_SUBNET", "10.60.0.0/16")
+    ue_subnet = os.getenv("UPF_UE_SUBNET", "10.61.0.0/16")
     mode = os.getenv("DATA_PATH_MODE", "single_pass")
 
     log.info("Starting custom UPF PFCP control plane (mode=%s, dpdk=%s, dpi=%s, cgnat=%s)",
