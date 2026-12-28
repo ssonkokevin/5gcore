@@ -109,13 +109,14 @@ class BearerContext:
     enb_dl_teid: int       # eNB downlink GTP-U TEID (from Modify Bearer)
     sgw_s1u_teid: int      # SGW S1-U TEID (DL to eNB)
     sgw_s1u_ip: str        # SGW S1-U IP
-    pgw_s5s8_u_teid: int   # S5/S8-U TEID to PGW
+    pgw_s5s8_u_teid: int   # PGW's S5/S8-U TEID (UL: SGW -> PGW)
     pgw_s5s8_u_ip: str     # PGW S5/S8-U IP
     s11_teid: int          # S11 TEID to MME
     s5s8_c_teid: int       # S5/S8-C TEID to PGW (SGW-allocated)
     pdn_ipv4: str
     apn: str
     pgw_s5s8_c_teid: int = 0  # PGW's S5/S8-C TEID from Create Session Response
+    s5s8_u_teid: int = 0      # SGW's own S5/S8-U TEID (DL: PGW -> SGW)
     qci: int = 9
     idle: bool = False
     created_at: float = field(default_factory=time.monotonic)
@@ -135,6 +136,7 @@ class PendingCreateSession:
     mme_addr: Tuple[str, int]
     mme_teid: int
     s5s8_c_teid: int = 0      # SGW's S5/S8-C TEID for this pending create
+    s5s8_u_teid: int = 0      # SGW's own S5/S8-U TEID sent to PGW in CSR
     created_at: float = field(default_factory=time.monotonic)
 
 
@@ -283,6 +285,10 @@ class S11Server:
         sgw_s11_teid = allocate_teid()
         sgw_s5s8_c_teid = allocate_teid()
         sgw_s1u_teid = allocate_teid()
+        # SGW's own S5/S8-U TEID: the PGW uses this TEID in downlink G-PDUs
+        # (TS 29.281 5.1: receiving end allocates the TEID; TS 29.274 7.2.1:
+        # S5/S8-U SGW F-TEID, instance 2, is sent in Create Session Request).
+        sgw_s5s8_u_teid = allocate_teid()
 
         # Forward to PGW-C via S5/S8-C
         pgw_seq = self.next_sequence()
@@ -291,13 +297,19 @@ class S11Server:
             sequence=pgw_seq, pdn_ip=pdn_ipv4)
         forward.header.teid = sgw_s5s8_c_teid
         forward.header.has_teid = True
+        # Bearer Context with S5/S8-U SGW F-TEID (instance 2) so the PGW knows
+        # which TEID to use in downlink G-PDUs toward the SGW.
+        forward.ies.append(bearer_context_ie([
+            fteid_ie(sgw_s5s8_u_teid, SGW_S5S8_U_IP, instance=2),
+        ]))
 
         # Store pending session (awaiting PGW response), keyed by PGW seq
         # so PGW's echo response can be matched back.
         pending = PendingCreateSession(
             mme_seq=seq, pgw_seq=pgw_seq, imsi=imsi,
             mme_addr=addr, mme_teid=message.header.teid or 0,
-            s5s8_c_teid=sgw_s5s8_c_teid)
+            s5s8_c_teid=sgw_s5s8_c_teid,
+            s5s8_u_teid=sgw_s5s8_u_teid)
         with pending_lock:
             pending_sessions[pgw_seq] = pending
 
@@ -593,9 +605,9 @@ class GtuForwarder:
     def register_bearer(self, bearer: BearerContext) -> None:
         with self._forward_lock:
             self._by_enb_teid[bearer.enb_teid] = bearer
-            self._by_pgw_teid[bearer.pgw_s5s8_u_teid] = bearer
-        logger.info("SGW: bearer registered for IMSI %s: eNB-TEID=%d, PGW-TEID=%d",
-                    bearer.imsi, bearer.enb_teid, bearer.pgw_s5s8_u_teid)
+            self._by_pgw_teid[bearer.s5s8_u_teid] = bearer
+        logger.info("SGW: bearer registered for IMSI %s: eNB-TEID=%d, SGW-S5/U-TEID=%d, PGW-TEID=%d",
+                    bearer.imsi, bearer.enb_teid, bearer.s5s8_u_teid, bearer.pgw_s5s8_u_teid)
 
     def remove_bearer(self, imsi: str) -> None:
         with bearers_lock:
@@ -603,7 +615,7 @@ class GtuForwarder:
         if bearer is not None:
             with self._forward_lock:
                 self._by_enb_teid.pop(bearer.enb_teid, None)
-                self._by_pgw_teid.pop(bearer.pgw_s5s8_u_teid, None)
+                self._by_pgw_teid.pop(bearer.s5s8_u_teid, None)
             logger.info("SGW: bearer removed for IMSI %s", imsi)
         else:
             # Bearer not in module store; still clean up forwarder indexes
@@ -629,7 +641,7 @@ class GtuForwarder:
             self._forward_dl(data, addr)
 
     def _forward_ul(self, packet: bytes, src_addr: Tuple[str, int]) -> None:
-        """Forward UL packet from eNB to PGW."""
+        """Forward UL packet from eNB to PGW as GTP-U G-PDU with PGW's TEID."""
         if len(packet) < 8:
             return
         teid = struct.unpack("!I", packet[4:8])[0]
@@ -642,7 +654,7 @@ class GtuForwarder:
         if bearer.enb_ip == "0.0.0.0":
             bearer.enb_ip = src_addr[0]
             bearer.enb_port = src_addr[1]
-        # Strip GTP-U header (8 octets), forward inner IP packet to PGW-U
+        # Strip GTP-U header (8 octets), get inner IP packet
         if packet[1] != 255:                 # not a G-PDU (echo, error ind.)
             return
         offset = 8
@@ -653,7 +665,13 @@ class GtuForwarder:
                 offset += packet[offset] * 4
                 next_type = packet[offset - 1]
         inner = packet[offset:]
-        self.s5s8_u_sock.sendto(inner, (bearer.pgw_s5s8_u_ip, PGW_U_PORT))
+        # Encapsulate as GTP-U G-PDU with PGW's S5/S8-U TEID (TS 29.281 5.1:
+        # receiving end PGW allocated the TEID; TS 29.274 7.2.2: PGW F-TEID
+        # in Create Session Response). PGW looks up bearer by this TEID.
+        gtpu = struct.pack("!BBH", 0x30, 255, len(inner))
+        gtpu += struct.pack("!I", bearer.pgw_s5s8_u_teid)
+        self.s5s8_u_sock.sendto(gtpu + inner,
+                                (bearer.pgw_s5s8_u_ip, PGW_U_PORT))
         self.stats["uplink_packets"] += 1
         self.stats["uplink_bytes"] += len(inner)
 
@@ -679,7 +697,8 @@ class GtuForwarder:
         """Forward DL packet from PGW to eNB."""
         if len(packet) < 8:
             return
-        # DL packets from PGW carry the PGW TEID in the GTP-U header
+        # DL packets from PGW carry the SGW's S5/S8-U TEID in the GTP-U header
+        # (TS 29.281 5.1: SGW, as receiving end, allocated the TEID).
         teid = struct.unpack("!I", packet[4:8])[0]
         with self._forward_lock:
             bearer = self._by_pgw_teid.get(teid)
@@ -850,6 +869,7 @@ def _handle_pgw_create_session_response(
         s11_teid=mme_teid,
         s5s8_c_teid=sgw_s5s8_c_teid,
         pgw_s5s8_c_teid=pgw_s5s8_c_teid,
+        s5s8_u_teid=pending.s5s8_u_teid,
         pdn_ipv4=pdn_ipv4,
         apn=apn,
     )

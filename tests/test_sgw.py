@@ -70,11 +70,13 @@ class GtuForwarderTest(unittest.TestCase):
             sgw_s1u_teid=0x2000, sgw_s1u_ip="172.30.0.2",
             pgw_s5s8_u_teid=0x3000, pgw_s5s8_u_ip="172.30.0.30",
             s11_teid=0x4000, s5s8_c_teid=0x5000,
+            s5s8_u_teid=0x3000,
             pdn_ipv4="10.60.0.2", apn="internet",
         )
         fwd.register_bearer(b)
         self.assertIs(fwd._by_enb_teid[0x1000], b)
         self.assertIs(fwd._by_pgw_teid[0x3000], b)
+        fwd.stop()
 
     def test_remove_bearer(self):
         fwd = GtuForwarder(s1u_port=2152, s5s8_u_port=2153,
@@ -87,6 +89,7 @@ class GtuForwarderTest(unittest.TestCase):
             sgw_s1u_teid=0x2000, sgw_s1u_ip="172.30.0.2",
             pgw_s5s8_u_teid=0x3000, pgw_s5s8_u_ip="172.30.0.30",
             s11_teid=0x4000, s5s8_c_teid=0x5000,
+            s5s8_u_teid=0x3000,
             pdn_ipv4="10.60.0.2", apn="internet",
         )
         fwd.register_bearer(b)
@@ -96,6 +99,7 @@ class GtuForwarderTest(unittest.TestCase):
         fwd.remove_bearer("001010000000191")
         self.assertNotIn(0x1000, fwd._by_enb_teid)
         self.assertNotIn(0x3000, fwd._by_pgw_teid)
+        fwd.stop()
 
 
 class DeleteSessionForwarding(unittest.TestCase):
@@ -242,6 +246,7 @@ class ModifyBearerFlushTest(unittest.TestCase):
         self.forwarder.s1u_sock = MagicMock()
         self.forwarder.s1u_sock.sendto.side_effect = lambda data, addr: \
             self.forwarded.append((data, addr))
+        self.addCleanup(self.forwarder.stop)
         self.server = S11Server("127.0.0.1", 0, 0x2000,
                                forward_sock=mock_sock,
                                gtu_forwarder=self.forwarder)

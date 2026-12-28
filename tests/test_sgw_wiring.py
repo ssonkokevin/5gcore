@@ -71,7 +71,10 @@ def test_early_downlink_is_delivered_after_modify_bearer(monkeypatch):
 
         capture = _Capture(forwarder.s1u_sock)
         forwarder.s1u_sock = capture
-        downlink = struct.pack("!BBHI", 0x30, 255, 4, 4242) + b"ping"
+        # Downlink G-PDU carries SGW's own S5/S8-U TEID (TS 29.281 5.1:
+        # receiving end SGW allocated it; sent in CSR bearer context instance 2).
+        sgw_teid = sgw.bearers[imsi].s5s8_u_teid
+        downlink = struct.pack("!BBHI", 0x30, 255, 4, sgw_teid) + b"ping"
         pgw.sendto(downlink, ("127.0.0.1",
                               forwarder.s5s8_u_sock.getsockname()[1]))
         assert _wait(lambda: sgw.bearers[imsi].dl_buffer)

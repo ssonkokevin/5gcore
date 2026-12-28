@@ -67,6 +67,7 @@ from s11 import (  # noqa: E402
     MSG_DELETE_SESSION_REQUEST, MSG_DELETE_SESSION_RESPONSE,
     MSG_ECHO_REQUEST, MSG_ECHO_RESPONSE,
     decode_message as decode_gtpc_message,
+    decode_ies as decode_gtpc_ies,
     cause_ie, fteid_ie, pdn_address_ie, bearer_context_ie,
     apn_ambr_ie, find_ie, decode_imsi, Gtpv2cError,
     IE_IMSI, IE_CAUSE, IE_F_TEID, IE_PDN_ADDRESS, IE_APN,
@@ -662,6 +663,7 @@ class BearerCtx:
     ip: str
     pgw_teid: int          # PGW S5/S8-U TEID carried in DL GTP-U header
     sgw_s5s8_c_teid: int   # SGW S5/S8-C TEID (echoed in Create Session Response)
+    sgw_s5s8_u_teid: int = 0  # SGW's S5/S8-U TEID from Create Session Request (instance 2)
     gx_session_id: str = ""       # Gx session ID from CCR-I
     pcc_rules: List[Dict] = field(default_factory=list)  # PCC rules from Gx CCA
     qos_rules: List[Dict] = field(default_factory=list)  # QoS rules from Gx CCA
@@ -856,6 +858,19 @@ class S5S8CServer:
             return
 
         sgw_s5s8_c_teid = message.header.teid or 0
+        # Extract SGW's S5/S8-U TEID from the bearer context (instance 2).
+        # TS 29.274 7.2.1: S5/S8-U SGW F-TEID (instance 2) is sent by the SGW
+        # in Create Session Request so the PGW knows which TEID to use in
+        # downlink G-PDUs (TS 29.281 5.1: receiving end allocates the TEID).
+        sgw_s5s8_u_teid = 0
+        bearer_ie_val = find_ie(message, IE_BEARER_CONTEXT)
+        if bearer_ie_val is not None and bearer_ie_val.data:
+            inner_ies = decode_gtpc_ies(bearer_ie_val.data)
+            sgw_fteid_ie = next(
+                (ie for ie in inner_ies if ie.type == IE_F_TEID and ie.instance == 2),
+                None)
+            if sgw_fteid_ie is not None and len(sgw_fteid_ie.data) >= 5:
+                sgw_s5s8_u_teid = struct.unpack("!I", sgw_fteid_ie.data[1:5])[0]
         pgw_teid = allocate_teid()
 
         # Gx: request policy from the PCF before anchoring the bearer.
@@ -880,6 +895,7 @@ class S5S8CServer:
             ip=pdn_ipv4,
             pgw_teid=pgw_teid,
             sgw_s5s8_c_teid=sgw_s5s8_c_teid,
+            sgw_s5s8_u_teid=sgw_s5s8_u_teid,
             gx_session_id=gx_session_id,
         )
         if gx_decision:
@@ -1029,10 +1045,35 @@ class GtuPlane:
                 continue
             except OSError:
                 break
-            # data is the inner IP packet (SGW stripped the GTP-U header)
-            if len(data) < 20:
+            # data is a GTP-U G-PDU from the SGW with PGW's S5/S8-U TEID
+            # (TS 29.281 5.1: PGW as receiving end allocated the TEID).
+            if len(data) < 8:
                 continue
-            self.tun.write(data)
+            if data[1] != 255:                 # not a G-PDU
+                continue
+            teid = struct.unpack("!I", data[4:8])[0]
+            # Look up bearer by PGW's own S5/S8-U TEID
+            bearer = None
+            with bearers_lock:
+                for b in bearers.values():
+                    if b.pgw_teid == teid:
+                        bearer = b
+                        break
+            if bearer is None:
+                self.stats["unknown_teid"] += 1
+                continue
+            # Strip GTP-U header (8 octets), handle optional extension headers
+            offset = 8
+            if data[0] & 0x07:                 # S, PN or E flag set
+                offset = 12
+                next_type = data[11] if data[0] & 0x04 else 0
+                while next_type and offset < len(data) and data[offset]:
+                    offset += data[offset] * 4
+                    next_type = data[offset - 1]
+            inner = data[offset:]
+            if len(inner) < 20:
+                continue
+            self.tun.write(inner)
             self.stats["uplink_packets"] += 1
 
     def _read_dl(self) -> None:
@@ -1048,8 +1089,10 @@ class GtuPlane:
                 self.stats["unknown_teid"] += 1
                 continue
             # Encapsulate as GTP-U T-PDU toward the SGW S5/S8-U listener.
+            # Use SGW's S5/S8-U TEID (TS 29.281 5.1: SGW as receiving end
+            # allocated the TEID; TS 29.274 7.2.1: SGW sends it in CSR).
             gtpu = struct.pack("!BBH", 0x30, 255, len(packet))
-            gtpu += struct.pack("!I", bearer.pgw_teid)
+            gtpu += struct.pack("!I", bearer.sgw_s5s8_u_teid or bearer.pgw_teid)
             try:
                 self.sock.sendto(gtpu + packet, (self.sgw_host, self.sgw_s5s8_u_port))
             except OSError:
