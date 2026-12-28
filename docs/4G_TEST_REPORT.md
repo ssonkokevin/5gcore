@@ -228,3 +228,11 @@ docker logs s3c-mme --since 30s 2>&1 | grep -iE "guti|identity request|identity 
 
 ### Known limitation
 - Point 5: PGW restart loses bearers, no GTP Recovery handling; addresses of attached UEs can be reassigned.
+
+## VM Soak Results (phase-1-4g-standards @ d639448)
+
+- 50/50 attach/detach soak: PASS (0 failures)
+- 3/3 idle/paging/Service Request cycles: PASS
+- DL flush on Modify Bearer: verified
+- DDN retry after 5s idle: verified
+
