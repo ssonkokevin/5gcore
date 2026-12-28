@@ -2,8 +2,8 @@
 
 | ID | Item | Status | Commit | Evidence | Date |
 |---|---|---|---|---|---|
-| A0 | Baseline | passed locally | 59b04cc | Action plan + STATUS.md committed; no UERANSIM in repo | 2026-12-28 |
-| A1 | SMF_UE_SUBNET | not started | - | - | - |
+| A0 | Baseline | passed locally | e1c9477 | VM: 5G NFs up; no UERANSIM in repo | 2026-12-28 |
+| A1 | SMF_UE_SUBNET | coded | 5843ea1 | UPF default 10.61.0.0/16; SMF_UE_SUBNET removed | 2026-12-28 |
 | A2 | Registration | not started | - | - | - |
 | A3 | PDU session | not started | - | - | - |
 | A4 | Policy from PCF | not started | - | - | - |
