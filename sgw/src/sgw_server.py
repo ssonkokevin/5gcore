@@ -55,12 +55,12 @@ from s11 import (  # noqa: E402
     apn_ie, selection_mode_ie, rat_type_ie, pdn_address_ie,
     bearer_context_ie, apn_ambr_ie, charging_characteristics_ie,
     ue_time_zone_ie, find_ie, find_ie_all, create_session_request,
-    delete_session_request,
+    delete_session_request, eps_bearer_id_ie, bearer_qos_ie,
     decode_imsi, Gtpv2cError,
     IE_IMSI, IE_CAUSE, IE_F_TEID, IE_PDN_ADDRESS, IE_APN,
     IE_SELECTION_MODE, IE_RAT_TYPE, IE_BEARER_CONTEXT,
     IE_CHARGING_CHARACTERISTICS, IE_APN_AMBR, IE_UE_TIME_ZONE,
-)
+    IE_EPS_BEARER_ID, IE_BEARER_QOS,
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
@@ -300,6 +300,8 @@ class S11Server:
         # Bearer Context with S5/S8-U SGW F-TEID (instance 2) so the PGW knows
         # which TEID to use in downlink G-PDUs toward the SGW.
         forward.ies.append(bearer_context_ie([
+            eps_bearer_id_ie(5, instance=0),
+            bearer_qos_ie(9, instance=0),
             fteid_ie(sgw_s5s8_u_teid, SGW_S5S8_U_IP, instance=2),
         ]))
 

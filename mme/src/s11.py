@@ -223,6 +223,12 @@ def eps_bearer_id_ie(bearer_id: int, instance: int = 0) -> Ie:
     return Ie(type=IE_EPS_BEARER_ID, instance=instance, data=bytes([bearer_id]))
 
 
+def bearer_qos_ie(qci: int = 9, instance: int = 0) -> Ie:
+    # Minimal Bearer QoS IE (TS 29.274 7.7.6): QCI + priority level + MBR/GBR (0 = best effort)
+    data = bytes([qci, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    return Ie(type=IE_BEARER_QOS, instance=instance, data=data)
+
+
 def fteid_ie(teid: int, ipv4: str, instance: int = 0,
              ipv4_flag: bool = True, ipv6_flag: bool = False) -> Ie:
     octet0 = 0
