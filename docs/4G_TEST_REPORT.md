@@ -249,8 +249,15 @@ docker logs s3c-mme --since 30s 2>&1 | grep -iE "guti|identity request|identity 
 - One ping of four was lost in the wake-up test. Cause unknown.
 - The MME loses its sessions when it restarts.
 
-## phase-1-4g-followup: NOT TESTED ON VM
+## phase-1-4g-followup: tested at 772f716
 
 - SGW-PGW user plane: at fa75bef, uplink packets went from SGW to PGW without a GTP-U header. This branch adds GTP-U in both directions, with TEIDs allocated by the receiver.
 - At 877189b the SGW raised NameError (`eps_bearer_id`) on every Create Session Response, so no UE could attach. Fixed in the commit that adds this section.
 - The SGW GTP-U listeners now stop cleanly and release their ports.
+
+
+## VM results at 772f716, 2026-12-28
+
+- 50-cycle attach/detach soak (CYCLES=50 STRICT_DATA=1): PASS, 50/50, SGW errors 0.
+- Ping after fresh attach: 4/4.
+- Paging on downlink data: PASS. DDN 14:07:17.338, Paging .341, Service Request .709, eNB TEID 14:07:18.013, 1 packet delivered.
