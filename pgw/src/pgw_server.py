@@ -1088,11 +1088,15 @@ class GtuPlane:
             if bearer is None:
                 self.stats["unknown_teid"] += 1
                 continue
+            if bearer.sgw_s5s8_u_teid == 0:
+                logger.warning("PGW: no SGW S5/S8-U TEID for bearer %s, "
+                              "dropping DL packet", bearer.imsi)
+                continue
             # Encapsulate as GTP-U T-PDU toward the SGW S5/S8-U listener.
             # Use SGW's S5/S8-U TEID (TS 29.281 5.1: SGW as receiving end
             # allocated the TEID; TS 29.274 7.2.1: SGW sends it in CSR).
             gtpu = struct.pack("!BBH", 0x30, 255, len(packet))
-            gtpu += struct.pack("!I", bearer.sgw_s5s8_u_teid or bearer.pgw_teid)
+            gtpu += struct.pack("!I", bearer.sgw_s5s8_u_teid)
             try:
                 self.sock.sendto(gtpu + packet, (self.sgw_host, self.sgw_s5s8_u_port))
             except OSError:
