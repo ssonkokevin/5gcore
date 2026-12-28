@@ -70,7 +70,7 @@ IE_APN_RESTRICTION = 96
 IE_UE_TIME_ZONE = 29
 IE_AMBR = 79
 IE_EPS_BEARER_ID = 73
-IE_BEARER_QOS = 97
+IE_BEARER_QOS = 80
 IE_PCO = 117
 
 # Selection mode values (TS 29.274 7.7.122)
@@ -223,9 +223,10 @@ def eps_bearer_id_ie(bearer_id: int, instance: int = 0) -> Ie:
     return Ie(type=IE_EPS_BEARER_ID, instance=instance, data=bytes([bearer_id]))
 
 
-def bearer_qos_ie(qci: int = 9, instance: int = 0) -> Ie:
-    # Minimal Bearer QoS IE (TS 29.274 7.7.6): QCI + priority level + MBR/GBR (0 = best effort)
-    data = bytes([qci, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+def bearer_qos_ie(qci: int = 9, arp: int = 1, instance: int = 0) -> Ie:
+    # TS 29.274 8.15: ARP (1 octet), QCI (1 octet), then four 5-octet bit rates
+    # (MBR-UL, MBR-DL, GBR-UL, GBR-DL) = 20 octets; total 22 octets.
+    data = bytes([arp, qci]) + bytes(20)
     return Ie(type=IE_BEARER_QOS, instance=instance, data=data)
 
 

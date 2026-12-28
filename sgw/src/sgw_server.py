@@ -892,9 +892,11 @@ def _handle_pgw_create_session_response(
             fteid_ie(sgw_s11_teid, "172.30.0.2"),
             pdn_address_ie(pdn_ipv4),
             bearer_context_ie([
+                eps_bearer_id_ie(5, instance=0),
+                cause_ie(16, instance=0),
                 # SGW S1-U F-TEID: tells the MME where the eNB sends uplink
                 # user-plane packets (TS 29.274, bearer context).
-                fteid_ie(sgw_s1u_teid, SGW_S1U_IP),
+                fteid_ie(sgw_s1u_teid, SGW_S1U_IP, instance=0),
             ]),
         ],
     )
