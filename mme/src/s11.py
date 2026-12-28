@@ -69,7 +69,7 @@ IE_SELECTION_MODE = 100
 IE_APN_RESTRICTION = 96
 IE_UE_TIME_ZONE = 29
 IE_AMBR = 79
-IE_BEARER_QOS = 97
+IE_EPS_BEARER_ID = 73
 IE_TFT = 116
 IE_PCO = 117
 
@@ -219,6 +219,10 @@ def cause_ie(cause_value: int, instance: int = 0) -> Ie:
     return Ie(type=IE_CAUSE, instance=instance, data=data)
 
 
+def eps_bearer_id_ie(bearer_id: int, instance: int = 0) -> Ie:
+    return Ie(type=IE_EPS_BEARER_ID, instance=instance, data=bytes([bearer_id]))
+
+
 def fteid_ie(teid: int, ipv4: str, instance: int = 0,
              ipv4_flag: bool = True, ipv6_flag: bool = False) -> Ie:
     octet0 = 0
@@ -359,20 +363,21 @@ def create_session_request(imsi: str, apn: str, rat_type: int = 6,
 
 
 def create_session_response(cause: int, seq: int, teid: int,
-                            pgw_fteid_teid: int, pgw_fteid_ip: str,
-                            sgw_fteid_teid: int, sgw_fteid_ip: str,
-                            pdn_ipv4: str, apn_ambr_ul: int,
-                            apn_ambr_dl: int, bearer_id: int = 5,
-                            instance: int = 0) -> Gtpv2cMessage:
+                             pgw_fteid_teid: int, pgw_fteid_ip: str,
+                             sgw_fteid_teid: int, sgw_fteid_ip: str,
+                             pdn_ipv4: str, apn_ambr_ul: int,
+                             apn_ambr_dl: int, bearer_id: int = 5,
+                             instance: int = 0) -> Gtpv2cMessage:
     bearer_ies: List[Ie] = [
-        Ie(type=IE_IMSI, instance=0, data=b""),  # placeholder, filled below
-        fteid_ie(pgw_fteid_teid, pgw_fteid_ip, instance=instance),
+        eps_bearer_id_ie(bearer_id, instance=0),
+        cause_ie(cause, instance=0),
+        fteid_ie(pgw_fteid_teid, pgw_fteid_ip, instance=2),
         pdn_address_ie(pdn_ipv4, instance=instance),
     ]
     bearer_ie = bearer_context_ie(bearer_ies, instance=instance)
     ies: List[Ie] = [
         cause_ie(cause),
-        fteid_ie(sgw_fteid_teid, sgw_fteid_ip, instance=instance),
+        fteid_ie(sgw_fteid_teid, sgw_fteid_ip, instance=0),
         bearer_ie,
         apn_ambr_ie(apn_ambr_ul, apn_ambr_dl),
     ]

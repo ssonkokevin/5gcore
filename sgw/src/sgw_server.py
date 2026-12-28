@@ -793,7 +793,7 @@ def _handle_pgw_create_session_response(
     # The top-level F-TEID is the sender's S5/S8-C F-TEID, not the PGW S5/S8-U.
     bearer_ie = find_ie(message, IE_BEARER_CONTEXT)
     inner_ies = decode_gtpc_ies(bearer_ie.data) if bearer_ie is not None else []
-    pgw_fteid = next((ie for ie in inner_ies if ie.type == IE_F_TEID), None)
+    pgw_fteid = next((ie for ie in inner_ies if ie.type == IE_F_TEID and ie.instance == 2), None)
     # Top-level F-TEID = PGW's S5/S8-C TEID (Delete Session endpoint)
     pgw_top_fteid = find_ie(message, IE_F_TEID)
     pgw_s5s8_c_teid = (struct.unpack("!I", pgw_top_fteid.data[1:5])[0]
