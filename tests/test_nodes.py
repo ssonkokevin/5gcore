@@ -693,8 +693,8 @@ class AMF(unittest.TestCase):
                 # deactivated (upCnxState=DEACTIVATED) via N11.
                 self.assertEqual(len(calls), 1)
                 method, url, body = calls[0]
-                self.assertEqual(method, "PUT")
-                self.assertIn("sm-contexts/ref-1", url)
+                self.assertEqual(method, "POST")
+                self.assertIn("sm-contexts/ref-1/modify", url)
                 self.assertEqual(body, {"upCnxState": "DEACTIVATED"})
                 self.assertNotIn((repr(peer), 1), self.mod._ue_contexts)
                 idle = self.mod._idle_contexts.get(guti.hex())
@@ -755,8 +755,8 @@ class AMF(unittest.TestCase):
                 # while PDU sessions are retained for CM-IDLE.
                 self.assertEqual(len(calls), 1)
                 method, url, body = calls[0]
-                self.assertEqual(method, "PUT")
-                self.assertIn("sm-contexts/ref-2", url)
+                self.assertEqual(method, "POST")
+                self.assertIn("sm-contexts/ref-2/modify", url)
                 self.assertEqual(body, {"upCnxState": "DEACTIVATED"})
                 self.assertNotIn((repr(registered_peer), 1), self.mod._ue_contexts)
                 self.assertIn(guti.hex(), self.mod._idle_contexts)
@@ -803,8 +803,8 @@ class AMF(unittest.TestCase):
             # while PDU sessions are retained for CM-IDLE.
             self.assertEqual(len(calls), 1)
             method, url, body = calls[0]
-            self.assertEqual(method, "PUT")
-            self.assertIn("sm-contexts/ref-9", url)
+            self.assertEqual(method, "POST")
+            self.assertIn("sm-contexts/ref-9/modify", url)
             self.assertEqual(body, {"upCnxState": "DEACTIVATED"})
             self.assertNotIn((repr(peer), 1), self.mod._ue_contexts)
             idle = self.mod._idle_contexts.get(guti.hex())

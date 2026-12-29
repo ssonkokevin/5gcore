@@ -503,12 +503,17 @@ def _notify_sm_upcnx_state(sm_context_ref: str, state: str) -> None:
     UPF to drop downlink packets but keeps the PDU session and UE IP.
     """
     try:
-        request_json(
-            "PUT",
-            f"{SMF_URL}/nsmf-pdusession/v1/sm-contexts/{sm_context_ref}",
+        status, response = request_json(
+            "POST",
+            f"{SMF_URL}/nsmf-pdusession/v1/sm-contexts/{sm_context_ref}/modify",
             {"upCnxState": state},
             timeout=SMF_TIMEOUT,
         )
+        if status not in (200, 201):
+            logger.warning(
+                "SMF upCnxState %s for %s returned HTTP %s: %s",
+                state, sm_context_ref, status, response,
+            )
     except TransportError as exc:
         logger.warning(
             "SMF upCnxState %s for %s unavailable: %s", state, sm_context_ref, exc

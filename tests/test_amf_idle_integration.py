@@ -19,7 +19,7 @@ import threading
 import time
 import unittest
 from dataclasses import replace
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
@@ -30,7 +30,7 @@ for _src in ("amf", "smf", "upf"):
         sys.path.insert(0, _p)
 
 import amf_server  # noqa: E402
-from smf_server import PFCPClient, SMFEngine, SmContext, UpCnxState  # noqa: E402
+from smf_server import PFCPClient, SMFEngine, SMFHandler, SmContext, UpCnxState  # noqa: E402
 from pfcp_server import PFCPServer  # noqa: E402
 from lib.codecs import ngap as ngap_codec  # noqa: E402
 
@@ -61,38 +61,6 @@ class _LocalPFCPTransport:
         if self.response is None:
             raise TimeoutError("UPF did not answer the PFCP request")
         return self.response
-
-
-class _SmfHttpHandler(BaseHTTPRequestHandler):
-    engine = None
-
-    def do_PUT(self):
-        from urllib.parse import unquote, urlparse
-
-        path = urlparse(self.path).path
-        parts = [unquote(s) for s in path.split("/") if s]
-        ref = None
-        if "sm-contexts" in parts:
-            i = parts.index("sm-contexts")
-            ref = parts[i + 1] if i + 1 < len(parts) else None
-        length = int(self.headers.get("Content-Length", 0) or 0)
-        body = json.loads(self.rfile.read(length)) if length else {}
-        if ref is None:
-            self._send(404, {"cause": "NOT_FOUND"})
-            return
-        response, code = _SmfHttpHandler.engine.update_sm_context(ref, body)
-        self._send(code, response)
-
-    def _send(self, code, body):
-        payload = json.dumps(body).encode("utf-8")
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(payload)))
-        self.end_headers()
-        self.wfile.write(payload)
-
-    def log_message(self, fmt, *args):
-        pass
 
 
 class AmfSmfUpfDeactivationTests(unittest.TestCase):
@@ -176,8 +144,9 @@ class AmfSmfUpfDeactivationTests(unittest.TestCase):
         self.engine.pfcp_client._get_socket = lambda _ip, _port: self.transport
 
         # Real AMF->SMF HTTP server (urllib talks to it over localhost).
-        _SmfHttpHandler.engine = self.engine
-        self.http = ThreadingHTTPServer(("127.0.0.1", 0), _SmfHttpHandler)
+        self.old_smf_handler_engine = SMFHandler.engine
+        SMFHandler.engine = self.engine
+        self.http = ThreadingHTTPServer(("127.0.0.1", 0), SMFHandler)
         threading.Thread(target=self.http.serve_forever, daemon=True).start()
         self.smf_url = "http://127.0.0.1:%d" % self.http.server_address[1]
         self.old_smf_url = amf_server.SMF_URL
@@ -187,6 +156,7 @@ class AmfSmfUpfDeactivationTests(unittest.TestCase):
         amf_server.SMF_URL = self.old_smf_url
         self.http.shutdown()
         self.engine.gtpc_server.stop()
+        SMFHandler.engine = self.old_smf_handler_engine
         try:
             os.unlink(self.topo.name)
         except OSError:
