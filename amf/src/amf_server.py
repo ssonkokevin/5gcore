@@ -183,7 +183,14 @@ UE_CONTEXT_TTL_SECONDS = 300
 IDLE_TTL_SECONDS = 3600
 
 
-def _prune_ue_contexts(now: float) -> None:
+def _prune_ue_contexts(now: float) -> list[str]:
+    """Prune stale registered and expired idle contexts.
+
+    Caller must hold _ue_context_lock. Returns the SMF context refs of expired
+    CM-IDLE sessions; the caller releases them outside the lock so the N11
+    HTTP calls never block while the AMF context lock is held.
+    """
+    release_refs: list[str] = []
     for key, context in list(_ue_contexts.items()):
         if now - context.updated_at > UE_CONTEXT_TTL_SECONDS:
             if context.state == "registered" and context.pdu_sessions:
@@ -192,6 +199,12 @@ def _prune_ue_contexts(now: float) -> None:
     for key, context in list(_idle_contexts.items()):
         if now - context.updated_at > IDLE_TTL_SECONDS:
             _idle_contexts.pop(key, None)
+            release_refs.extend(
+                session["sm_context_ref"]
+                for session in context.pdu_sessions.values()
+                if isinstance(session.get("sm_context_ref"), str)
+            )
+    return release_refs
 
 
 def _idle_key(context: UeContext) -> str:
@@ -202,28 +215,42 @@ def _idle_key(context: UeContext) -> str:
 
 
 def _release_idle_context(context: UeContext) -> None:
-    refs = [
-        session["sm_context_ref"]
-        for session in context.pdu_sessions.values()
-        if isinstance(session.get("sm_context_ref"), str)
-    ]
+    with _ue_context_lock:
+        refs = [
+            session["sm_context_ref"]
+            for session in context.pdu_sessions.values()
+            if isinstance(session.get("sm_context_ref"), str)
+        ]
+        if _idle_contexts.pop(_idle_key(context), None) is None:
+            refs = []
+    # Release SMF sessions outside the lock (N11 HTTP calls may block).
     for ref in refs:
         _release_sm_context(ref)
-    _idle_contexts.pop(_idle_key(context), None)
-    logger.info(
-        "Released CM-IDLE context for RAN UE NGAP ID %s (%d SMF session(s))",
-        context.ran_ue_ngap_id, len(refs),
-    )
+    if refs:
+        logger.info(
+            "Released CM-IDLE context for RAN UE NGAP ID %s (%d SMF session(s))",
+            context.ran_ue_ngap_id, len(refs),
+        )
 
 
 def _release_idle_for_identity(identity: Optional[str]) -> int:
     if not identity:
         return 0
+    refs: list[str] = []
     released = 0
-    for key, context in list(_idle_contexts.items()):
-        if context.supi == identity or context.supi_or_suci == identity:
-            _release_idle_context(context)
-            released += 1
+    with _ue_context_lock:
+        for key, context in list(_idle_contexts.items()):
+            if context.supi == identity or context.supi_or_suci == identity:
+                _idle_contexts.pop(key, None)
+                refs.extend(
+                    session["sm_context_ref"]
+                    for session in context.pdu_sessions.values()
+                    if isinstance(session.get("sm_context_ref"), str)
+                )
+                released += 1
+    # Release SMF sessions outside the lock (N11 HTTP calls may block).
+    for ref in refs:
+        _release_sm_context(ref)
     return released
 
 
@@ -839,16 +866,22 @@ def _handle_initial_ue_message(pdu: bytes, connection: wire.Connection) -> Optio
     )
     with _ue_context_lock:
         now = time.time()
-        _prune_ue_contexts(now)
+        idle_release_refs = _prune_ue_contexts(now)
         _registration_requests += 1
         context_key = (peer, initial.ran_ue_ngap_id)
         if context_key not in _ue_contexts and len(_ue_contexts) >= MAX_PENDING_UE_CONTEXTS:
-            logger.warning(
-                "AMF pending UE context capacity reached; request from %s was not retained",
-                peer,
-            )
-            return None
-        _ue_contexts[context_key] = context
+            rejected = True
+        else:
+            rejected = False
+            _ue_contexts[context_key] = context
+    for ref in idle_release_refs:
+        _release_sm_context(ref)
+    if rejected:
+        logger.warning(
+            "AMF pending UE context capacity reached; request from %s was not retained",
+            peer,
+        )
+        return None
 
     if registration.identity_type != 1:
         try:
@@ -1619,7 +1652,7 @@ def health():
 @app.get("/n2/status")
 def n2_status():
     with _ue_context_lock:
-        _prune_ue_contexts(time.time())
+        idle_release_refs = _prune_ue_contexts(time.time())
         ue_context_count = len(_ue_contexts)
         registration_request_count = _registration_requests
         security_active_count = sum(
@@ -1628,6 +1661,8 @@ def n2_status():
         fully_registered_count = sum(
             context.state == "registered" for context in _ue_contexts.values()
         )
+    for ref in idle_release_refs:
+        _release_sm_context(ref)
     body = {
         "transport": "sctp",
         "enabled": N2_ENABLED,

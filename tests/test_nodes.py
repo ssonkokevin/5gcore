@@ -988,6 +988,42 @@ class AMF(unittest.TestCase):
             self.mod._idle_contexts.pop(guti.hex(), None)
             self.mod._ue_contexts.pop((repr(peer), 1), None)
 
+    def test_idle_expiry_releases_smf_sessions_outside_lock(self):
+        # Expire an idle context through the real prune path; its SMF sessions
+        # must be released outside the context lock.
+        supi = "imsi-001010000000998"
+        guti = bytes(range(111, 122))
+        idle = replace(
+            self._registered_context(("192.0.2.54", 38412)),
+            guti=guti, supi=supi, supi_or_suci=supi,
+            pdu_sessions={1: {"state": "active", "sm_context_ref": "expire-ref",
+                              "ue_ipv4": "10.60.0.54"}},
+            updated_at=time.time() - (self.mod.IDLE_TTL_SECONDS + 10),
+        )
+        self.mod._idle_contexts[guti.hex()] = idle
+        calls = []
+
+        def fake_request_json(method, url, body=None, timeout=None):
+            calls.append((method, url, body))
+            return 200, {"cause": "SUCCESS"}
+
+        try:
+            with mock.patch.object(self.mod, "request_json", side_effect=fake_request_json):
+                with self.mod._ue_context_lock:
+                    refs = self.mod._prune_ue_contexts(time.time())
+                # Real prune path removed the expired context and returned its
+                # refs for release outside the lock (patch still active, lock
+                # already released).
+                self.assertNotIn(guti.hex(), self.mod._idle_contexts)
+                self.assertEqual(refs, ["expire-ref"])
+                for ref in refs:
+                    self.mod._release_sm_context(ref)
+                self.assertTrue(
+                    any(c[1].endswith(
+                        "/nsmf-pdusession/v1/sm-contexts/expire-ref/release") for c in calls)
+                )
+        finally:
+            self.mod._idle_contexts.pop(guti.hex(), None)
 
     def test_registration_complete_sends_initial_context_setup(self):
         peer = ("192.0.2.24", 38412)
