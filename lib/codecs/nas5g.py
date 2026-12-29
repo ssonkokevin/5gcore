@@ -29,12 +29,7 @@ UL_NAS_TRANSPORT = 0x67      # 103 TS 24.501 §8.4.1
 DL_NAS_TRANSPORT = 0x68      # 104 TS 24.501 §8.4.2
 PAYLOAD_CONTAINER_N1_SM = 0x1  # TS 24.501 §9.11.4.12, payload container type
 FIVE_GMM_EPD = 0x7E           # 126
-FIVE_GSM_EPD = 0xEE           # 238, 5G session management
-# UERANSIM encodes the 5GSM EPD as 0b00101110 (0x2E) instead of the
-# TS 24.501 value 0xEE; its decoder treats any non-5GMM EPD as SM.
-# Accept both on decode. Encoding keeps the spec value 0xEE, which
-# UERANSIM receivers also accept as SM.
-FIVE_GSM_EPD_UERANSIM = 0x2E
+FIVE_GSM_EPD = 0x2E           # 46, 5GS session management (TS 24.007 §11.2.3.1A)
 PDU_SESSION_ESTABLISHMENT_REQUEST = 0xC1  # 193 TS 24.501 §8.2.1
 PDU_SESSION_ESTABLISHMENT_ACCEPT = 0xC2   # 194 TS 24.501 §8.2.2
 PDU_SESSION_ESTABLISHMENT_REJECT = 0xC3   # 195 TS 24.501 §8.2.3
@@ -628,7 +623,7 @@ def parse_pdu_session_establishment_request(data: bytes) -> PduSessionEstablishm
     """
     if len(data) < 6:
         raise Nas5gError("5GSM NAS PDU too short for a PDU Session Establishment Request")
-    if data[0] not in (FIVE_GSM_EPD, FIVE_GSM_EPD_UERANSIM):
+    if data[0] != FIVE_GSM_EPD:
         raise Nas5gError("expected 5GSM Extended Protocol Discriminator")
     if data[3] != PDU_SESSION_ESTABLISHMENT_REQUEST:
         raise Nas5gError(f"expected PDU Session Establishment Request, got {message_type_name(data[3])}")
@@ -746,13 +741,13 @@ def pdu_session_establishment_reject(psi: int, pti: int, sm_cause: int) -> bytes
 def pdu_session_release_command(psi: int, pti: int, sm_cause: int = 36) -> bytes:
     """Plain 5GSM PDU Session Release Command; 36 = regular deactivation."""
     _check_sm_header(psi, pti)
-    return bytes([FIVE_GSM_EPD_UERANSIM, psi, pti, PDU_SESSION_RELEASE_COMMAND, sm_cause])
+    return bytes([FIVE_GSM_EPD, psi, pti, PDU_SESSION_RELEASE_COMMAND, sm_cause])
 
 
 def pdu_session_release_reject(psi: int, pti: int, sm_cause: int) -> bytes:
     """Plain 5GSM PDU Session Release Reject (TS 24.501 §8.3.13)."""
     _check_sm_header(psi, pti)
-    return bytes([FIVE_GSM_EPD_UERANSIM, psi, pti, PDU_SESSION_RELEASE_REJECT, sm_cause])
+    return bytes([FIVE_GSM_EPD, psi, pti, PDU_SESSION_RELEASE_REJECT, sm_cause])
 
 
 def dl_nas_transport(psi: int, sm_message: bytes) -> bytes:
@@ -809,7 +804,7 @@ def parse_nas_pdu(data: bytes) -> Tuple[int, Any]:
     """
     if len(data) < 3:
         raise Nas5gError("5GMM NAS PDU too short for a 3-octet header")
-    if data[0] in (FIVE_GSM_EPD, FIVE_GSM_EPD_UERANSIM):
+    if data[0] == FIVE_GSM_EPD:
         if len(data) < 4:
             raise Nas5gError("5GSM NAS PDU too short for a 4-octet header")
         sm_type = data[3]
@@ -829,10 +824,7 @@ def parse_nas_pdu(data: bytes) -> Tuple[int, Any]:
         # UEs carry 5GSM messages inside UL NAS TRANSPORT as an N1 SM
         # payload container; classify by the inner SM message instead.
         container_type, payload, _psi = parse_ul_nas_transport(data)
-        if container_type == PAYLOAD_CONTAINER_N1_SM and payload[:1] in (
-            bytes([FIVE_GSM_EPD]),
-            bytes([FIVE_GSM_EPD_UERANSIM]),
-        ):
+        if container_type == PAYLOAD_CONTAINER_N1_SM and payload[:1] == bytes([FIVE_GSM_EPD]):
             return parse_nas_pdu(payload)
         return msg_type, data[3:]
     # Authentication messages must be plain; unknown types are passed through

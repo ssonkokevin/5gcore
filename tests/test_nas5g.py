@@ -320,7 +320,7 @@ class PduSessionSm(unittest.TestCase):
         # session type 0x91, TV SSC mode 0xA1, LV SM capability,
         # LV-E extended protocol configuration options.
         data = bytes.fromhex(
-            "ee 05 01 c1"
+            "2e 05 01 c1"
             " 00 3f"
             " 91 21"
             " 28 02 0000"
@@ -339,13 +339,13 @@ class PduSessionSm(unittest.TestCase):
 
     def test_establishment_accept_layout(self):
         accept = nas5g.pdu_session_establishment_accept(5, 1, "10.60.0.7")
-        # ee 05 01 c2 | 11 (SSC1/IPv4) | QoS rules LV-E: len 6,
+        # 2e 05 01 c2 | 11 (SSC1/IPv4) | QoS rules LV-E: len 6,
         # rule id 1, len 3, create+default, precedence 255, QFI 9 |
         # session-AMBR LV: len 6, 1 Gbps unit 11 x2 | PDU address
         # 0x29 len 5 type+IPv4 | S-NSSAI 0x22 len 4 sst+sd
         self.assertEqual(
             accept.hex(),
-            "ee0501c2"
+            "2e0501c2"
             "11"
             "000601000330ff09"
             "06" "0b0001" "0b0001"
@@ -358,12 +358,12 @@ class PduSessionSm(unittest.TestCase):
         # octet); a leading filler octet is misparsed as an IEI and
         # crashes the peer ("Bad constructed NAS message", VM 2026-12-13).
         reject = nas5g.pdu_session_establishment_reject(5, 1, 111)
-        self.assertEqual(reject.hex(), "ee0501c36f")
+        self.assertEqual(reject.hex(), "2e0501c36f")
 
     def test_establishment_request_rejects_wrong_type(self):
         with self.assertRaises(nas5g.Nas5gError):
             nas5g.parse_pdu_session_establishment_request(
-                bytes.fromhex("ee0501c211")
+                bytes.fromhex("2e0501c211")
             )
 
     def test_parses_ul_nas_transport_wrapped_establishment_request(self):
@@ -371,27 +371,23 @@ class PduSessionSm(unittest.TestCase):
         # 7e 00 67, container type octet 0x01 (N1 SM), type-6 LV-E
         # payload container holding the plain 5GSM PDU, then optional
         # PDU session ID2 IE (0x12, PSI) and request type IE (0x81).
-        # Both the TS 24.501 SM EPD (0xEE) and the value UERANSIM
-        # actually emits (0x2E) must unwrap to the inner request.
-        for epd in (nas5g.FIVE_GSM_EPD, nas5g.FIVE_GSM_EPD_UERANSIM):
-            with self.subTest(epd=epd):
-                sm = bytes([epd]) + bytes.fromhex("0501c1" "003f" "91" "21" "28020000")
-                transport = (
-                    bytes([0x7E, 0x00, 0x67, 0x01])
-                    + len(sm).to_bytes(2, "big")
-                    + sm
-                    + bytes([0x12, 0x05, 0x81])
-                )
-                container_type, payload, psi = nas5g.parse_ul_nas_transport(transport)
-                self.assertEqual(container_type, nas5g.PAYLOAD_CONTAINER_N1_SM)
-                self.assertEqual(payload, sm)
-                self.assertEqual(psi, 5)
+            sm = bytes([nas5g.FIVE_GSM_EPD]) + bytes.fromhex("0501c1" "003f" "91" "21" "28020000")
+            transport = (
+                bytes([0x7E, 0x00, 0x67, 0x01])
+                + len(sm).to_bytes(2, "big")
+                + sm
+                + bytes([0x12, 0x05, 0x81])
+            )
+            container_type, payload, psi = nas5g.parse_ul_nas_transport(transport)
+            self.assertEqual(container_type, nas5g.PAYLOAD_CONTAINER_N1_SM)
+            self.assertEqual(payload, sm)
+            self.assertEqual(psi, 5)
 
-                msg_type, body = nas5g.parse_nas_pdu(transport)
-                self.assertEqual(msg_type, nas5g.PDU_SESSION_ESTABLISHMENT_REQUEST)
-                self.assertEqual(body.pdu_session_id, 5)
-                self.assertEqual(body.pti, 1)
-                self.assertEqual(body.pdu_session_type, 1)
+            msg_type, body = nas5g.parse_nas_pdu(transport)
+            self.assertEqual(msg_type, nas5g.PDU_SESSION_ESTABLISHMENT_REQUEST)
+            self.assertEqual(body.pdu_session_id, 5)
+            self.assertEqual(body.pti, 1)
+            self.assertEqual(body.pdu_session_type, 1)
 
     def test_protected_downlink_sm_uses_5gmm_outer_epd(self):
         # A protected 5GSM PDU still carries the 5GMM EPD in the

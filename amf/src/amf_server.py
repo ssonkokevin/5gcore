@@ -552,7 +552,8 @@ def _handle_pdu_session_establishment(
             psi, context.ran_ue_ngap_id, reason, cause,
         )
         plain = nas5g_codec.pdu_session_establishment_reject(psi, request.pti, cause)
-        downlink = _protect_and_wrap_downlink(context, plain)
+        downlink = _protect_and_wrap_downlink(
+            context, nas5g_codec.dl_nas_transport(psi, plain))
         if downlink is None:
             return None
         _set_ue_context(
@@ -601,7 +602,7 @@ def _handle_pdu_session_establishment(
             ssc_mode=request.ssc_mode or nas5g_codec.SSC_MODE_1,
         )
         protected_accept = nas5g_codec.protect_downlink(
-            plain_accept,
+            nas5g_codec.dl_nas_transport(psi, plain_accept),
             knas_int=context.knas_int,
             knas_enc=context.knas_enc,
             count=context.dl_count,

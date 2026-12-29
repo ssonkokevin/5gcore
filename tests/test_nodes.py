@@ -539,7 +539,7 @@ class AMF(unittest.TestCase):
             return 200, {}
 
         request = nas5g_codec.parse_pdu_session_establishment_request(
-            bytes.fromhex("ee0501c1" "003f" "91" "21" "28020000")
+            bytes.fromhex("2e0501c1" "003f" "91" "21" "28020000")
         )
         try:
             with mock.patch.object(
@@ -559,7 +559,8 @@ class AMF(unittest.TestCase):
             plain_accept = self._decrypt_downlink(context, protected_accept, 2)
             self.assertEqual(
                 plain_accept,
-                nas5g_codec.pdu_session_establishment_accept(5, 1, "10.60.0.7"),
+                nas5g_codec.dl_nas_transport(
+                    5, nas5g_codec.pdu_session_establishment_accept(5, 1, "10.60.0.7")),
             )
 
             self.assertEqual(len(calls), 1)
@@ -633,7 +634,7 @@ class AMF(unittest.TestCase):
         context = self._registered_context(peer)
         self.mod._ue_contexts[(repr(peer), 1)] = context
         request = nas5g_codec.parse_pdu_session_establishment_request(
-            bytes.fromhex("ee0501c1" "003f" "91" "21")
+            bytes.fromhex("2e0501c1" "003f" "91" "21")
         )
         try:
             with mock.patch.object(
@@ -648,7 +649,10 @@ class AMF(unittest.TestCase):
             self.assertEqual(message.name, "DownlinkNASTransport")
             protected_reject = message.ie("NAS-PDU")
             plain_reject = self._decrypt_downlink(context, protected_reject, 2)
-            self.assertEqual(plain_reject.hex(), "ee0501c36f")
+            self.assertEqual(
+                plain_reject,
+                nas5g_codec.dl_nas_transport(5, bytes.fromhex("2e0501c36f")),
+            )
 
             stored = self.mod._ue_contexts[(repr(peer), 1)]
             self.assertEqual(stored.pdu_sessions, {})
@@ -828,7 +832,7 @@ class AMF(unittest.TestCase):
         connection = type("TestConnection", (), {"peer": peer})()
         context = self._registered_context(peer)
         self.mod._ue_contexts[(repr(peer), 1)] = context
-        # UERANSIM encodes the inner SM EPD as 0x2E, not spec 0xEE.
+        # Inner 5GSM EPD is 0x2E.
         sm = bytes.fromhex("2e0501c1" "003f" "91" "21" "28020000")
         plain_transport = (
             bytes([0x7E, 0x00, 0x67, 0x01])
