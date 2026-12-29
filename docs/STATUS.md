@@ -6,10 +6,10 @@
 | A1 | SMF_UE_SUBNET | coded | f3abac8 | UPF default 10.61.0.0/16; SMF_UE_SUBNET removed; test reads source | 2026-12-28 |
 | A2 | Registration | passed on VM | c20e45c | First registration passed on VM (81f0bde). VM 2026-12-29 at c20e45c: GUTI re-registration, 5 cycles, 0% ping loss, 5 Identity Requests, allocated_count 1 | 2026-12-29 |
 | A3 | PDU session | passed on VM | 81f0bde | VM: ping 4/4, DNS rcode=0 answers=2, HTTP 301, IP pool 10.61.0.0/16 allocated | 2026-12-28 |
-| A4 | Policy from PCF (step 1: session AMBR UL/DL only) | coded, NOT TESTED ON VM | a336755 (fix on a93c592) | a336755 fixes NAS DL-first order and 1/4/16/64/256 unit steps (a93c592 had UL-first and wrong units); A4 tests now decode with pycrate, 9/9 pass (tests/test_a4_ambr.py). Peer full-suite run: 7 known failures (pgw_uplane passed there); local full-suite rerun did not finish in 10 min on a known intermittent test, so no new local full count. AMBR UL/DL PCF->SMF->AMF (NAS unit/value + NGAP bps)->UPF PFCP QER MBR; 1 Gbps fallback; static authSessAmbr removed from default rule. 5QI/ARP/extra QoS deferred (out of scope step 1). VM test prepared, not run (awaiting user) | 2026-12-29 |
-| A5 | PDU release/dereg | passed on VM | 4d0b0bd | VM 2026-12-29: deregistration allocated_count 1->0 (190852a). PDU Session Release (4d0b0bd), 3 cycles: Release Request and Complete, IP changed (.6/.7/.8), allocated_count 1, 0% ping loss. NAS DL NAS Transport 0x2E (08c7562) VM-passed: Accept received, ping 0% loss; with SMF stopped AMF rejects 5GSM cause 111 and UE retries ~1/s; after SMF restart session up, allocated_count 1 | 2026-12-29 |
+| A4 | Policy from PCF (step 1: session AMBR UL/DL only) | passed on VM | 32f2ae1 | VM 2026-12-29 at 32f2ae1: ps-list ambr up[5Mb/s] down[20Mb/s]; download 2461942 B/s; upload 613999 B/s (temporary PCF authSessAmbr 5M/20M, reverted); ps-release 1 -> Release Complete, UE re-created session 1 at 10.61.0.3, allocated_count 1 (blackout 1), ping 4/4. 5QI/ARP/extra QoS deferred (out of scope step 1). Code: a336755 (NAS DL-first + 1/4/16/64/256 units, pycrate tests 9/9) | 2026-12-29 |
+| A5 | PDU release/dereg | passed on VM | 32f2ae1 | VM 2026-12-29 at 32f2ae1: 10/10 ps-release 1 cycles -> 1 session, allocated_count 1 each, final ping 4/4 (0% loss); UE re-establishes its configured session after each release (new IP .3, pool blackout 1). Deregistration evidence stays 190852a (pool 1->0). Earlier 3-cycle evidence (4d0b0bd) superseded | 2026-12-29 |
 | A6 | Idle/service/paging | not started | - | - | - |
-| A7 | Charging Nchf | blocked | - | UPF rejects PFCP Update URR (only Update FAR handled); volume quota cannot be programmed | 2026-12-28 |
+| A7 | Charging Nchf | blocked | - | UPF rejects PFCP Update URR (only Update FAR handled); volume quota cannot be programmed. VM 2026-12-29: SMF release logged vol=95522, time=3600 after ~31 MB traffic (check in A7) | 2026-12-29 |
 | A8 | e2e_5g_attach.sh | not started | - | - | - |
 
 ## Known gaps
@@ -17,6 +17,7 @@
 - One ping of four lost in an idle wake-up test (cause unknown)
 - MME loses sessions on restart
 - UPF rejects PFCP Update URR (only Update FAR handled); volume quota cannot be programmed. Blocks A7.
+- SMF release logged vol=95522, time=3600 after ~31 MB of traffic (charging/volume accounting gap; check in A7).
 - AMF does not send UEContextReleaseCommand after a gNB-initiated UEContextReleaseRequest (TS 38.413 8.3).
 - PDU Session Establishment Accept and Reject: now sent inside DL NAS Transport with 5GSM EPD 0x2E. Verified on VM (08c7562).
 - When the SMF is down, AMF rejects PDU session establishment with 5GSM cause 111 and the UE retries about every second (no back-off).
@@ -36,4 +37,5 @@
 - Default scp5g; service is s3c-scp (profile "scaffold"). AMF code (amf/src/amf_server.py:83-93): USE_SCP defaults False, so AMF connects directly to NRF_ADDR (s3c-nrf:8000). Registration does NOT need AMF_SCP_ADDR unless AMF_USE_SCP=true.
 
 ## 5G test totals
-- Suite: 1089 tests, 8 failures, 0 errors, 8 skipped (same failures as main: 4 test_nodes.py + 3 test_stack_contract.py + 1 flaky test_mme_lppa.py)
+- Suite (2026-12-29, at 32f2ae1): 850 collected, 10 failed, 832 passed, 8 skipped (135s; no hang this run). Failing: test_chf.py::OCSCreditControlTests::test_ocs_credit_control_initial_grants_quota and ::test_ocs_credit_limit_reached (both "OCS connection error: 0 bytes read on a total of 20 expected bytes" - attributable to the uncommitted ocs/src/ocs_client.py CEA-recursion edit, not staged/committed); test_nodes.py::MME::test_health_states_what_is_missing, ::test_lab_rejects_a_bad_imsi, ::test_location_reporting_is_refused_not_dropped, ::test_scope_lists_gaps; test_pgw_uplane.py::RealUserPlaneTest::test_downlink_reaches_the_enb (timeout, flaky/environment); test_stack_contract.py::TestStaticContracts::test_check_stack_passes, ::test_every_compose_variable_is_documented, ::test_mme_is_slg_only.
+- Row check: A0/A1 coded (no VM upgrade); A2/A3 passed on VM at c20e45c/81f0bde (historical, not re-run at 32f2ae1); A4/A5 upgraded on the 2026-12-29 VM run above; A6/A8 not started. No row upgraded without VM output.
