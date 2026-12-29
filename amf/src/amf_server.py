@@ -791,6 +791,7 @@ def _handle_pdu_session_resource_setup_response(pdu: bytes, connection: wire.Con
                     "POST",
                     f"{SMF_URL}/nsmf-pdusession/v1/sm-contexts/{sm_ref}/modify",
                     {
+                        "upCnxState": "ACTIVE",
                         "n2SmInfo": {
                             "anTunnelInfo": {
                                 "ipv4Addr": result.dl_ipv4,
@@ -856,7 +857,15 @@ def _handle_pdu_session_resource_setup_response(pdu: bytes, connection: wire.Con
 def _handle_initial_ue_message(pdu: bytes, connection: wire.Connection) -> Optional[bytes]:
     global _registration_requests
     initial = ngap_codec.parse_initial_ue_message(pdu)
-    registration = nas5g_codec.parse_registration_request(initial.nas_pdu)
+    nas_pdu = initial.nas_pdu
+    try:
+        registration = nas5g_codec.parse_registration_request(nas_pdu)
+    except nas5g_codec.Nas5gError:
+        # Not a Registration Request: it may be an integrity-protected
+        # Service Request from a retained CM-IDLE UE (TS 24.501 §5.6.1).
+        # Try integrity-based lookup against retained contexts; the message
+        # type is inside the ciphered payload so it cannot be inspected here.
+        return _handle_service_request(initial, connection)
     # Do NOT release retained CM-IDLE sessions here: the Registration Request
     # is unauthenticated (it may carry a GUTI, SUCI, or a SUPI that has not
     # yet been confirmed by the AUSF). Release happens after authentication
@@ -930,6 +939,123 @@ def _handle_initial_ue_message(pdu: bytes, connection: wire.Connection) -> Optio
         )
         return downlink
     return _start_authentication(context, registration.supi_or_suci)
+
+
+def _handle_service_request(
+    initial: ngap_codec.InitialUEMessage, connection: wire.Connection
+) -> Optional[bytes]:
+    """UE-triggered Service Request for a retained CM-IDLE UE (TS 24.501 §5.6.1).
+
+    The Service Request is integrity-protected with the UE's retained NAS
+    keys. Iterating the retained CM-IDLE contexts and validating the MAC
+    implicitly identifies the UE (5G-S-TMSI/GUTI): only the matching context
+    holds the key that verifies the message. A message that fails security
+    validation is dropped without resurrecting any UE or touching PFCP state.
+
+    On success the UE context is restored to CM-CONNECTED (keyed by the new
+    RAN/AMF UE NGAP IDs) while preserving SUPI, GUTI, the NAS security
+    context, the PDU sessions and their SMF context references. Stale N3
+    tunnel information from before release is cleared; the gNB supplies a
+    fresh tunnel via PDUSessionResourceSetupResponse, which the SMF converts
+    to a PFCP Session Modification (FORWARD) at the correct point.
+    """
+    peer = repr(getattr(connection, "peer", None))
+    ran_ue_ngap_id = initial.ran_ue_ngap_id
+    nas_pdu = initial.nas_pdu
+
+    with _ue_context_lock:
+        candidates = list(_idle_contexts.items())
+
+    matched = None
+    for key, context in candidates:
+        if context.knas_int is None or context.knas_enc is None:
+            continue
+        try:
+            inner, next_ul_count = nas5g_codec.unprotect_uplink(
+                nas_pdu,
+                knas_int=context.knas_int,
+                knas_enc=context.knas_enc,
+                ul_count=context.ul_count,
+            )
+        except nas5g_codec.Nas5gError:
+            continue  # wrong key or tampered message
+        try:
+            msg_type, _body = nas5g_codec.parse_nas_pdu(inner)
+        except nas5g_codec.Nas5gError:
+            continue
+        if msg_type != nas5g_codec.SERVICE_REQUEST:
+            continue
+        matched = (key, context, next_ul_count)
+        break
+
+    if matched is None:
+        logger.warning(
+            "Service Request from %s matches no retained UE context; dropping",
+            peer,
+        )
+        return None
+
+    key, context, next_ul_count = matched
+
+    # Clear stale N3 tunnel information from before release; the gNB supplies
+    # a fresh tunnel via PDUSessionResourceSetupResponse.
+    sessions = dict(context.pdu_sessions)
+    cleared = False
+    for _psi, session in sessions.items():
+        if session.get("n3_teid") is not None or session.get("n3_ipv4") is not None:
+            sessions[_psi] = {**session, "n3_teid": None, "n3_ipv4": None}
+            cleared = True
+    restored = replace(
+        context,
+        state="registered",
+        cm_idle=False,
+        peer=peer,
+        ran_ue_ngap_id=ran_ue_ngap_id,
+        ul_count=next_ul_count,
+        security_active=True,
+        updated_at=time.time(),
+    )
+    if cleared:
+        restored = replace(restored, pdu_sessions=sessions, updated_at=time.time())
+
+    with _ue_context_lock:
+        _idle_contexts.pop(key, None)
+        _ue_contexts[(peer, ran_ue_ngap_id)] = restored
+
+    logger.info(
+        "Service Request restored CM-CONNECTED context for RAN UE NGAP ID %s "
+        "(GUTI %s, %d PDU session(s))",
+        ran_ue_ngap_id,
+        context.guti.hex() if context.guti else None,
+        len(context.pdu_sessions),
+    )
+
+    # Service Accept, integrity+cipher protected (SHT=2), wrapped in DL NAS
+    # Transport. No new PDU session and no new UE IP are assigned.
+    try:
+        plain = nas5g_codec.service_accept()
+        protected = nas5g_codec.protect_downlink(
+            plain,
+            knas_int=context.knas_int,
+            knas_enc=context.knas_enc,
+            count=context.dl_count,
+            ciphered=True,
+        )
+        downlink = ngap_codec.downlink_nas_transport(
+            context.amf_ue_ngap_id, ran_ue_ngap_id, protected
+        )
+    except (nas5g_codec.Nas5gError, ngap_codec.NgapError) as exc:
+        logger.warning("could not encode Service Accept: %s", exc)
+        return None
+    _set_ue_context(
+        replace(
+            restored,
+            dl_count=(restored.dl_count + 1) & 0xFFFFFF,
+            updated_at=time.time(),
+        ),
+        expected=restored,
+    )
+    return downlink
 
 
 def _start_authentication(context: UeContext, supi_or_suci: str) -> Optional[bytes]:

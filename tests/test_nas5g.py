@@ -206,6 +206,29 @@ class RegistrationRequest(unittest.TestCase):
             nas5g.parse_registration_complete(bytes.fromhex("7e0042"))
 
 
+class ServiceRequest(unittest.TestCase):
+    SR_BYTES = bytes.fromhex("7e006175")  # EPD, plain, Service Request, ngKSI 7 + type 5
+
+    def test_decodes_service_request(self):
+        decoded = nas5g.parse_service_request(self.SR_BYTES)
+        self.assertEqual(decoded.nas_ksi, 7)
+        self.assertEqual(decoded.service_request_type, 5)
+
+    def test_rejects_wrong_message_type_and_truncated_input(self):
+        other = self.SR_BYTES[:2] + bytes([0x42]) + self.SR_BYTES[3:]
+        for data in (other, b"", b"\x7e\x00\x61", b"\x7f\x00\x61\x75"):
+            with self.subTest(data=data), self.assertRaises(nas5g.Nas5gError):
+                nas5g.parse_service_request(data)
+
+    def test_service_accept_layout(self):
+        accept = nas5g.service_accept()
+        self.assertEqual(accept.hex(), "7e0062")
+
+    def test_service_reject_layout(self):
+        reject = nas5g.service_reject(26)  # insufficient resources
+        self.assertEqual(reject.hex(), "7e00631a")
+
+
 class NasSecurityProtection(unittest.TestCase):
     K_INT = bytes.fromhex("00" * 15 + "01")
     K_ENC = bytes.fromhex("00" * 15 + "02")

@@ -389,6 +389,33 @@ def parse_initial_ue_message(data: bytes) -> InitialUEMessage:
     )
 
 
+def initial_ue_message(
+    ran_ue_ngap_id: int,
+    nas_pdu: bytes,
+    user_location: Any,
+) -> bytes:
+    """Encode NGAP InitialUEMessage (initiating, proc 15).
+
+    Carries the RAN UE NGAP ID, the NAS-PDU and the User Location
+    Information. Used by the gNB to signal a new or resumed UE context.
+    """
+    _check_id(ran_ue_ngap_id, 0xFFFFFFFF, "a RAN UE NGAP ID")
+    if not isinstance(nas_pdu, (bytes, bytearray)) or not 1 <= len(nas_pdu) <= MAX_NAS_PDU_LENGTH:
+        raise NgapError(f"a NAS-PDU must contain 1..{MAX_NAS_PDU_LENGTH} octets")
+    return _encode(
+        INITIATING,
+        "InitialUEMessage",
+        [
+            _ie(IE_RAN_UE_NGAP_ID, "reject", "RAN-UE-NGAP-ID", ran_ue_ngap_id),
+            _ie(IE_NAS_PDU, "reject", "NAS-PDU", bytes(nas_pdu)),
+            _ie(IE_USER_LOCATION_INFORMATION, "reject", "UserLocationInformation", user_location),
+            _ie(IE_RRC_ESTABLISHMENT_CAUSE, "ignore", "RRCEstablishmentCause", "emergency"),
+        ],
+        procedure=PROC_INITIAL_UE_MESSAGE,
+        criticality="ignore",
+    )
+
+
 def downlink_nas_transport(
     amf_ue_ngap_id: int,
     ran_ue_ngap_id: int,
@@ -759,6 +786,57 @@ def _transport_layer_address(value: Any) -> str:
     if isinstance(value, (bytes, bytearray)) and len(value) == 4:
         return str(ipaddress.IPv4Address(bytes(value)))
     raise NgapError(f"unsupported transport layer address form: {type(value).__name__}")
+
+
+def pdu_session_resource_setup_response(
+    amf_ue_ngap_id: int,
+    ran_ue_ngap_id: int,
+    pdu_session_id: int,
+    dl_ipv4: str,
+    dl_teid: int,
+    *,
+    qfi: int = 9,
+) -> bytes:
+    """Encode NGAP PDUSessionResourceSetupResponse (successful, proc 29).
+
+    Carries the gNB's downlink NGU tunnel (outer header creation) for one
+    PDU session, used by the AMF to reactivate the user plane after a
+    Service Request.
+    """
+    _check_id(amf_ue_ngap_id, (1 << 40) - 1, "an AMF UE NGAP ID")
+    _check_id(ran_ue_ngap_id, 0xFFFFFFFF, "a RAN UE NGAP ID")
+    _check_id(pdu_session_id, 255, "a PDU session ID")
+    _check_id(qfi, 63, "a QFI")
+    try:
+        packed = ipaddress.IPv4Address(dl_ipv4).packed
+    except ValueError as exc:
+        raise NgapError(f"invalid IPv4 address: {dl_ipv4!r}") from exc
+    transfer = NGAP_IEs.PDUSessionResourceSetupResponseTransfer
+    transfer.reset_val()
+    transfer.set_val({
+        "dLQosFlowPerTNLInformation": {
+            "uPTransportLayerInformation": ("gTPTunnel", {
+                "transportLayerAddress": (int.from_bytes(packed, "big"), 32),
+                "gTP-TEID": int(dl_teid).to_bytes(4, "big"),
+            }),
+            "associatedQosFlowList": [{"qosFlowIdentifier": qfi}],
+        },
+    })
+    return _encode(
+        SUCCESSFUL,
+        "PDUSessionResourceSetupResponse",
+        [
+            _ie(IE_AMF_UE_NGAP_ID, "reject", "AMF-UE-NGAP-ID", amf_ue_ngap_id),
+            _ie(IE_RAN_UE_NGAP_ID, "reject", "RAN-UE-NGAP-ID", ran_ue_ngap_id),
+            _ie(IE_PDU_SESSION_RESOURCE_SETUP_LIST_SURES, "ignore",
+                "PDUSessionResourceSetupListSURes", [{
+                    "pDUSessionID": pdu_session_id,
+                    "pDUSessionResourceSetupResponseTransfer": transfer.to_aper(),
+                }]),
+        ],
+        procedure=PROC_PDU_SESSION_RESOURCE_SETUP,
+        criticality="ignore",
+    )
 
 
 def _decode_response_transfer(value: Any) -> Dict[str, Any]:

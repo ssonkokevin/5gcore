@@ -24,6 +24,9 @@ AUTHENTICATION_FAILURE = 0x59 # 89  TS 24.501 §9.4.1.5
 SECURITY_MODE_COMMAND = 0x5D # 93  TS 24.501 §9.4.3.1
 SECURITY_MODE_COMPLETE = 0x5E # 94  TS 24.501 §9.4.3.2
 SECURITY_MODE_REJECT = 0x5F  # 95  TS 24.501 §9.4.3.3
+SERVICE_REQUEST = 0x61       # 97  TS 24.501 §9.4.2.2
+SERVICE_ACCEPT = 0x62        # 98  TS 24.501 §9.4.2.3
+SERVICE_REJECT = 0x63        # 99  TS 24.501 §9.4.2.4
 FIVEGMM_STATUS = 0x64        # 100 TS 24.501 §9.4.1.13
 UL_NAS_TRANSPORT = 0x67      # 103 TS 24.501 §8.4.1
 DL_NAS_TRANSPORT = 0x68      # 104 TS 24.501 §8.4.2
@@ -91,6 +94,9 @@ MESSAGE_TYPE_NAMES = {
     SECURITY_MODE_COMMAND: "SECURITY MODE COMMAND",
     SECURITY_MODE_COMPLETE: "SECURITY MODE COMPLETE",
     SECURITY_MODE_REJECT: "SECURITY MODE REJECT",
+    SERVICE_REQUEST: "SERVICE REQUEST",
+    SERVICE_ACCEPT: "SERVICE ACCEPT",
+    SERVICE_REJECT: "SERVICE REJECT",
     FIVEGMM_STATUS: "5GMM STATUS",
     UL_NAS_TRANSPORT: "UL NAS TRANSPORT",
     DL_NAS_TRANSPORT: "DL NAS TRANSPORT",
@@ -134,6 +140,17 @@ class RegistrationRequest:
     mobile_identity: Dict[str, Any]
     supi_or_suci: str
     ue_security_capabilities: bytes = b""
+
+
+@dataclass(frozen=True)
+class ServiceRequest:
+    """5GMM Service Request (TS 24.501 §9.4.2.2), decoded after NAS unwrapping.
+
+    nas_ksi: NAS key set identifier carried in the message (TSC + KSI).
+    service_request_type: TS 24.501 §9.11.3.33 value (1-5).
+    """
+    nas_ksi: int
+    service_request_type: int
 
 
 @dataclass(frozen=True)
@@ -307,6 +324,40 @@ def parse_registration_request(data: bytes) -> RegistrationRequest:
         supi_or_suci=_supi_or_suci(mobile_identity) if identity_type == 1 else "",
         ue_security_capabilities=ue_security_capabilities,
     )
+
+
+def parse_service_request(data: bytes) -> ServiceRequest:
+    """Decode a plain (security-unwrapped) 5GMM Service Request (TS 24.501 §9.4.2.2).
+
+    Header: EPD (octet 1), Security header type (octet 2), Message type
+    0x61 (octet 3). Octet 4 packs bits 8-5 = ngKSI (TSC + KSI) and bits
+    4-1 = service request type (TS 24.501 §9.11.3.33). Returns the parsed
+    fields; optional IEs (uplink data status, PDU session status) are not
+    interpreted here.
+    """
+    if len(data) < 4:
+        raise Nas5gError("Service Request too short for header")
+    if data[0] != FIVE_GMM_EPD:
+        raise Nas5gError("expected 5GMM Extended Protocol Discriminator")
+    if data[2] != SERVICE_REQUEST:
+        raise Nas5gError(
+            f"expected Service Request, got {message_type_name(data[2])}"
+        )
+    nas_ksi = (data[3] >> 4) & 0x07
+    service_request_type = data[3] & 0x0F
+    return ServiceRequest(
+        nas_ksi=nas_ksi, service_request_type=service_request_type
+    )
+
+
+def service_accept() -> bytes:
+    """Plain (inner) 5GMM Service Accept (TS 24.501 §9.4.2.3)."""
+    return bytes((FIVE_GMM_EPD, SECURITY_HEADER_PLAIN, SERVICE_ACCEPT))
+
+
+def service_reject(cause: int) -> bytes:
+    """Plain (inner) 5GMM Service Reject (TS 24.501 §9.4.2.4)."""
+    return bytes((FIVE_GMM_EPD, SECURITY_HEADER_PLAIN, SERVICE_REJECT, cause & 0xFF))
 
 
 def _parse_5gs_mobile_identity(value: bytes) -> Dict[str, Any]:
@@ -966,6 +1017,54 @@ def protect_downlink(
     # The security header always carries the 5GMM EPD, even when the
     # ciphered inner message is a 5GSM PDU (whose own EPD stays inside
     # the ciphered payload); receivers dispatch on the outer EPD.
+    return bytes([FIVE_GMM_EPD, sht]) + mac + bytes([sequence_number]) + payload
+
+
+def protect_uplink(
+    plain_nas: bytes,
+    *,
+    knas_int: bytes,
+    knas_enc: Optional[bytes] = None,
+    count: int,
+    ciphered: bool = True,
+) -> bytes:
+    """Wrap a plain inner NAS message for the uplink (mirror of protect_downlink).
+
+    Uses the uplink direction for ciphering and integrity, matching what
+    unprotect_uplink expects.
+    """
+    if not plain_nas:
+        raise Nas5gError("cannot protect an empty NAS message")
+    if knas_int is None or len(knas_int) != 16:
+        raise Nas5gError("K_NAS_int must contain 16 octets")
+    count &= 0xFFFFFF
+    if ciphered:
+        if knas_enc is None or len(knas_enc) != 16:
+            raise Nas5gError("K_NAS_enc must contain 16 octets for ciphered NAS")
+        sht = SECURITY_HEADER_INTEGRITY_CIPHERED
+    else:
+        sht = SECURITY_HEADER_INTEGRITY
+
+    try:
+        from corelib.milenage import nea2_encrypt, nia2_mac
+
+        payload = (
+            nea2_encrypt(knas_enc, count, NAS_BEARER_3GPP, _DIRECTION_UPLINK, bytes(plain_nas))
+            if ciphered
+            else bytes(plain_nas)
+        )
+        sequence_number = count & 0xFF
+        mac = nia2_mac(
+            knas_int,
+            count,
+            NAS_BEARER_3GPP,
+            _DIRECTION_UPLINK,
+            bytes([sequence_number]) + payload,
+        )
+    except Nas5gError:
+        raise
+    except Exception as exc:  # e.g. milenage CryptoUnavailable (no AES backend)
+        raise Nas5gError(f"NAS uplink protection failed: {exc}") from exc
     return bytes([FIVE_GMM_EPD, sht]) + mac + bytes([sequence_number]) + payload
 
 
