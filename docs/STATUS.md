@@ -7,7 +7,7 @@
 | A2 | Registration | coded | this commit | First registration passed on VM (81f0bde). Re-registration with 5G-GUTI FAILED on VM at 190852a (2026-12-29: AMF dropped the request). Identity Request fix unit-tested, not tested on VM | 2026-12-29 |
 | A3 | PDU session | passed on VM | 81f0bde | VM: ping 4/4, DNS rcode=0 answers=2, HTTP 301, IP pool 10.61.0.0/16 allocated | 2026-12-28 |
 | A4 | Policy from PCF | not started | - | - | - |
-| A5 | PDU release/dereg | passed on VM (partial) | 4d0b0bd | VM 2026-12-29: dereg works (allocated 1->0), PDU release AMF/NGAP works, but SMF IP pool not released (allocated 1->2). Known gap | 2026-12-29 |
+| A5 | PDU release/dereg | passed on VM | 4d0b0bd | VM 2026-12-29: dereg works (allocated 1->0); PDU release cycles 1-3: release->complete, allocated_count 1, new IP (.6/.7/.8), ping 0% loss | 2026-12-29 |
 | A6 | Idle/service/paging | not started | - | - | - |
 | A7 | Charging Nchf | blocked | - | UPF rejects PFCP Update URR (only Update FAR handled); volume quota cannot be programmed | 2026-12-28 |
 | A8 | e2e_5g_attach.sh | not started | - | - | - |
