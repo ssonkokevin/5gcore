@@ -32,6 +32,7 @@ PROC_UPLINK_NAS_TRANSPORT = 46
 PROC_PDU_SESSION_RESOURCE_SETUP = 29
 PROC_INITIAL_CONTEXT_SETUP = 14
 PROC_UE_CONTEXT_RELEASE_REQUEST = 42
+PROC_UE_CONTEXT_RELEASE = 41
 
 IE_AMF_UE_NGAP_ID = 10
 IE_AMF_NAME = 1
@@ -46,6 +47,7 @@ IE_SERVED_GUAMI_LIST = 96
 IE_SUPPORTED_TA_LIST = 102
 IE_RRC_ESTABLISHMENT_CAUSE = 90
 IE_USER_LOCATION_INFORMATION = 121
+IE_UE_NGAP_IDS = 114
 IE_PDU_SESSION_RESOURCE_SETUP_LIST_SUREQ = 74
 IE_PDU_SESSION_RESOURCE_SETUP_LIST_SURES = 75
 IE_UE_AGGREGATE_MAXIMUM_BIT_RATE = 110
@@ -679,6 +681,30 @@ def initial_context_setup_request(
                 }),
         ],
         procedure=PROC_INITIAL_CONTEXT_SETUP,
+        criticality="reject",
+    )
+
+
+def ue_context_release_command(
+    amf_ue_ngap_id: int,
+    ran_ue_ngap_id: int,
+    *,
+    cause: Tuple[str, str] = ("nas", "deregister"),
+) -> bytes:
+    """Encode NGAP UEContextReleaseCommand (TS 38.413 §8.3.3, proc 41)."""
+    _check_id(amf_ue_ngap_id, (1 << 40) - 1, "an AMF UE NGAP ID")
+    _check_id(ran_ue_ngap_id, (1 << 32) - 1, "a RAN UE NGAP ID")
+    return _encode(
+        INITIATING,
+        "UEContextReleaseCommand",
+        [
+            _ie(IE_UE_NGAP_IDS, "reject", "UE-NGAP-IDs", ("uE-NGAP-ID-pair", {
+                "aMF-UE-NGAP-ID": amf_ue_ngap_id,
+                "rAN-UE-NGAP-ID": ran_ue_ngap_id,
+            })),
+            _ie(IE_CAUSE, "ignore", "Cause", cause),
+        ],
+        procedure=PROC_UE_CONTEXT_RELEASE,
         criticality="reject",
     )
 

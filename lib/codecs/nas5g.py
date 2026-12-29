@@ -13,6 +13,8 @@ logger = logging.getLogger("nas5g")
 REGISTRATION_REQUEST = 0x41  # 65  TS 24.501 §9.4.1.1
 REGISTRATION_ACCEPT = 0x42   # 66  TS 24.501 §9.4.1.6
 REGISTRATION_COMPLETE = 0x43 # 67  TS 24.501 §9.4.1.7
+DEREGISTRATION_REQUEST = 0x45 # 69  TS 24.501 §8.2.12 (UE originating)
+DEREGISTRATION_ACCEPT = 0x46  # 70  TS 24.501 §8.2.13 (UE originating)
 AUTHENTICATION_REQUEST = 0x56 # 86  TS 24.501 §9.4.1.2
 AUTHENTICATION_RESPONSE = 0x57 # 87  TS 24.501 §9.4.1.3
 AUTHENTICATION_REJECT = 0x58 # 88  TS 24.501 §9.4.1.4
@@ -77,6 +79,8 @@ MESSAGE_TYPE_NAMES = {
     REGISTRATION_REQUEST: "REGISTRATION REQUEST",
     REGISTRATION_ACCEPT: "REGISTRATION ACCEPT",
     REGISTRATION_COMPLETE: "REGISTRATION COMPLETE",
+    DEREGISTRATION_REQUEST: "DEREGISTRATION REQUEST",
+    DEREGISTRATION_ACCEPT: "DEREGISTRATION ACCEPT",
     AUTHENTICATION_REQUEST: "AUTHENTICATION REQUEST",
     AUTHENTICATION_RESPONSE: "AUTHENTICATION RESPONSE",
     AUTHENTICATION_REJECT: "AUTHENTICATION REJECT",
@@ -417,6 +421,23 @@ def parse_registration_complete(data: bytes) -> None:
         raise Nas5gError(
             f"expected Registration Complete, got {message_type_name(data[2])}"
         )
+
+
+def deregistration_is_switch_off(body: bytes) -> bool:
+    """Read the switch-off bit of a UE-originating Deregistration Request.
+
+    ``body`` is what :func:`parse_nas_pdu` returns: the octets after the
+    message type. The de-registration type is the low half of the first
+    octet and bit 4 is "switch off" (TS 24.501 §9.11.3.20).
+    """
+    if not body:
+        raise Nas5gError("Deregistration Request has no de-registration type")
+    return bool(body[0] & 0x08)
+
+
+def deregistration_accept() -> bytes:
+    """Plain 5GMM Deregistration Accept (UE originating), TS 24.501 §8.2.13."""
+    return bytes([FIVE_GMM_EPD, SECURITY_HEADER_PLAIN, DEREGISTRATION_ACCEPT])
 
 
 def _validate_header(data: bytes, expected_type: int) -> None:
