@@ -7,7 +7,7 @@
 | A2 | Registration | passed on VM | 81f0bde | VM 2026-12-28 19:01 EAT: registration, 5G-AKA, Security Mode, Registration Complete, PDU session, UE IP 10.61.0.2 | 2026-12-28 |
 | A3 | PDU session | passed on VM | 81f0bde | VM: ping 4/4, DNS rcode=0 answers=2, HTTP 301, IP pool 10.61.0.0/16 allocated | 2026-12-28 |
 | A4 | Policy from PCF | not started | - | - | - |
-| A5 | PDU release/dereg | coded | this commit | VM 2026-12-28 at 81f0bde FAILED: UE removed its tunnel but SMF pool allocated_count stayed 1 (AMF ignored Deregistration Request). Fix unit-tested, not tested on VM | 2026-12-29 |
+| A5 | PDU release/dereg | passed on VM | 190852a | VM 2026-12-29: allocated_count 1->0, Deregistration Accept, SM context released | 2026-12-29 |
 | A6 | Idle/service/paging | not started | - | - | - |
 | A7 | Charging Nchf | blocked | - | UPF rejects PFCP Update URR (only Update FAR handled); volume quota cannot be programmed | 2026-12-28 |
 | A8 | e2e_5g_attach.sh | not started | - | - | - |
