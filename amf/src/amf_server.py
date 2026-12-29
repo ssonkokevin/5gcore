@@ -977,7 +977,14 @@ def _handle_service_request(
     try:
         service_identity, protected_container = nas5g_codec.parse_initial_service_request(nas_pdu)
     except nas5g_codec.Nas5gError as exc:
-        logger.warning("invalid initial Service Request from %s: %s", peer, exc)
+        # Include the rejected NAS-PDU in the diagnostic. A UE can emit a
+        # second InitialUEMessage during paging/re-establishment; without the
+        # bytes, an unexpected message type cannot be distinguished from a
+        # malformed Service Request or an already-unwrapped NAS message.
+        logger.warning(
+            "invalid initial Service Request from %s: %s (NAS-PDU=%s)",
+            peer, exc, nas_pdu.hex(),
+        )
         return None
     for key, context in candidates:
         if context.knas_int is None or context.knas_enc is None:
