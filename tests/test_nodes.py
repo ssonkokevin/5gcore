@@ -683,7 +683,10 @@ class AMF(unittest.TestCase):
                 reply = self.mod.handle_n2_pdu(
                     ngap_codec.ue_context_release_request(41, 1), connection
                 )
-                self.assertIsNone(reply)
+                message = ngap_codec.parse(reply)
+                self.assertEqual(message.kind, ngap_codec.INITIATING)
+                self.assertEqual(message.name, "UEContextReleaseCommand")
+                self.assertEqual(message.procedure, ngap_codec.PROC_UE_CONTEXT_RELEASE)
                 self.assertEqual(len(calls), 1)
                 self.assertEqual(calls[0][0], "POST")
                 self.assertTrue(
@@ -731,7 +734,10 @@ class AMF(unittest.TestCase):
                     ),
                     release_connection,
                 )
-                self.assertIsNone(reply)
+                message = ngap_codec.parse(reply)
+                self.assertEqual(message.kind, ngap_codec.INITIATING)
+                self.assertEqual(message.name, "UEContextReleaseCommand")
+                self.assertEqual(message.procedure, ngap_codec.PROC_UE_CONTEXT_RELEASE)
                 self.assertEqual(len(calls), 1)
                 self.assertTrue(
                     calls[0][1].endswith(
@@ -740,6 +746,46 @@ class AMF(unittest.TestCase):
                 self.assertNotIn((repr(registered_peer), 1), self.mod._ue_contexts)
         finally:
             self.mod._ue_contexts.pop((repr(registered_peer), 1), None)
+
+    def test_ue_context_release_sends_release_command(self):
+        peer = ("192.0.2.28", 38412)
+        connection = type("TestConnection", (), {"peer": peer})()
+        context = replace(
+            self._registered_context(peer),
+            pdu_sessions={5: {"state": "active", "sm_context_ref": "ref-9",
+                              "ue_ipv4": "10.60.0.9"}},
+        )
+        self.mod._ue_contexts[(repr(peer), 1)] = context
+        calls = []
+
+        def fake_request_json(method, url, body=None, timeout=None):
+            calls.append((method, url, body))
+            return 200, {"cause": "SUCCESS"}
+
+        try:
+            with mock.patch.object(
+                self.mod, "request_json", side_effect=fake_request_json
+            ):
+                reply = self.mod.handle_n2_pdu(
+                    ngap_codec.ue_context_release_request(
+                        41, 1,
+                        cause=("radioNetwork", "user-inactivity"),
+                        pdu_session_ids=(5,),
+                    ),
+                    connection,
+                )
+            self.assertIsNotNone(reply)
+            message = ngap_codec.parse(reply)
+            self.assertEqual(message.kind, ngap_codec.INITIATING)
+            self.assertEqual(message.name, "UEContextReleaseCommand")
+            self.assertEqual(message.procedure, ngap_codec.PROC_UE_CONTEXT_RELEASE)
+            self.assertEqual(len(calls), 1)
+            self.assertTrue(calls[0][1].endswith(
+                "/nsmf-pdusession/v1/sm-contexts/ref-9/release"))
+            self.assertNotIn((repr(peer), 1), self.mod._ue_contexts)
+        finally:
+            self.mod._ue_contexts.pop((repr(peer), 1), None)
+
 
     def test_registration_complete_sends_initial_context_setup(self):
         peer = ("192.0.2.24", 38412)

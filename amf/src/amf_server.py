@@ -1377,7 +1377,11 @@ def _handle_ue_context_release_request(
     )
     for ref in refs:
         _release_sm_context(ref)
-    return None
+    cause = request.cause
+    if cause is None:
+        cause = ("nas", "deregister")
+    return ngap_codec.ue_context_release_command(
+        request.amf_ue_ngap_id, request.ran_ue_ngap_id, cause=cause)
 
 
 def handle_n2_pdu(pdu: bytes, connection: wire.Connection) -> Optional[bytes]:
