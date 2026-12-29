@@ -735,6 +735,32 @@ def _handle_initial_ue_message(pdu: bytes, connection: wire.Connection) -> Optio
             return None
         _ue_contexts[context_key] = context
 
+    if registration.identity_type != 1:
+        try:
+            downlink = ngap_codec.downlink_nas_transport(
+                context.amf_ue_ngap_id,
+                context.ran_ue_ngap_id,
+                nas5g_codec.identity_request(),
+            )
+        except ngap_codec.NgapError as exc:
+            _mark_authentication_failed(context, f"could not encode Identity Request: {exc}")
+            return None
+        if not _set_ue_context(
+            replace(context, state="identity-pending", updated_at=time.time()),
+            expected=context,
+        ):
+            return None
+        logger.info(
+            "Registration with a temporary identity from RAN UE NGAP ID %s; "
+            "sent Identity Request for the SUCI",
+            context.ran_ue_ngap_id,
+        )
+        return downlink
+    return _start_authentication(context, registration.supi_or_suci)
+
+
+def _start_authentication(context: UeContext, supi_or_suci: str) -> Optional[bytes]:
+    """Get a 5G-AKA vector from the AUSF and build the downlink challenge."""
     ausf_url = _discover_ausf_url()
     if not ausf_url:
         _mark_authentication_failed(context, "AUSF not registered with NRF")
@@ -745,7 +771,7 @@ def _handle_initial_ue_message(pdu: bytes, connection: wire.Connection) -> Optio
             "POST",
             f"{ausf_url}/nausf-auth/v1/ue-authentications",
             {
-                "supi_or_suci": registration.supi_or_suci,
+                "supi_or_suci": supi_or_suci,
                 "serving_network_name": SERVING_NETWORK_NAME,
             },
             timeout=AUSF_TIMEOUT,
@@ -793,12 +819,12 @@ def _handle_initial_ue_message(pdu: bytes, connection: wire.Connection) -> Optio
     if not _set_ue_context(challenge_context, expected=context):
         logger.info(
             "discarded stale 5G-AKA challenge for RAN UE NGAP ID %s",
-            initial.ran_ue_ngap_id,
+            context.ran_ue_ngap_id,
         )
         return None
     logger.info(
         "sent 5G-AKA Authentication Request for RAN UE NGAP ID %s",
-        initial.ran_ue_ngap_id,
+        context.ran_ue_ngap_id,
     )
     return downlink
 
@@ -875,6 +901,7 @@ def _handle_uplink_nas_transport(pdu: bytes, connection: wire.Connection) -> Opt
         context = _ue_contexts.get((peer, uplink.ran_ue_ngap_id))
     if (context is None or context.amf_ue_ngap_id != uplink.amf_ue_ngap_id
             or context.state not in (
+                "identity-pending",
                 "authentication-pending",
                 "security-mode-pending",
                 "registration-pending",
@@ -933,6 +960,30 @@ def _handle_uplink_nas_transport(pdu: bytes, connection: wire.Connection) -> Opt
             )
             return
         return _handle_pdu_session_establishment(context, body)
+
+    if context.state == "identity-pending":
+        if msg_type != nas5g_codec.IDENTITY_RESPONSE:
+            _mark_authentication_failed(
+                context,
+                f"expected Identity Response, got {nas5g_codec.message_type_name(msg_type)}",
+            )
+            return
+        try:
+            identity, suci = nas5g_codec.parse_identity_response(body)
+        except nas5g_codec.Nas5gError as exc:
+            _mark_authentication_failed(context, f"invalid Identity Response: {exc}")
+            return
+        updated = replace(
+            context,
+            state="authentication-starting",
+            identity_type=1,
+            mobile_identity=identity,
+            supi_or_suci=suci,
+            updated_at=time.time(),
+        )
+        if not _set_ue_context(updated, expected=context):
+            return
+        return _start_authentication(updated, suci)
 
     if msg_type == nas5g_codec.DEREGISTRATION_REQUEST:
         if context.state != "registered" or sht == nas5g_codec.SECURITY_HEADER_PLAIN:

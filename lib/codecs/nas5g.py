@@ -15,6 +15,8 @@ REGISTRATION_ACCEPT = 0x42   # 66  TS 24.501 §9.4.1.6
 REGISTRATION_COMPLETE = 0x43 # 67  TS 24.501 §9.4.1.7
 DEREGISTRATION_REQUEST = 0x45 # 69  TS 24.501 §8.2.12 (UE originating)
 DEREGISTRATION_ACCEPT = 0x46  # 70  TS 24.501 §8.2.13 (UE originating)
+IDENTITY_REQUEST = 0x5B      # 91  TS 24.501 §8.2.21
+IDENTITY_RESPONSE = 0x5C     # 92  TS 24.501 §8.2.22
 AUTHENTICATION_REQUEST = 0x56 # 86  TS 24.501 §9.4.1.2
 AUTHENTICATION_RESPONSE = 0x57 # 87  TS 24.501 §9.4.1.3
 AUTHENTICATION_REJECT = 0x58 # 88  TS 24.501 §9.4.1.4
@@ -81,6 +83,8 @@ MESSAGE_TYPE_NAMES = {
     REGISTRATION_COMPLETE: "REGISTRATION COMPLETE",
     DEREGISTRATION_REQUEST: "DEREGISTRATION REQUEST",
     DEREGISTRATION_ACCEPT: "DEREGISTRATION ACCEPT",
+    IDENTITY_REQUEST: "IDENTITY REQUEST",
+    IDENTITY_RESPONSE: "IDENTITY RESPONSE",
     AUTHENTICATION_REQUEST: "AUTHENTICATION REQUEST",
     AUTHENTICATION_RESPONSE: "AUTHENTICATION RESPONSE",
     AUTHENTICATION_REJECT: "AUTHENTICATION REJECT",
@@ -233,6 +237,12 @@ def parse_registration_request(data: bytes) -> RegistrationRequest:
     if data[0] != FIVE_GMM_EPD:
         logger.warning("5GMM NAS PDU raw bytes: %s", data.hex())
         raise Nas5gError("expected 5GMM Extended Protocol Discriminator")
+    if (security_header_type(data) == SECURITY_HEADER_INTEGRITY
+            and len(data) > 7 and data[7] == FIVE_GMM_EPD):
+        # A UE that still holds a security context protects the integrity of
+        # its initial message without ciphering it (TS 24.501 §4.4.6). The
+        # MAC is not checked: the AMF authenticates the UE again anyway.
+        data = bytes(data[7:])
     if security_header_type(data) != SECURITY_HEADER_PLAIN:
         logger.warning("5GMM NAS PDU raw bytes: %s", data.hex())
         raise Nas5gError("expected a plain 5GMM NAS PDU")
@@ -266,8 +276,6 @@ def parse_registration_request(data: bytes) -> RegistrationRequest:
     mobile_identity = _parse_5gs_mobile_identity(bytes(data[value_start:value_end]))
 
     identity_type = mobile_identity.get("Type", 0)
-    if identity_type != 1:
-        raise Nas5gError("Registration Request must carry a SUCI, not a stored UE identity")
 
     # UE security capability IE (0x2E, TLV) follows the mobile identity;
     # it is replayed verbatim in the Security Mode Command. Walk the
@@ -295,7 +303,9 @@ def parse_registration_request(data: bytes) -> RegistrationRequest:
         registration_type=registration_type,
         identity_type=identity_type,
         mobile_identity=mobile_identity,
-        supi_or_suci=_supi_or_suci(mobile_identity),
+        # Empty for a temporary identity (5G-GUTI, 5G-S-TMSI): the AMF then
+        # asks for the SUCI with an Identity Request.
+        supi_or_suci=_supi_or_suci(mobile_identity) if identity_type == 1 else "",
         ue_security_capabilities=ue_security_capabilities,
     )
 
@@ -438,6 +448,28 @@ def deregistration_is_switch_off(body: bytes) -> bool:
 def deregistration_accept() -> bytes:
     """Plain 5GMM Deregistration Accept (UE originating), TS 24.501 §8.2.13."""
     return bytes([FIVE_GMM_EPD, SECURITY_HEADER_PLAIN, DEREGISTRATION_ACCEPT])
+
+
+def identity_request() -> bytes:
+    """Plain Identity Request asking for the SUCI (TS 24.501 §8.2.21)."""
+    return bytes([FIVE_GMM_EPD, SECURITY_HEADER_PLAIN, IDENTITY_REQUEST, 0x01])
+
+
+def parse_identity_response(body: bytes) -> Tuple[Dict[str, Any], str]:
+    """Return (mobile identity, SUCI string) from an Identity Response body.
+
+    ``body`` is the octets after the message type: the 5GS mobile identity
+    in LV-E format (TS 24.501 §8.2.22).
+    """
+    if len(body) < 3:
+        raise Nas5gError("Identity Response is too short")
+    length = (body[0] << 8) | body[1]
+    if not 1 <= length <= len(body) - 2:
+        raise Nas5gError("Identity Response mobile identity length is invalid")
+    identity = _parse_5gs_mobile_identity(bytes(body[2:2 + length]))
+    if identity.get("Type") != 1:
+        raise Nas5gError("Identity Response does not carry a SUCI")
+    return identity, _supi_or_suci(identity)
 
 
 def _validate_header(data: bytes, expected_type: int) -> None:
