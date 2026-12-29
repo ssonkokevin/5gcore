@@ -1562,7 +1562,12 @@ class SMFEngine:
         with self.context_lock:
             ctx = next((c for c in self.sm_contexts.values()
                         if c.cp_f_seid == cp_seid), None)
-            if ctx is None or ctx.up_cnx_state != UpCnxState.DEACTIVATED:
+            if ctx is None:
+                log.warning("PFCP Downlink Data Report for unknown CP F-SEID %s", cp_seid)
+                return
+            if ctx.up_cnx_state != UpCnxState.DEACTIVATED:
+                log.warning("ignoring PFCP Downlink Data Report for %s: upCnxState=%s",
+                            ctx.supi, ctx.up_cnx_state.value)
                 return
             supi = ctx.supi
         amf_url = os.getenv("SMF_AMF_URL", "http://s3c-amf:8001").rstrip("/")

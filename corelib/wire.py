@@ -273,9 +273,14 @@ class Server:
             self._thread = None
 
     def send_to(self, peer, pdu: bytes) -> bool:
-        """Send an unsolicited PDU on a currently open peer association."""
+        """Send an unsolicited PDU on a currently open peer association.
+
+        Callers may pass either the socket peer object or its repr string;
+        AMF UE contexts keep the latter as their stable peer key.
+        """
+        peer_key = peer if isinstance(peer, str) else repr(peer)
         with self._active_lock:
-            connection = self._connections_by_peer.get(repr(peer))
+            connection = self._connections_by_peer.get(peer_key)
         if connection is None:
             return False
         try:
