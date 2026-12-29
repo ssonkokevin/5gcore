@@ -182,6 +182,8 @@ class GTPUForwarder:
         self.time_fn = time_fn
         self.burst_seconds = burst_seconds
         self._qer_lock = threading.Lock()
+        self._dl_buffer_lock = threading.Lock()
+        self._pending_dl = {}
         self.ul_forwarded = 0
         self.dl_forwarded = 0
         self.dropped = 0
@@ -348,7 +350,15 @@ class GTPUForwarder:
         far = self._far_for(session, pdr)
         if far is None or far.get("apply_action") != ACTION_FORW:
             self.dropped += 1
-            log.warning("DL FAR for UE IP %s is not FORW; dropping", dst)
+            log.debug("DL FAR for UE IP %s is not FORW; buffering and reporting", dst)
+            key = (session.cp_seid, int(pdr.get("pdr_id", 0)))
+            with self._dl_buffer_lock:
+                queue = self._pending_dl.setdefault(key, [])
+                if len(queue) < 32 and sum(len(item) for item in queue) + len(packet) <= 262144:
+                    queue.append(bytes(packet))
+            report = getattr(self.pfcp, "send_downlink_data_report", None)
+            if report is not None:
+                report(session, int(pdr.get("pdr_id", 0)))
             return
         destination, teid, ipv4 = self.pfcp.far_destination(far)
         if destination != INTERFACE_ACCESS or teid is None or ipv4 is None:
@@ -363,3 +373,14 @@ class GTPUForwarder:
         self._account_usage(session, pdr, "dl", len(packet))
         self.send_n3(encode_gtpu(teid, packet), (ipv4, self.n3_port))
         self.dl_forwarded += 1
+
+    def flush_pending_downlink(self, session) -> int:
+        """Flush bounded packets buffered while a session FAR was DROP."""
+        keys = [key for key in self._pending_dl if key[0] == session.cp_seid]
+        packets = []
+        with self._dl_buffer_lock:
+            for key in keys:
+                packets.extend(self._pending_dl.pop(key, []))
+        for packet in packets:
+            self.handle_n6_packet(packet)
+        return len(packets)

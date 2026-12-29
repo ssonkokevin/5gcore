@@ -639,6 +639,8 @@ class PFCPClient:
         self._reader_keys = set()
         self.usage_reports: List[Dict] = []
         self.on_usage_report = None
+        self.downlink_reports: List[Dict] = []
+        self.on_downlink_report = None
 
     def _get_socket(self, upf_ip: str, upf_port: int) -> socket.socket:
         key = f"{upf_ip}:{upf_port}"
@@ -688,40 +690,68 @@ class PFCPClient:
     def _handle_session_report(self, data: bytes, header: Dict, upf_ip: str) -> None:
         try:
             payload = data[header["header_length"]:]
-            for ie in decode_pfcp_ies(payload):
-                if ie["type"] != 80:
-                    continue
-                entry: Dict[str, Any] = {
+            ies = decode_pfcp_ies(payload)
+            # Acknowledge promptly before invoking CHF/AMF callbacks that may
+            # involve HTTP timeouts on another control-plane interface.
+            response = encode_pfcp_header(
+                57, header["sequence"], 4, seid=header.get("seid")
+            ) + encode_pfcp_ie(19, b"\x01")
+            for key, sock in list(self.sockets.items()):
+                if key.startswith(f"{upf_ip}:"):
+                    sock.send(response)
+                    break
+            report_type = next((ie["data"][0] for ie in ies
+                                if ie["type"] == 39 and ie["data"]), 0)
+            dld = bool(report_type & 0x01)
+            if dld:
+                entry = {
                     "upf_ip": upf_ip,
                     "cp_seid": header.get("seid"),
-                    "urr_id": None,
+                    "pdr_ids": [
+                        int.from_bytes(field_ie["data"][:2], "big")
+                        for ie in ies if ie["type"] == 83
+                        for field_ie in decode_pfcp_ies(ie["data"])
+                        if field_ie["type"] == 56 and len(field_ie["data"]) >= 2
+                    ],
                 }
-                for field_ie in decode_pfcp_ies(ie["data"]):
-                    if field_ie["type"] == 81 and len(field_ie["data"]) >= 4:
-                        entry["urr_id"] = int.from_bytes(field_ie["data"][:4], "big")
-                    elif field_ie["type"] == 66 and field_ie["data"]:
-                        raw = field_ie["data"]
-                        flags = raw[0]
-                        offset = 1
-                        for name, bit in (
-                            ("total_octets", 0x01), ("ul_octets", 0x02),
-                            ("dl_octets", 0x04), ("total_packets", 0x08),
-                            ("ul_packets", 0x10), ("dl_packets", 0x20),
-                        ):
-                            if flags & bit and offset + 8 <= len(raw):
-                                entry[name] = int.from_bytes(raw[offset:offset + 8], "big")
-                                offset += 8
-                self.usage_reports.append(entry)
-                log.info(
-                    "PFCP usage report from UPF %s SEID=%s URR=%s UL=%s DL=%s octets",
-                    upf_ip, entry["cp_seid"], entry["urr_id"],
-                    entry.get("ul_octets", 0), entry.get("dl_octets", 0),
-                )
-                if self.on_usage_report is not None:
-                    try:
+                self.downlink_reports.append(entry)
+                log.info("PFCP Downlink Data Report from UPF %s SEID=%s PDRs=%s",
+                         upf_ip, entry["cp_seid"], entry["pdr_ids"])
+                if self.on_downlink_report is not None:
+                    self.on_downlink_report(entry)
+            else:
+                for ie in ies:
+                    if ie["type"] != 80:
+                        continue
+                    entry: Dict[str, Any] = {
+                        "upf_ip": upf_ip,
+                        "cp_seid": header.get("seid"),
+                        "urr_id": None,
+                    }
+                    for field_ie in decode_pfcp_ies(ie["data"]):
+                        if field_ie["type"] == 81 and len(field_ie["data"]) >= 4:
+                            entry["urr_id"] = int.from_bytes(field_ie["data"][:4], "big")
+                        elif field_ie["type"] == 66 and field_ie["data"]:
+                            raw = field_ie["data"]
+                            flags = raw[0]
+                            offset = 1
+                            for name, bit in (
+                                ("total_octets", 0x01), ("ul_octets", 0x02),
+                                ("dl_octets", 0x04), ("total_packets", 0x08),
+                                ("ul_packets", 0x10), ("dl_packets", 0x20),
+                            ):
+                                if flags & bit and offset + 8 <= len(raw):
+                                    entry[name] = int.from_bytes(raw[offset:offset + 8], "big")
+                                    offset += 8
+                    self.usage_reports.append(entry)
+                    log.info(
+                        "PFCP usage report from UPF %s SEID=%s URR=%s UL=%s DL=%s octets",
+                        upf_ip, entry["cp_seid"], entry["urr_id"],
+                        entry.get("ul_octets", 0), entry.get("dl_octets", 0),
+                    )
+                    if self.on_usage_report is not None:
                         self.on_usage_report(entry)
-                    except Exception:
-                        log.exception("usage report handler failed")
+
         except Exception:
             log.warning("failed to parse PFCP Session Report from UPF %s", upf_ip, exc_info=True)
     
@@ -1516,6 +1546,7 @@ class SMFEngine:
         self.upf_selector = UPFSelector(config.get("upf", {}).get("topology_file", UPF_TOPOLOGY_PATH))
         self.pfcp_client = PFCPClient(config.get("n4", {}))
         self.pfcp_client.on_usage_report = self._on_pfcp_usage_report
+        self.pfcp_client.on_downlink_report = self._on_pfcp_downlink_report
         self.gtpc_server = GTPv2CServer(config.get("gtpc", {}), self)
         self.context_lock = threading.Lock()
         # Converged charging (Option B): SMF is the Nchf consumer (CTF).
@@ -1525,6 +1556,30 @@ class SMFEngine:
         self.chf_port = int(config.get("chf_port") or os.getenv("SMF_CHF_PORT") or 8080)
         self.nchf_client = NchfClient(self.chf_addr, self.chf_port)
         self._register_with_nrf()
+
+    def _on_pfcp_downlink_report(self, entry: Dict) -> None:
+        cp_seid = entry.get("cp_seid")
+        with self.context_lock:
+            ctx = next((c for c in self.sm_contexts.values()
+                        if c.cp_f_seid == cp_seid), None)
+            if ctx is None or ctx.up_cnx_state != UpCnxState.DEACTIVATED:
+                return
+            supi = ctx.supi
+        amf_url = os.getenv("SMF_AMF_URL", "http://s3c-amf:8001").rstrip("/")
+        try:
+            response = requests.post(
+                f"{amf_url}/namf-comm/v1/ue-contexts/{supi}/paging",
+                json={"source": "pfcp-downlink-data-report",
+                      "pduSessionId": ctx.pdu_session_id},
+                timeout=3,
+            )
+            if response.status_code >= 400:
+                log.warning("AMF paging request failed for %s: HTTP %s %s",
+                            supi, response.status_code, response.text[:200])
+            else:
+                log.info("AMF paging triggered for %s from PFCP Downlink Data Report", supi)
+        except requests.RequestException as exc:
+            log.warning("AMF paging request failed for %s: %s", supi, exc)
     
     def _on_pfcp_usage_report(self, entry: Dict) -> None:
         cp_seid = entry.get("cp_seid")

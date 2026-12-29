@@ -229,6 +229,7 @@ class Server:
         self._stop = threading.Event()
         self._active_lock = threading.Lock()
         self._active: Set[socket.socket] = set()
+        self._connections_by_peer = {}
         self.connections = 0
         self.messages_in = 0
         self.messages_out = 0
@@ -271,6 +272,19 @@ class Server:
             self._thread.join(timeout=2.0)
             self._thread = None
 
+    def send_to(self, peer, pdu: bytes) -> bool:
+        """Send an unsolicited PDU on a currently open peer association."""
+        with self._active_lock:
+            connection = self._connections_by_peer.get(repr(peer))
+        if connection is None:
+            return False
+        try:
+            connection.send(pdu)
+            self.messages_out += 1
+            return True
+        except (WireError, OSError):
+            return False
+
     def _accept_loop(self) -> None:
         while not self._stop.is_set():
             try:
@@ -300,6 +314,8 @@ class Server:
     def _serve(self, sock: socket.socket, peer) -> None:
         connection = Connection(sock, self.carrier)
         connection.peer = peer
+        with self._active_lock:
+            self._connections_by_peer[repr(peer)] = connection
         try:
             while not self._stop.is_set():
                 pdu = connection.receive()
@@ -316,13 +332,18 @@ class Server:
                     logger.exception("%s: handler failed for %s", self.name, peer)
                     continue
                 if answer is not None:
-                    connection.send(answer)
-                    self.messages_out += 1
+                    responses = answer if isinstance(answer, (list, tuple)) else (answer,)
+                    for response in responses:
+                        if response is not None:
+                            connection.send(response)
+                            self.messages_out += 1
         except (WireError, OSError):
             pass
         finally:
             with self._active_lock:
                 self._active.discard(sock)
+                if self._connections_by_peer.get(repr(peer)) is connection:
+                    self._connections_by_peer.pop(repr(peer), None)
             connection.close()
             if self.on_close is not None:
                 try:

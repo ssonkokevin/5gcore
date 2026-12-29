@@ -316,13 +316,44 @@ class URRReportingTests(unittest.TestCase):
         session = self.server.sessions[self.context.up_f_seid]
         self.ul_teid = session.pdrs[1]["local_fteid"]["teid"]
         self.clock = [1000.0]
+        self.forwarded_dl = []
         self.forwarder = GTPUForwarder(
             self.server,
-            send_n3=lambda data, addr: None,
+            send_n3=lambda data, addr: self.forwarded_dl.append((data, addr)),
             inject_n6=lambda packet: None,
             time_fn=lambda: self.clock[0],
         )
         return session
+
+    def test_dropped_far_buffers_packet_and_reports_downlink_data_once(self):
+        from corelib.pfcp import decode_header, decode_ies
+
+        session = self._establish({})
+        _, pdr = self.server.lookup_by_ue_ipv4(UE_IP)
+        pdr_id = pdr["pdr_id"]
+        session.fars[pdr["far_id"]]["apply_action"] = 1
+        packet = ipv4_packet("8.8.8.8", UE_IP)
+        self.forwarder.handle_n6_packet(packet)
+        self.forwarder.handle_n6_packet(packet)
+        self.assertEqual(len(self.reports), 1)
+        header = decode_header(self.reports[0][0])
+        self.assertEqual(header["message_type"], 56)
+        fields = decode_ies(self.reports[0][0][header["header_length"]:])
+        self.assertEqual(next(ie["data"] for ie in fields if ie["type"] == 39), b"\x01")
+        group = next(ie["data"] for ie in fields if ie["type"] == 83)
+        pdr_ie = next(ie["data"] for ie in decode_ies(group) if ie["type"] == 56)
+        self.assertEqual(int.from_bytes(pdr_ie, "big"), pdr_id)
+        self.assertEqual(len(self.forwarder._pending_dl[(session.cp_seid, pdr_id)]), 2)
+
+        session.fars[pdr["far_id"]]["apply_action"] = 2
+        session.fars[pdr["far_id"]]["forwarding_parameters"] = [
+            {"type": 42, "data": b"\x00"},
+            {"type": 84, "data": b"\x01\x00" + (999).to_bytes(4, "big")
+             + socket.inet_aton("203.0.113.1")},
+        ]
+        self.assertEqual(self.forwarder.flush_pending_downlink(session), 2)
+        self.assertEqual(len(self.forwarded_dl), 2)
+        self.assertEqual(decode_gtpu(self.forwarded_dl[0][0]).payload, packet)
 
     def _decoded_report(self, packet):
         from corelib.pfcp import decode_header, decode_ies
@@ -450,6 +481,36 @@ class PFCPUsageReportDemuxTests(unittest.TestCase):
             self.assertEqual(entry["dl_octets"], 100)
             self.assertEqual(entry["ul_packets"], 3)
             self.assertEqual(entry["dl_packets"], 2)
+        finally:
+            stop.set()
+            thread.join(timeout=2)
+
+    def test_downlink_report_is_delivered_once_per_idle_pdr(self):
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+        probe.close()
+        server = PFCPServer(node_id="upf.test.local", n4_address="127.0.0.1",
+                            n3_address="127.0.0.1")
+        stop = threading.Event()
+        thread = threading.Thread(target=server.serve_forever,
+                                  args=("127.0.0.1", port, stop), daemon=True)
+        thread.start()
+        collected = []
+        client = PFCPClient({})
+        client.on_downlink_report = collected.append
+        try:
+            self.assertTrue(client.association_setup("127.0.0.1", port))
+            target = client._get_socket("127.0.0.1", port).getsockname()
+            session = SimpleNamespace(cp_seid=424242, peer=target,
+                                      downlink_reported_pdrs=set())
+            self.assertTrue(server.send_downlink_data_report(session, 17))
+            self.assertFalse(server.send_downlink_data_report(session, 17))
+            deadline = time.time() + 3
+            while not collected and time.time() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(collected, [{"upf_ip": "127.0.0.1",
+                                         "cp_seid": 424242, "pdr_ids": [17]}])
         finally:
             stop.set()
             thread.join(timeout=2)

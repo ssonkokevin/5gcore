@@ -91,6 +91,7 @@ def gtpu_listener(port, stop, pfcp_server, tun_fd, forwarder_ready=None):
         os.write(tun_fd, packet)
 
     forwarder = GTPUForwarder(pfcp_server, send_n3, inject_n6, n3_port=port)
+    pfcp_server.on_session_modified = forwarder.flush_pending_downlink
     if forwarder_ready is not None:
         forwarder_ready(forwarder)
     log.info("GTP-U/N3 listener on UDP %s", port)

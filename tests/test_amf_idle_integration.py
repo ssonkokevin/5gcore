@@ -1,4 +1,4 @@
-"""AMF -> SMF -> UPF user-plane deactivation on AN release (CM-IDLE).
+﻿"""AMF -> SMF -> UPF user-plane deactivation on AN release (CM-IDLE).
 
 Drives the real AMF handler (handle_n2_pdu), the real SMF engine
 (update_sm_context), and a real UPF PFCP server (PFCPServer/PFCPClient)
@@ -432,6 +432,8 @@ class AmfSmfUpfServiceRequestTests(unittest.TestCase):
                     "state": "active",
                     "sm_context_ref": SR_REF,
                     "ue_ipv4": SR_UE_IP,
+                    "cn_ipv4": self.ctx.upf_n3_ipv4,
+                    "cn_teid": int(self.ctx.upf_n3_teid),
                     "n3_teid": SR_STALE_TEID,
                     "n3_ipv4": SR_STALE_IP,
                 }
@@ -456,12 +458,20 @@ class AmfSmfUpfServiceRequestTests(unittest.TestCase):
         inner = bytes(
             (nas5g_codec.FIVE_GMM_EPD, 0, nas5g_codec.SERVICE_REQUEST, (7 << 4) | 2)
         )
-        return nas5g_codec.protect_uplink(
+        protected = nas5g_codec.protect_uplink(
             inner,
             knas_int=SR_K_INT,
             knas_enc=SR_K_ENC,
             count=ul_count,
             ciphered=True,
+        )
+        container = protected[2:]  # MAC || sequence || ciphered initial NAS message
+        identity = b"\xf4" + SR_GUTI[-6:]
+        return (
+            bytes((nas5g_codec.FIVE_GMM_EPD, nas5g_codec.SECURITY_HEADER_PLAIN,
+                   nas5g_codec.SERVICE_REQUEST, inner[3]))
+            + len(identity).to_bytes(2, "big") + identity
+            + b"\x71" + len(container).to_bytes(2, "big") + container
         )
 
     def _initial_ue_message(self, nas_pdu: bytes) -> bytes:
@@ -488,10 +498,11 @@ class AmfSmfUpfServiceRequestTests(unittest.TestCase):
         )()
         reply = amf_server.handle_n2_pdu(ium, connection)
 
-        # Call 1: the AMF restores the CM-CONNECTED context and returns a
-        # protected Service Accept (no SMF call yet — no N3 tunnel is known).
+        # AMF sends a protected Service Accept then asks the gNB to rebuild
+        # the retained PDU session's N3 tunnel.
         self.assertIsNotNone(reply)
-        message = ngap_codec.parse(reply)
+        self.assertIsInstance(reply, list)
+        message = ngap_codec.parse(reply[0])
         self.assertEqual(message.name, "DownlinkNASTransport")
         self.assertEqual(message.procedure, ngap_codec.PROC_DOWNLINK_NAS_TRANSPORT)
         nas_pdu = message.ie("NAS-PDU")
@@ -500,6 +511,13 @@ class AmfSmfUpfServiceRequestTests(unittest.TestCase):
         # type is inside the ciphered payload.
         self.assertEqual(nas_pdu[0], nas5g_codec.FIVE_GMM_EPD)
         self.assertEqual(nas_pdu[1] & 0x0F, nas5g_codec.SECURITY_HEADER_INTEGRITY_CIPHERED)
+        setup = ngap_codec.parse(reply[1])
+        self.assertEqual(setup.name, "InitialContextSetupRequest")
+        ics_response = ngap_codec.initial_context_setup_response(SR_AMF_ID, SR_RAN_ID)
+        session_setup = amf_server.handle_n2_pdu(ics_response, connection)
+        self.assertEqual(len(session_setup), 1)
+        self.assertEqual(ngap_codec.parse(session_setup[0]).name,
+                         "PDUSessionResourceSetupRequest")
 
         # Context restored to active, keyed by the (new) RAN/AMF UE NGAP IDs.
         self.assertNotIn(SR_GUTI.hex(), amf_server._idle_contexts)
@@ -553,6 +571,7 @@ class AmfSmfUpfServiceRequestTests(unittest.TestCase):
         far = self.server.sessions[self.ctx.up_f_seid].fars[self.ctx.dl_far_id]
         self.assertEqual(far["apply_action"], 1)  # still DROP
 
+
     def test_service_request_failed_security_does_not_resurrect_ue(self):
         # Tamper with the MAC: no context validates, nothing changes.
         protected = bytearray(self._build_protected_service_request(0))
@@ -565,4 +584,41 @@ class AmfSmfUpfServiceRequestTests(unittest.TestCase):
         self.assertIn(SR_GUTI.hex(), amf_server._idle_contexts)
         far = self.server.sessions[self.ctx.up_f_seid].fars[self.ctx.dl_far_id]
         self.assertEqual(far["apply_action"], 1)  # still DROP
+
+class AmfPagingTests(unittest.TestCase):
+    def test_downlink_report_page_sends_ngap_paging_on_retained_peer(self):
+        from types import SimpleNamespace
+
+        sent = []
+
+        class FakeN2:
+            def send_to(self, peer, pdu):
+                sent.append((peer, pdu))
+                return True
+
+        peer = "('192.0.2.26', 38412)"
+        context = SimpleNamespace(
+            supi="imsi-001010000000191",
+            guti=SR_GUTI,
+            peer=peer,
+        )
+        old_server = amf_server._n2_server
+        old_idle = dict(amf_server._idle_contexts)
+        amf_server._n2_server = FakeN2()
+        amf_server._idle_contexts[SR_GUTI.hex()] = context
+        amf_server._paging_last_at.pop(context.supi, None)
+        try:
+            result = amf_server.page_idle_ue(context.supi, {"source": "test"})
+            self.assertEqual(result["status"], "paging-sent")
+            self.assertEqual(sent[0][0], peer)
+            message = ngap_codec.parse(sent[0][1])
+            self.assertEqual(message.name, "Paging")
+            self.assertEqual(message.ie("UEPagingIdentity")[1]["fiveG-TMSI"],
+                             SR_GUTI[-4:])
+        finally:
+            amf_server._n2_server = old_server
+            amf_server._idle_contexts.clear()
+            amf_server._idle_contexts.update(old_idle)
+            amf_server._paging_last_at.pop(context.supi, None)
+
 

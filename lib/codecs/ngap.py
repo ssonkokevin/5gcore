@@ -1,4 +1,4 @@
-"""NGAP (TS 38.413) APER codec and the NG Setup procedure subset.
+﻿"""NGAP (TS 38.413) APER codec and the NG Setup procedure subset.
 
 This module handles NG Setup Request parsing and builds its Response or
 Failure. SCTP association management and subsequent UE procedures are outside
@@ -34,6 +34,7 @@ PROC_PDU_SESSION_RESOURCE_RELEASE = 28
 PROC_INITIAL_CONTEXT_SETUP = 14
 PROC_UE_CONTEXT_RELEASE_REQUEST = 42
 PROC_UE_CONTEXT_RELEASE = 41
+PROC_PAGING = 24
 
 IE_AMF_UE_NGAP_ID = 10
 IE_AMF_NAME = 1
@@ -54,6 +55,9 @@ IE_PDU_SESSION_RESOURCE_SETUP_LIST_SUREQ = 74
 IE_PDU_SESSION_RESOURCE_SETUP_LIST_SURES = 75
 IE_UE_AGGREGATE_MAXIMUM_BIT_RATE = 110
 IE_PDU_SESSION_RESOURCE_LIST_CXT_REL_REQ = 133
+IE_UE_PAGING_ID = 115
+IE_PAGING_DRX = 50
+IE_TAI_LIST_FOR_PAGING = 103
 
 MAX_PDU_LENGTH = 1024 * 1024
 MAX_NAS_PDU_LENGTH = 65535
@@ -439,6 +443,28 @@ def downlink_nas_transport(
     )
 
 
+def paging(fiveg_guti: bytes, plmn: bytes, tac: bytes = b"\x00\x00\x01") -> bytes:
+    """Encode NGAP Paging for a UE identified by its retained 5G-GUTI."""
+    if not isinstance(fiveg_guti, (bytes, bytearray)) or len(fiveg_guti) != 11:
+        raise NgapError("Paging requires an 11-octet 5G-GUTI")
+    plmn = _check_plmn(plmn)
+    if not isinstance(tac, (bytes, bytearray)) or len(tac) != 3:
+        raise NgapError("Paging TAC is three octets")
+    packed = int.from_bytes(fiveg_guti[5:7], "big")
+    identity = ("fiveG-S-TMSI", {
+        "aMFSetID": (packed >> 6, 10),
+        "aMFPointer": (packed & 0x3F, 6),
+        "fiveG-TMSI": bytes(fiveg_guti[7:11]),
+    })
+    return _encode(INITIATING, "Paging", [
+        _ie(IE_UE_PAGING_ID, "ignore", "UEPagingIdentity", identity),
+        _ie(IE_PAGING_DRX, "ignore", "PagingDRX", "v128"),
+        _ie(IE_TAI_LIST_FOR_PAGING, "ignore", "TAIListForPaging", [{
+            "tAI": {"pLMNIdentity": plmn, "tAC": bytes(tac)},
+        }]),
+    ], procedure=PROC_PAGING, criticality="ignore")
+
+
 def parse_uplink_nas_transport(data: bytes) -> UplinkNASTransport:
     message = parse(data)
     if (message.kind, message.procedure, message.name) != (
@@ -566,7 +592,7 @@ def parse_ue_context_release_request(data: bytes) -> UeContextReleaseRequest:
     )
 
 
-# PDUSessionResourceSetupRequestTransfer IE ids (TS 38.413 §9.3.8):
+# PDUSessionResourceSetupRequestTransfer IE ids (TS 38.413 Â§9.3.8):
 # the transfer container is a ProtocolIE list encoded as an OCTET STRING.
 _TRANSFER_IE_AMBR = 130
 _TRANSFER_IE_SESSION_TYPE = 134
@@ -634,7 +660,7 @@ def pdu_session_resource_setup_request(
     amf_ue_ngap_id: int,
     ran_ue_ngap_id: int,
     pdu_session_id: int,
-    nas_pdu: bytes,
+    nas_pdu: Optional[bytes],
     cn_ipv4: str,
     cn_teid: int,
     *,
@@ -655,19 +681,22 @@ def pdu_session_resource_setup_request(
     _check_id(ran_ue_ngap_id, (1 << 32) - 1, "a RAN UE NGAP ID")
     _check_id(pdu_session_id, 255, "a PDU session ID")
     _check_id(sst, 0xFF, "an SST")
-    if not isinstance(nas_pdu, (bytes, bytearray)) or not 1 <= len(nas_pdu) <= MAX_NAS_PDU_LENGTH:
+    if nas_pdu is not None and (
+            not isinstance(nas_pdu, (bytes, bytearray))
+            or not 1 <= len(nas_pdu) <= MAX_NAS_PDU_LENGTH):
         raise NgapError(f"a NAS-PDU must contain 1..{MAX_NAS_PDU_LENGTH} octets")
     if not isinstance(sd, (bytes, bytearray)) or len(sd) != 3:
         raise NgapError("an SD must contain exactly 3 octets")
     item: Dict[str, Any] = {
         "pDUSessionID": pdu_session_id,
-        "pDUSessionNAS-PDU": bytes(nas_pdu),
         "s-NSSAI": {"sST": bytes([sst]), "sD": bytes(sd)},
         "pDUSessionResourceSetupRequestTransfer": _encode_session_transfer(
             cn_ipv4, cn_teid, qfi=qfi, five_qi=five_qi,
             ambr_ul_bps=ambr_ul_bps, ambr_dl_bps=ambr_dl_bps,
         ),
     }
+    if nas_pdu is not None:
+        item["pDUSessionNAS-PDU"] = bytes(nas_pdu)
     return _encode(
         INITIATING,
         "PDUSessionResourceSetupRequest",
@@ -688,7 +717,7 @@ def pdu_session_resource_release_command(
     pdu_session_id: int,
     nas_pdu: bytes,
 ) -> bytes:
-    """Encode NGAP PDUSessionResourceReleaseCommand (TS 38.413 §8.2.2, proc 28)."""
+    """Encode NGAP PDUSessionResourceReleaseCommand (TS 38.413 Â§8.2.2, proc 28)."""
     _check_id(amf_ue_ngap_id, (1 << 40) - 1, "an AMF UE NGAP ID")
     _check_id(ran_ue_ngap_id, (1 << 32) - 1, "a RAN UE NGAP ID")
     _check_id(pdu_session_id, 255, "a PDU session ID")
@@ -729,7 +758,7 @@ def initial_context_setup_request(
     Sent by the AMF after Registration Complete. The gNB creates its
     per-UE GTP context on receipt (UERANSIM: UE_CONTEXT_UPDATE); without
     it, a later PDUSessionResourceSetupRequest is rejected with
-    "UE context not found". No PDU session resources are carried here —
+    "UE context not found". No PDU session resources are carried here â€”
     sessions are set up afterwards with procedure 29.
     """
     _check_id(amf_ue_ngap_id, (1 << 40) - 1, "an AMF UE NGAP ID")
@@ -753,13 +782,23 @@ def initial_context_setup_request(
     )
 
 
+def initial_context_setup_response(amf_ue_ngap_id: int, ran_ue_ngap_id: int) -> bytes:
+    """Encode the mandatory identity IEs of InitialContextSetupResponse."""
+    _check_id(amf_ue_ngap_id, (1 << 40) - 1, "an AMF UE NGAP ID")
+    _check_id(ran_ue_ngap_id, 0xFFFFFFFF, "a RAN UE NGAP ID")
+    return _encode(SUCCESSFUL, "InitialContextSetupResponse", [
+        _ie(IE_AMF_UE_NGAP_ID, "reject", "AMF-UE-NGAP-ID", amf_ue_ngap_id),
+        _ie(IE_RAN_UE_NGAP_ID, "reject", "RAN-UE-NGAP-ID", ran_ue_ngap_id),
+    ], procedure=PROC_INITIAL_CONTEXT_SETUP, criticality="reject")
+
+
 def ue_context_release_command(
     amf_ue_ngap_id: int,
     ran_ue_ngap_id: int,
     *,
     cause: Tuple[str, str] = ("nas", "deregister"),
 ) -> bytes:
-    """Encode NGAP UEContextReleaseCommand (TS 38.413 §8.3.3, proc 41)."""
+    """Encode NGAP UEContextReleaseCommand (TS 38.413 Â§8.3.3, proc 41)."""
     _check_id(amf_ue_ngap_id, (1 << 40) - 1, "an AMF UE NGAP ID")
     _check_id(ran_ue_ngap_id, (1 << 32) - 1, "a RAN UE NGAP ID")
     return _encode(

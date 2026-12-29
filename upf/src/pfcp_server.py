@@ -41,6 +41,8 @@ IE_CREATE_URR = 6
 IE_URR_ID = 81
 IE_USAGE_REPORT = 80
 IE_VOLUME_MEASUREMENT = 66
+IE_REPORT_TYPE = 39
+IE_DOWNLINK_DATA_REPORT = 83
 
 CAUSE_ACCEPTED = 1
 CAUSE_REQUEST_REJECTED = 64
@@ -61,6 +63,7 @@ class PFCPSession:
     qer_buckets: Dict[str, Dict] = field(default_factory=dict)
     # Per-URR usage counters (octets/packets/duration), same lifecycle.
     urr_counters: Dict[int, Dict] = field(default_factory=dict)
+    downlink_reported_pdrs: set[int] = field(default_factory=set)
     created_at: float = field(default_factory=time.time)
 
 
@@ -92,6 +95,7 @@ class PFCPServer:
         self._lock = threading.RLock()
         self._transport = None
         self._report_sequence = 0
+        self.on_session_modified = None
 
     @staticmethod
     def _local_ipv4() -> str:
@@ -216,6 +220,7 @@ class PFCPServer:
         qer_id_ies = [ie for ie in fields if ie["type"] == IE_QER_ID]
         urr_id_ies = [ie for ie in fields if ie["type"] == 81]
         record = {
+            "pdr_id": pdr_id,
             "precedence": precedence,
             "source_interface": source_interface,
             "local_fteid": local_fteid,
@@ -289,6 +294,7 @@ class PFCPServer:
         if self._transport is None:
             log.debug("no PFCP transport bound; usage report for URR %s dropped", urr_id)
             return False
+
         ul_octets = int(counters.get("ul_octets", 0))
         dl_octets = int(counters.get("dl_octets", 0))
         ul_packets = int(counters.get("ul_packets", 0))
@@ -317,6 +323,29 @@ class PFCPServer:
             return True
         except Exception as exc:
             log.warning("usage report send to %s failed: %s", session.peer, exc)
+            return False
+
+    def send_downlink_data_report(self, session, pdr_id: int) -> bool:
+        """Send one PFCP Session Report Request per idle PDR activation."""
+        if self._transport is None:
+            return False
+        report = encode_ie(IE_REPORT_TYPE, b"\x01")  # DLDR is bit 1
+        downlink = encode_ie(IE_DOWNLINK_DATA_REPORT,
+                             encode_ie(IE_PDR_ID, int(pdr_id).to_bytes(2, "big")))
+        payload = report + downlink
+        with self._lock:
+            if pdr_id in session.downlink_reported_pdrs:
+                return False
+            self._report_sequence = (self._report_sequence + 1) % 0xFFFFFF
+            sequence = self._report_sequence
+            session.downlink_reported_pdrs.add(pdr_id)
+        packet = encode_header(56, sequence, len(payload), seid=session.cp_seid) + payload
+        try:
+            self._transport(packet, session.peer)
+            return True
+        except Exception as exc:
+            session.downlink_reported_pdrs.discard(pdr_id)
+            log.warning("PFCP downlink report send to %s failed: %s", session.peer, exc)
             return False
 
     @staticmethod
@@ -580,9 +609,16 @@ class PFCPServer:
                 if far_id not in updated.fars:
                     return self._cause_response(53, header["sequence"], header["seid"], CAUSE_REQUEST_REJECTED)
                 updated.fars[far_id].update(changes)
+                if changes.get("apply_action") == 0x02:
+                    updated.downlink_reported_pdrs.clear()
             else:
                 return self._cause_response(53, header["sequence"], header["seid"], CAUSE_REQUEST_REJECTED)
         self.sessions[header["seid"]] = updated
+        if self.on_session_modified is not None:
+            try:
+                self.on_session_modified(updated)
+            except Exception:
+                log.exception("session modification callback failed")
         return self._cause_response(53, header["sequence"], header["seid"], CAUSE_ACCEPTED)
 
     def _handle_session_deletion(
@@ -605,6 +641,8 @@ class PFCPServer:
             log.warning("Discarding malformed PFCP packet from %s:%s: %s", peer[0], peer[1], exc)
             return None
 
+        if header["message_type"] == 57:
+            return None  # Session Report Response for an UPF-originated report
         if header["message_type"] not in (1, 5, 50, 52, 54):
             return None
         transaction_key = (peer, header["message_type"], header["sequence"])

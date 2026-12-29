@@ -207,26 +207,28 @@ class RegistrationRequest(unittest.TestCase):
 
 
 class ServiceRequest(unittest.TestCase):
-    SR_BYTES = bytes.fromhex("7e006175")  # EPD, plain, Service Request, ngKSI 7 + type 5
+    SR_BYTES = bytes.fromhex(
+        "7e004c100007f4004000000001710015444b7d9f2d231c578da2723c9def808bcd1d9c6880"
+    )
 
     def test_decodes_service_request(self):
         decoded = nas5g.parse_service_request(self.SR_BYTES)
-        self.assertEqual(decoded.nas_ksi, 7)
-        self.assertEqual(decoded.service_request_type, 5)
+        self.assertEqual(decoded.nas_ksi, 1)
+        self.assertEqual(decoded.s_tmsi, bytes.fromhex("f4004000000001"))
 
     def test_rejects_wrong_message_type_and_truncated_input(self):
         other = self.SR_BYTES[:2] + bytes([0x42]) + self.SR_BYTES[3:]
-        for data in (other, b"", b"\x7e\x00\x61", b"\x7f\x00\x61\x75"):
+        for data in (other, b"", b"\x7e\x00\x4c", b"\x7f\x00\x4c\x10"):
             with self.subTest(data=data), self.assertRaises(nas5g.Nas5gError):
                 nas5g.parse_service_request(data)
 
     def test_service_accept_layout(self):
         accept = nas5g.service_accept()
-        self.assertEqual(accept.hex(), "7e0062")
+        self.assertEqual(accept.hex(), "7e004e")
 
     def test_service_reject_layout(self):
         reject = nas5g.service_reject(26)  # insufficient resources
-        self.assertEqual(reject.hex(), "7e00631a")
+        self.assertEqual(reject.hex(), "7e004d1a")
 
 
 class NasSecurityProtection(unittest.TestCase):

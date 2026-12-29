@@ -24,9 +24,9 @@ AUTHENTICATION_FAILURE = 0x59 # 89  TS 24.501 §9.4.1.5
 SECURITY_MODE_COMMAND = 0x5D # 93  TS 24.501 §9.4.3.1
 SECURITY_MODE_COMPLETE = 0x5E # 94  TS 24.501 §9.4.3.2
 SECURITY_MODE_REJECT = 0x5F  # 95  TS 24.501 §9.4.3.3
-SERVICE_REQUEST = 0x61       # 97  TS 24.501 §9.4.2.2
-SERVICE_ACCEPT = 0x62        # 98  TS 24.501 §9.4.2.3
-SERVICE_REJECT = 0x63        # 99  TS 24.501 §9.4.2.4
+SERVICE_REQUEST = 0x4C       # 76  TS 24.501 §8.2.16.1
+SERVICE_ACCEPT = 0x4E        # 78  TS 24.501 §8.2.16.2
+SERVICE_REJECT = 0x4D        # 77  TS 24.501 §8.2.16.3
 FIVEGMM_STATUS = 0x64        # 100 TS 24.501 §9.4.1.13
 UL_NAS_TRANSPORT = 0x67      # 103 TS 24.501 §8.4.1
 DL_NAS_TRANSPORT = 0x68      # 104 TS 24.501 §8.4.2
@@ -147,10 +147,10 @@ class ServiceRequest:
     """5GMM Service Request (TS 24.501 §9.4.2.2), decoded after NAS unwrapping.
 
     nas_ksi: NAS key set identifier carried in the message (TSC + KSI).
-    service_request_type: TS 24.501 §9.11.3.33 value (1-5).
+    s_tmsi: Seven-octet 5G-S-TMSI mobile-identity value.
     """
     nas_ksi: int
-    service_request_type: int
+    s_tmsi: bytes
 
 
 @dataclass(frozen=True)
@@ -330,12 +330,10 @@ def parse_service_request(data: bytes) -> ServiceRequest:
     """Decode a plain (security-unwrapped) 5GMM Service Request (TS 24.501 §9.4.2.2).
 
     Header: EPD (octet 1), Security header type (octet 2), Message type
-    0x61 (octet 3). Octet 4 packs bits 8-5 = ngKSI (TSC + KSI) and bits
-    4-1 = service request type (TS 24.501 §9.11.3.33). Returns the parsed
-    fields; optional IEs (uplink data status, PDU session status) are not
-    interpreted here.
+    0x4C (octet 3). Octet 4 packs ngKSI. The request type is not encoded
+    there; the 5G-S-TMSI follows as an LV IE.
     """
-    if len(data) < 4:
+    if len(data) < 12:
         raise Nas5gError("Service Request too short for header")
     if data[0] != FIVE_GMM_EPD:
         raise Nas5gError("expected 5GMM Extended Protocol Discriminator")
@@ -344,10 +342,32 @@ def parse_service_request(data: bytes) -> ServiceRequest:
             f"expected Service Request, got {message_type_name(data[2])}"
         )
     nas_ksi = (data[3] >> 4) & 0x07
-    service_request_type = data[3] & 0x0F
+    if data[4:6] != b"\x00\x07":
+        raise Nas5gError("Service Request has an invalid 5G-S-TMSI length")
+    if data[6] & 0x07 != 0x04:
+        raise Nas5gError("Service Request identity is not a 5G-S-TMSI")
+    if data[13] != 0x71 or len(data) < 16:
+        raise Nas5gError("Service Request is missing NAS message container")
+    container_len = int.from_bytes(data[14:16], "big")
+    if container_len < 7 or len(data) != 16 + container_len:
+        raise Nas5gError("Service Request NAS message container has an invalid length")
     return ServiceRequest(
-        nas_ksi=nas_ksi, service_request_type=service_request_type
+        nas_ksi=nas_ksi, s_tmsi=bytes(data[6:13])
     )
+
+
+def parse_initial_service_request(data: bytes) -> Tuple[bytes, bytes]:
+    """Return (5G-S-TMSI mobile identity, protected NAS container contents).
+
+    TS 24.501 initial NAS protection places MAC || sequence || ciphered NAS
+    message in the NAS message container of the plain outer Service Request.
+    """
+    request = parse_service_request(data)
+    identity = request.s_tmsi
+    container = bytes(data[16:])
+    if len(identity) != 7 or len(container) < 5:
+        raise Nas5gError("Service Request identity or protected container is truncated")
+    return identity, container
 
 
 def service_accept() -> bytes:

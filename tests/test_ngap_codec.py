@@ -280,5 +280,24 @@ class UeContextRelease(unittest.TestCase):
             ngap.parse_ue_context_release_request(NG_SETUP_REQUEST)
 
 
+class Paging(unittest.TestCase):
+    def test_initial_context_setup_response_encodes_ids(self):
+        message = ngap.parse(ngap.initial_context_setup_response(41, 7))
+        self.assertEqual(message.name, "InitialContextSetupResponse")
+        self.assertEqual(message.ie("AMF-UE-NGAP-ID"), 41)
+        self.assertEqual(message.ie("RAN-UE-NGAP-ID"), 7)
+
+    def test_paging_contains_the_ue_s_tmsi_and_tai(self):
+        guti = bytes.fromhex("f200011001000001020304")
+        message = ngap.parse(ngap.paging(guti, ngap.plmn_identity("001", "010")))
+        self.assertEqual((message.kind, message.procedure, message.name),
+                         (ngap.INITIATING, ngap.PROC_PAGING, "Paging"))
+        identity = message.ie("UEPagingIdentity")
+        self.assertEqual(identity[0], "fiveG-S-TMSI")
+        self.assertEqual(identity[1]["fiveG-TMSI"], guti[-4:])
+        self.assertEqual(message.ie("TAIListForPaging")[0]["tAI"]["tAC"],
+                         b"\x00\x00\x01")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

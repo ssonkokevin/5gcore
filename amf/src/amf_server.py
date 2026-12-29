@@ -175,6 +175,7 @@ class UeContext:
 _ue_context_lock = threading.Lock()
 _ue_contexts: Dict[tuple[str, int], UeContext] = {}
 _idle_contexts: Dict[str, UeContext] = {}
+_paging_last_at: Dict[str, float] = {}
 _registration_requests = 0
 _next_amf_ue_ngap_id = 1
 _next_five_tmsi = 1
@@ -854,10 +855,16 @@ def _handle_pdu_session_resource_setup_response(pdu: bytes, connection: wire.Con
         )
 
 
-def _handle_initial_ue_message(pdu: bytes, connection: wire.Connection) -> Optional[bytes]:
+def _handle_initial_ue_message(
+    pdu: bytes, connection: wire.Connection
+) -> Optional[bytes | list[bytes]]:
     global _registration_requests
     initial = ngap_codec.parse_initial_ue_message(pdu)
     nas_pdu = initial.nas_pdu
+    if (len(nas_pdu) >= 3
+            and nas_pdu[0] == nas5g_codec.FIVE_GMM_EPD
+            and nas_pdu[2] == nas5g_codec.SERVICE_REQUEST):
+        return _handle_service_request(initial, connection)
     try:
         registration = nas5g_codec.parse_registration_request(nas_pdu)
     except nas5g_codec.Nas5gError:
@@ -943,7 +950,7 @@ def _handle_initial_ue_message(pdu: bytes, connection: wire.Connection) -> Optio
 
 def _handle_service_request(
     initial: ngap_codec.InitialUEMessage, connection: wire.Connection
-) -> Optional[bytes]:
+) -> Optional[bytes | list[bytes]]:
     """UE-triggered Service Request for a retained CM-IDLE UE (TS 24.501 §5.6.1).
 
     The Service Request is integrity-protected with the UE's retained NAS
@@ -967,12 +974,25 @@ def _handle_service_request(
         candidates = list(_idle_contexts.items())
 
     matched = None
+    try:
+        service_identity, protected_container = nas5g_codec.parse_initial_service_request(nas_pdu)
+    except nas5g_codec.Nas5gError as exc:
+        logger.warning("invalid initial Service Request from %s: %s", peer, exc)
+        return None
     for key, context in candidates:
         if context.knas_int is None or context.knas_enc is None:
             continue
+        # The first octet is the 5G-S-TMSI identity type; the remaining six
+        # octets are AMF Set ID/Pointer and 5G-TMSI from the retained GUTI.
+        if not context.guti or service_identity[1:] != context.guti[-6:]:
+            logger.debug("Service Request S-TMSI did not match retained GUTI %s",
+                         context.guti.hex() if context.guti else None)
+            continue
         try:
             inner, next_ul_count = nas5g_codec.unprotect_uplink(
-                nas_pdu,
+                bytes((nas5g_codec.FIVE_GMM_EPD,
+                       nas5g_codec.SECURITY_HEADER_INTEGRITY_CIPHERED))
+                + protected_container,
                 knas_int=context.knas_int,
                 knas_enc=context.knas_enc,
                 ul_count=context.ul_count,
@@ -1030,8 +1050,9 @@ def _handle_service_request(
         len(context.pdu_sessions),
     )
 
-    # Service Accept, integrity+cipher protected (SHT=2), wrapped in DL NAS
-    # Transport. No new PDU session and no new UE IP are assigned.
+    # Service Accept, integrity+cipher protected (SHT=2), followed by a new
+    # Initial Context Setup. Once the gNB acknowledges that procedure, the AMF
+    # requests fresh N3 tunnels for the retained PDU sessions.
     try:
         plain = nas5g_codec.service_accept()
         protected = nas5g_codec.protect_downlink(
@@ -1055,7 +1076,49 @@ def _handle_service_request(
         ),
         expected=restored,
     )
-    return downlink
+    try:
+        setup = ngap_codec.initial_context_setup_request(
+            restored.amf_ue_ngap_id, ran_ue_ngap_id
+        )
+    except ngap_codec.NgapError as exc:
+        logger.warning("could not build InitialContextSetupRequest after Service Request: %s", exc)
+        return downlink
+    return [downlink, setup]
+
+
+def _handle_initial_context_setup_response(
+    pdu: bytes, connection: wire.Connection
+) -> list[bytes]:
+    """After N2 context setup, ask the gNB to restore retained N3 tunnels."""
+    message = ngap_codec.parse(pdu)
+    ran_id = message.ie("RAN-UE-NGAP-ID")
+    peer = repr(getattr(connection, "peer", None))
+    with _ue_context_lock:
+        context = _ue_contexts.get((peer, ran_id))
+    if context is None:
+        logger.warning("InitialContextSetupResponse has no UE context (RAN ID %s)", ran_id)
+        return []
+    sst, sd = _slice_sst_sd()
+    requests = []
+    sessions = dict(context.pdu_sessions)
+    for psi, session in sessions.items():
+        cn_ipv4, cn_teid = session.get("cn_ipv4"), session.get("cn_teid")
+        if not isinstance(cn_ipv4, str) or not isinstance(cn_teid, int):
+            logger.warning("cannot restore PSI %s: retained SMF tunnel is incomplete", psi)
+            continue
+        try:
+            requests.append(ngap_codec.pdu_session_resource_setup_request(
+                context.amf_ue_ngap_id, context.ran_ue_ngap_id, psi, None,
+                cn_ipv4, cn_teid, sst=sst, sd=sd,
+            ))
+            sessions[psi] = {**session, "state": "pending-an"}
+        except ngap_codec.NgapError as exc:
+            logger.warning("could not rebuild PSI %s after Service Request: %s", psi, exc)
+    if requests:
+        _set_ue_context(replace(context, pdu_sessions=sessions,
+                                initial_context_setup_sent=True,
+                                updated_at=time.time()), expected=context)
+    return requests
 
 
 def _start_authentication(context: UeContext, supi_or_suci: str) -> Optional[bytes]:
@@ -1626,7 +1689,9 @@ def _handle_ue_context_release_request(
         request.amf_ue_ngap_id, request.ran_ue_ngap_id, cause=cause)
 
 
-def handle_n2_pdu(pdu: bytes, connection: wire.Connection) -> Optional[bytes]:
+def handle_n2_pdu(
+    pdu: bytes, connection: wire.Connection
+) -> Optional[bytes | list[bytes]]:
     try:
         message = ngap_codec.parse(pdu)
         if (message.kind, message.procedure, message.name) == (
@@ -1660,6 +1725,8 @@ def handle_n2_pdu(pdu: bytes, connection: wire.Connection) -> Optional[bytes]:
             (ngap_codec.UNSUCCESSFUL, ngap_codec.PROC_INITIAL_CONTEXT_SETUP,
              "InitialContextSetupFailure"),
         ):
+            if message.name == "InitialContextSetupResponse":
+                return _handle_initial_context_setup_response(pdu, connection)
             logger.info(
                 "received %s for RAN UE NGAP ID %s from %s",
                 message.name,
@@ -1900,6 +1967,36 @@ def n1_n2_messages(supi: str, body: Dict[str, Any]):
         status_code=501,
         detail={"cause": "NAS_NOT_IMPLEMENTED", "detail": "N1/N2 message transfer requires NAS and NGAP", "supi": supi},
     )
+
+
+@app.post("/namf-comm/v1/ue-contexts/{supi}/paging")
+def page_idle_ue(supi: str, body: Dict[str, Any]):
+    """Page a retained CM-IDLE UE after a PFCP Downlink Data Report."""
+    now = time.monotonic()
+    with _ue_context_lock:
+        context = next((item for item in _idle_contexts.values()
+                        if item.supi == supi), None)
+        if context is None:
+            raise HTTPException(status_code=404, detail="no retained CM-IDLE UE context")
+        last = _paging_last_at.get(supi, 0.0)
+        if now - last < 2.0:
+            return {"status": "paging-already-pending", "supi": supi}
+        _paging_last_at[supi] = now
+    server = _n2_server
+    if server is None:
+        raise HTTPException(status_code=503, detail="N2 is not available")
+    try:
+        pdu = ngap_codec.paging(
+            context.guti,
+            AMF_NG_SETUP.plmn,
+            bytes.fromhex(os.getenv("AMF_TAC", "000001")),
+        )
+    except (ValueError, ngap_codec.NgapError) as exc:
+        raise HTTPException(status_code=500, detail=f"could not encode NGAP Paging: {exc}") from exc
+    if not server.send_to(context.peer, pdu):
+        raise HTTPException(status_code=503, detail="UE's gNB N2 association is not connected")
+    logger.info("NGAP Paging sent for CM-IDLE SUPI %s", supi)
+    return {"status": "paging-sent", "supi": supi}
 
 
 def main() -> None:
