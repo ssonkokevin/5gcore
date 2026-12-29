@@ -495,6 +495,26 @@ def _release_sm_context(sm_context_ref: str) -> bool:
     return True
 
 
+def _notify_sm_upcnx_state(sm_context_ref: str, state: str) -> None:
+    """N11: ask the SMF to change the UE user-plane connection state (TS 29.502).
+
+    Used on gNB-initiated AN release to deactivate the user plane
+    (upCnxState=DEACTIVATED) while the UE is CM-IDLE: the SMF programs the
+    UPF to drop downlink packets but keeps the PDU session and UE IP.
+    """
+    try:
+        request_json(
+            "PUT",
+            f"{SMF_URL}/nsmf-pdusession/v1/sm-contexts/{sm_context_ref}",
+            {"upCnxState": state},
+            timeout=SMF_TIMEOUT,
+        )
+    except TransportError as exc:
+        logger.warning(
+            "SMF upCnxState %s for %s unavailable: %s", state, sm_context_ref, exc
+        )
+
+
 def _handle_deregistration_request(
     context: UeContext, body: bytes, connection: wire.Connection
 ) -> Optional[bytes]:
@@ -1453,9 +1473,19 @@ def _handle_ue_context_release_request(
         _ue_contexts.pop(key, None)
         idle_context = replace(context, cm_idle=True, updated_at=time.time())
         _idle_contexts[_idle_key(idle_context)] = idle_context
+        up_cnx_refs = [
+            session["sm_context_ref"]
+            for session in context.pdu_sessions.values()
+            if isinstance(session.get("sm_context_ref"), str)
+        ]
+    # Deactivate the user plane at the SMF (TS 23.502 4.2.6 / 29.502):
+    # downlink packets are dropped at the UPF while the UE is CM-IDLE, but
+    # the PDU session and UE IP stay allocated.
+    for ref in up_cnx_refs:
+        _notify_sm_upcnx_state(ref, "DEACTIVATED")
     logger.info(
         "UE context retained for CM-IDLE for RAN UE NGAP ID %s (cause %s); "
-        "keeping %d SMF session(s) keyed by GUTI/S-TMSI",
+        "keeping %d SMF session(s) keyed by GUTI/S-TMSI; user plane deactivated",
         context.ran_ue_ngap_id, request.cause, len(context.pdu_sessions),
     )
     cause = request.cause

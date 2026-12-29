@@ -689,18 +689,24 @@ class AMF(unittest.TestCase):
                 self.assertEqual(message.kind, ngap_codec.INITIATING)
                 self.assertEqual(message.name, "UEContextReleaseCommand")
                 self.assertEqual(message.procedure, ngap_codec.PROC_UE_CONTEXT_RELEASE)
-                # CM-IDLE: SMF sessions kept, not released.
-                self.assertEqual(len(calls), 0)
+                # CM-IDLE: SMF sessions kept, not released; user plane is
+                # deactivated (upCnxState=DEACTIVATED) via N11.
+                self.assertEqual(len(calls), 1)
+                method, url, body = calls[0]
+                self.assertEqual(method, "PUT")
+                self.assertIn("sm-contexts/ref-1", url)
+                self.assertEqual(body, {"upCnxState": "DEACTIVATED"})
                 self.assertNotIn((repr(peer), 1), self.mod._ue_contexts)
                 idle = self.mod._idle_contexts.get(guti.hex())
                 self.assertIsNotNone(idle)
                 self.assertTrue(idle.cm_idle)
                 self.assertEqual(idle.pdu_sessions[5]["sm_context_ref"], "ref-1")
-                # Repeat release is a no-op and keeps the idle context.
+                # Repeat release is a no-op and keeps the idle context; no
+                # additional SMF notification.
                 self.mod.handle_n2_pdu(
                     ngap_codec.ue_context_release_request(41, 1), connection
                 )
-                self.assertEqual(len(calls), 0)
+                self.assertEqual(len(calls), 1)
                 self.assertIn(guti.hex(), self.mod._idle_contexts)
         finally:
             self.mod._idle_contexts.pop(guti.hex(), None)
@@ -745,7 +751,13 @@ class AMF(unittest.TestCase):
                 self.assertEqual(message.kind, ngap_codec.INITIATING)
                 self.assertEqual(message.name, "UEContextReleaseCommand")
                 self.assertEqual(message.procedure, ngap_codec.PROC_UE_CONTEXT_RELEASE)
-                self.assertEqual(len(calls), 0)
+                # User plane deactivated at the SMF (upCnxState=DEACTIVATED)
+                # while PDU sessions are retained for CM-IDLE.
+                self.assertEqual(len(calls), 1)
+                method, url, body = calls[0]
+                self.assertEqual(method, "PUT")
+                self.assertIn("sm-contexts/ref-2", url)
+                self.assertEqual(body, {"upCnxState": "DEACTIVATED"})
                 self.assertNotIn((repr(registered_peer), 1), self.mod._ue_contexts)
                 self.assertIn(guti.hex(), self.mod._idle_contexts)
                 self.assertNotIn((repr(release_peer), 1), self.mod._idle_contexts)
@@ -787,7 +799,13 @@ class AMF(unittest.TestCase):
             self.assertEqual(message.kind, ngap_codec.INITIATING)
             self.assertEqual(message.name, "UEContextReleaseCommand")
             self.assertEqual(message.procedure, ngap_codec.PROC_UE_CONTEXT_RELEASE)
-            self.assertEqual(len(calls), 0)
+            # User plane deactivated at the SMF (upCnxState=DEACTIVATED)
+            # while PDU sessions are retained for CM-IDLE.
+            self.assertEqual(len(calls), 1)
+            method, url, body = calls[0]
+            self.assertEqual(method, "PUT")
+            self.assertIn("sm-contexts/ref-9", url)
+            self.assertEqual(body, {"upCnxState": "DEACTIVATED"})
             self.assertNotIn((repr(peer), 1), self.mod._ue_contexts)
             idle = self.mod._idle_contexts.get(guti.hex())
             self.assertIsNotNone(idle)

@@ -190,6 +190,7 @@ class RatType(Enum):
 class UpCnxState(Enum):
     ACTIVATING = "ACTIVATING"
     ACTIVE = "ACTIVE"
+    DEACTIVATED = "DEACTIVATED"
     DEACTIVATING = "DEACTIVATING"
     INACTIVE = "INACTIVE"
 
@@ -1028,17 +1029,21 @@ class PFCPClient:
                     break
         return False, {}
     
-    def session_modification(self, upf_ip: str, upf_port: int, sm_context: SmContext, 
-                             n3_teid: str, n3_ipv4: str) -> bool:
+    def session_modification(self, upf_ip: str, upf_port: int, sm_context: SmContext,
+                             n3_teid: Optional[str] = None, n3_ipv4: Optional[str] = None,
+                             apply_action: int = 2) -> bool:
         sock = self._get_socket(upf_ip, upf_port)
         sequence = self._next_sequence(upf_ip)
         
         msg = bytearray()
-        # Update DL FAR with gNB F-TEID
+        # Update DL FAR. apply_action 2 = FORWARD (tunnel ready), 1 = DROP
+        # (UE CM-IDLE / user plane deactivated, TS 29.244).
         dl_far = {
             "far_id": sm_context.dl_far_id or 2,
-            "apply_action": 2,
-            "forwarding_params": {
+            "apply_action": apply_action,
+        }
+        if apply_action == 2:
+            dl_far["forwarding_params"] = {
                 "destination_interface": 0,
                 "network_instance": sm_context.dnn,
                 "outer_header": {
@@ -1046,7 +1051,6 @@ class PFCPClient:
                     "teid": int(n3_teid, 16) if isinstance(n3_teid, str) and n3_teid.startswith("0x") else int(n3_teid),
                 }
             }
-        }
         msg += self._encode_far(dl_far, ie_type=10)
         
         full_msg = encode_pfcp_header(52, sequence, len(msg), seid=sm_context.up_f_seid) + msg
@@ -2117,6 +2121,21 @@ class SMFEngine:
         n1_sm_msg = data.get("n1SmMsg")
         if n1_sm_msg:
             pass  # Process N1 message
+
+        # Handle N2 user-plane connection state (e.g. DEACTIVATED on AN
+        # release, TS 23.502 4.2.6 / 29.502): deactivate the user plane by
+        # dropping downlink at the UPF while keeping the PDU session and UE
+        # IP allocated.
+        up_cnx_state = data.get("upCnxState")
+        if up_cnx_state:
+            try:
+                ctx.up_cnx_state = UpCnxState(up_cnx_state)
+            except ValueError:
+                pass
+            if ctx.up_cnx_state == UpCnxState.DEACTIVATED:
+                self.pfcp_client.session_modification(
+                    ctx.upf_ipv4, ctx.upf_n4_port, ctx, apply_action=1
+                )
         
         # Handle release
         if data.get("release", False):
