@@ -1,9 +1,0 @@
-mcc: '001'
-mnc: '01'
-nci: '0'
-id: '1'
-gapIp: 127.0.0.1
-gtpIp: 172.30.0.1
-amfAddr: 172.30.0.10
-gnbId: '0x19B'
-
