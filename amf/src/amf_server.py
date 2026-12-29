@@ -429,6 +429,47 @@ def _release_sm_context(sm_context_ref: str) -> bool:
     return True
 
 
+def _handle_deregistration_request(
+    context: UeContext, body: bytes, connection: wire.Connection
+) -> Optional[bytes]:
+    """UE-initiated de-registration (TS 24.501 §5.5.2.2).
+
+    Releases every PDU session at the SMF, answers with Deregistration
+    Accept unless the UE is switching off, then releases the NGAP context.
+    """
+    switch_off = nas5g_codec.deregistration_is_switch_off(body)
+    with _ue_context_lock:
+        key = (context.peer, context.ran_ue_ngap_id)
+        if _ue_contexts.get(key) is not context:
+            return None
+        del _ue_contexts[key]
+    refs = [
+        session["sm_context_ref"]
+        for session in context.pdu_sessions.values()
+        if isinstance(session.get("sm_context_ref"), str)
+    ]
+    logger.info(
+        "Deregistration Request from RAN UE NGAP ID %s (switch off: %s); "
+        "releasing %d SMF session(s)",
+        context.ran_ue_ngap_id, switch_off, len(refs),
+    )
+    for ref in refs:
+        _release_sm_context(ref)
+    if not switch_off:
+        accept = _protect_and_wrap_downlink(
+            context, nas5g_codec.deregistration_accept()
+        )
+        if accept is not None:
+            connection.send(accept)
+            logger.info(
+                "sent Deregistration Accept for RAN UE NGAP ID %s",
+                context.ran_ue_ngap_id,
+            )
+    return ngap_codec.ue_context_release_command(
+        context.amf_ue_ngap_id, context.ran_ue_ngap_id
+    )
+
+
 def _handle_pdu_session_establishment(
     context: UeContext,
     request: nas5g_codec.PduSessionEstablishmentRequest,
@@ -893,6 +934,16 @@ def _handle_uplink_nas_transport(pdu: bytes, connection: wire.Connection) -> Opt
             return
         return _handle_pdu_session_establishment(context, body)
 
+    if msg_type == nas5g_codec.DEREGISTRATION_REQUEST:
+        if context.state != "registered" or sht == nas5g_codec.SECURITY_HEADER_PLAIN:
+            logger.warning(
+                "discarded Deregistration Request (unprotected or not registered) "
+                "for RAN UE NGAP ID %s",
+                uplink.ran_ue_ngap_id,
+            )
+            return
+        return _handle_deregistration_request(context, body, connection)
+
     if msg_type == nas5g_codec.AUTHENTICATION_FAILURE:
         failure: nas5g_codec.AuthenticationFailure = body
         logger.warning(
@@ -1227,6 +1278,16 @@ def handle_n2_pdu(pdu: bytes, connection: wire.Connection) -> Optional[bytes]:
                 "received %s for RAN UE NGAP ID %s from %s",
                 message.name,
                 message.ie("RAN-UE-NGAP-ID"),
+                getattr(connection, "peer", None),
+            )
+            return None
+        elif (message.kind, message.procedure, message.name) == (
+            ngap_codec.SUCCESSFUL,
+            ngap_codec.PROC_UE_CONTEXT_RELEASE,
+            "UEContextReleaseComplete",
+        ):
+            logger.info(
+                "received UEContextReleaseComplete from %s",
                 getattr(connection, "peer", None),
             )
             return None
