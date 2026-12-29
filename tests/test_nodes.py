@@ -660,11 +660,13 @@ class AMF(unittest.TestCase):
         finally:
             self.mod._ue_contexts.pop((repr(peer), 1), None)
 
-    def test_ue_context_release_releases_smf_sessions_and_drops_context(self):
+    def test_ue_context_release_retains_context_for_cm_idle(self):
         peer = ("192.0.2.26", 38412)
         connection = type("TestConnection", (), {"peer": peer})()
+        guti = bytes(range(11))
         context = replace(
             self._registered_context(peer),
+            guti=guti,
             pdu_sessions={
                 5: {"state": "active", "sm_context_ref": "ref-1", "ue_ipv4": "10.60.0.7"}
             },
@@ -687,30 +689,35 @@ class AMF(unittest.TestCase):
                 self.assertEqual(message.kind, ngap_codec.INITIATING)
                 self.assertEqual(message.name, "UEContextReleaseCommand")
                 self.assertEqual(message.procedure, ngap_codec.PROC_UE_CONTEXT_RELEASE)
-                self.assertEqual(len(calls), 1)
-                self.assertEqual(calls[0][0], "POST")
-                self.assertTrue(
-                    calls[0][1].endswith("/nsmf-pdusession/v1/sm-contexts/ref-1/release")
-                )
+                # CM-IDLE: SMF sessions kept, not released.
+                self.assertEqual(len(calls), 0)
                 self.assertNotIn((repr(peer), 1), self.mod._ue_contexts)
-
-                # A repeat release for the now-unknown context is a no-op.
+                idle = self.mod._idle_contexts.get(guti.hex())
+                self.assertIsNotNone(idle)
+                self.assertTrue(idle.cm_idle)
+                self.assertEqual(idle.pdu_sessions[5]["sm_context_ref"], "ref-1")
+                # Repeat release is a no-op and keeps the idle context.
                 self.mod.handle_n2_pdu(
                     ngap_codec.ue_context_release_request(41, 1), connection
                 )
-                self.assertEqual(len(calls), 1)
+                self.assertEqual(len(calls), 0)
+                self.assertIn(guti.hex(), self.mod._idle_contexts)
         finally:
+            self.mod._idle_contexts.pop(guti.hex(), None)
             self.mod._ue_contexts.pop((repr(peer), 1), None)
 
-    def test_ue_context_release_matches_by_amf_id_after_reassociation(self):
+    def test_ue_context_release_retains_by_guti_after_reassociation(self):
         # If the SCTP association was re-established between registration
         # and release, the peer port changes and the (peer, RAN ID) key
-        # misses; the AMF ID (unique per context) must still match.
+        # misses; the AMF ID (unique per context) must still match, and the
+        # retained context is keyed by GUTI, not the gNB-reusable (peer, RAN ID).
         registered_peer = ("192.0.2.26", 50001)
         release_peer = ("192.0.2.26", 50002)
         release_connection = type("TestConnection", (), {"peer": release_peer})()
+        guti = bytes(range(11, 22))
         context = replace(
             self._registered_context(registered_peer),
+            guti=guti,
             pdu_sessions={
                 1: {"state": "active", "sm_context_ref": "ref-2", "ue_ipv4": "10.60.0.2"}
             },
@@ -738,20 +745,21 @@ class AMF(unittest.TestCase):
                 self.assertEqual(message.kind, ngap_codec.INITIATING)
                 self.assertEqual(message.name, "UEContextReleaseCommand")
                 self.assertEqual(message.procedure, ngap_codec.PROC_UE_CONTEXT_RELEASE)
-                self.assertEqual(len(calls), 1)
-                self.assertTrue(
-                    calls[0][1].endswith(
-                        "/nsmf-pdusession/v1/sm-contexts/ref-2/release")
-                )
+                self.assertEqual(len(calls), 0)
                 self.assertNotIn((repr(registered_peer), 1), self.mod._ue_contexts)
+                self.assertIn(guti.hex(), self.mod._idle_contexts)
+                self.assertNotIn((repr(release_peer), 1), self.mod._idle_contexts)
         finally:
+            self.mod._idle_contexts.pop(guti.hex(), None)
             self.mod._ue_contexts.pop((repr(registered_peer), 1), None)
 
-    def test_ue_context_release_sends_release_command(self):
+    def test_ue_context_release_retains_for_cm_idle(self):
         peer = ("192.0.2.28", 38412)
         connection = type("TestConnection", (), {"peer": peer})()
+        guti = bytes(range(22, 33))
         context = replace(
             self._registered_context(peer),
+            guti=guti,
             pdu_sessions={5: {"state": "active", "sm_context_ref": "ref-9",
                               "ue_ipv4": "10.60.0.9"}},
         )
@@ -779,12 +787,96 @@ class AMF(unittest.TestCase):
             self.assertEqual(message.kind, ngap_codec.INITIATING)
             self.assertEqual(message.name, "UEContextReleaseCommand")
             self.assertEqual(message.procedure, ngap_codec.PROC_UE_CONTEXT_RELEASE)
+            self.assertEqual(len(calls), 0)
+            self.assertNotIn((repr(peer), 1), self.mod._ue_contexts)
+            idle = self.mod._idle_contexts.get(guti.hex())
+            self.assertIsNotNone(idle)
+            self.assertTrue(idle.cm_idle)
+            self.assertEqual(idle.pdu_sessions[5]["sm_context_ref"], "ref-9")
+        finally:
+            self.mod._idle_contexts.pop(guti.hex(), None)
+            self.mod._ue_contexts.pop((repr(peer), 1), None)
+
+    def test_reregistration_releases_idle_sessions_no_ip_leak(self):
+        idle = replace(
+            self._registered_context(("192.0.2.30", 38412)),
+            guti=bytes(range(40, 51)),
+            pdu_sessions={1: {"state": "active", "sm_context_ref": "idle-ref",
+                             "ue_ipv4": "10.60.0.10"}},
+        )
+        self.mod._idle_contexts[idle.guti.hex()] = idle
+        calls = []
+
+        def fake_request_json(method, url, body=None, timeout=None):
+            calls.append((method, url, body))
+            return 200, {"cause": "SUCCESS"}
+
+        try:
+            with mock.patch.object(
+                self.mod, "request_json", side_effect=fake_request_json
+            ):
+                released = self.mod._release_idle_for_identity(idle.supi)
+            self.assertEqual(released, 1)
             self.assertEqual(len(calls), 1)
             self.assertTrue(calls[0][1].endswith(
-                "/nsmf-pdusession/v1/sm-contexts/ref-9/release"))
-            self.assertNotIn((repr(peer), 1), self.mod._ue_contexts)
+                "/nsmf-pdusession/v1/sm-contexts/idle-ref/release"))
+            self.assertNotIn(idle.guti.hex(), self.mod._idle_contexts)
         finally:
+            self.mod._idle_contexts.pop(idle.guti.hex(), None)
+
+    def test_deregistration_releases_idle_sessions_no_ip_leak(self):
+        peer = ("192.0.2.31", 38412)
+        connection = type("TestConnection", (), {
+            "peer": peer, "send": lambda self, b: None})()
+        registered = replace(
+            self._registered_context(peer),
+            pdu_sessions={1: {"state": "active", "sm_context_ref": "reg-ref",
+                             "ue_ipv4": "10.60.0.11"}},
+        )
+        self.mod._ue_contexts[(repr(peer), 1)] = registered
+        idle = replace(
+            self._registered_context(("192.0.2.32", 38412)),
+            guti=bytes(range(51, 62)),
+            pdu_sessions={1: {"state": "active", "sm_context_ref": "idle-ref",
+                             "ue_ipv4": "10.60.0.12"}},
+        )
+        self.mod._idle_contexts[idle.guti.hex()] = idle
+        calls = []
+
+        def fake_request_json(method, url, body=None, timeout=None):
+            calls.append((method, url, body))
+            return 200, {"cause": "SUCCESS"}
+
+        try:
+            with mock.patch.object(
+                self.mod, "request_json", side_effect=fake_request_json
+            ):
+                self.mod._handle_deregistration_request(registered, b"\x00", connection)
+            urls = [c[1] for c in calls]
+            self.assertTrue(any(u.endswith("reg-ref/release") for u in urls))
+            self.assertTrue(any(u.endswith("idle-ref/release") for u in urls))
+            self.assertNotIn(idle.guti.hex(), self.mod._idle_contexts)
+        finally:
+            self.mod._idle_contexts.pop(idle.guti.hex(), None)
             self.mod._ue_contexts.pop((repr(peer), 1), None)
+
+    def test_idle_context_survives_past_300s(self):
+        guti = bytes(range(60, 71))
+        idle = replace(
+            self._registered_context(("192.0.2.33", 38412)),
+            guti=guti,
+            updated_at=time.time() - 400,
+        )
+        self.mod._idle_contexts[guti.hex()] = idle
+        try:
+            self.mod._prune_ue_contexts(time.time())
+            self.assertIn(guti.hex(), self.mod._idle_contexts)
+            stale = replace(idle, updated_at=time.time() - (self.mod.IDLE_TTL_SECONDS + 10))
+            self.mod._idle_contexts[guti.hex()] = stale
+            self.mod._prune_ue_contexts(time.time())
+            self.assertNotIn(guti.hex(), self.mod._idle_contexts)
+        finally:
+            self.mod._idle_contexts.pop(guti.hex(), None)
 
 
     def test_registration_complete_sends_initial_context_setup(self):

@@ -169,15 +169,18 @@ class UeContext:
     ue_security_capabilities: bytes = b""
     pdu_sessions: Dict[int, Dict[str, Any]] = field(default_factory=dict)
     initial_context_setup_sent: bool = False
+    cm_idle: bool = False
 
 
 _ue_context_lock = threading.Lock()
 _ue_contexts: Dict[tuple[str, int], UeContext] = {}
+_idle_contexts: Dict[str, UeContext] = {}
 _registration_requests = 0
 _next_amf_ue_ngap_id = 1
 _next_five_tmsi = 1
 MAX_PENDING_UE_CONTEXTS = 1024
 UE_CONTEXT_TTL_SECONDS = 300
+IDLE_TTL_SECONDS = 3600
 
 
 def _prune_ue_contexts(now: float) -> None:
@@ -186,6 +189,42 @@ def _prune_ue_contexts(now: float) -> None:
             if context.state == "registered" and context.pdu_sessions:
                 continue
             del _ue_contexts[key]
+    for key, context in list(_idle_contexts.items()):
+        if now - context.updated_at > IDLE_TTL_SECONDS:
+            _idle_contexts.pop(key, None)
+
+
+def _idle_key(context: UeContext) -> str:
+    """Key a CM-IDLE context by 5G-GUTI (or SUPI/S-TMSI), never the gNB peer/RAN ID."""
+    if context.guti:
+        return context.guti.hex()
+    return context.supi or context.supi_or_suci or f"amf{context.amf_ue_ngap_id}"
+
+
+def _release_idle_context(context: UeContext) -> None:
+    refs = [
+        session["sm_context_ref"]
+        for session in context.pdu_sessions.values()
+        if isinstance(session.get("sm_context_ref"), str)
+    ]
+    for ref in refs:
+        _release_sm_context(ref)
+    _idle_contexts.pop(_idle_key(context), None)
+    logger.info(
+        "Released CM-IDLE context for RAN UE NGAP ID %s (%d SMF session(s))",
+        context.ran_ue_ngap_id, len(refs),
+    )
+
+
+def _release_idle_for_identity(identity: Optional[str]) -> int:
+    if not identity:
+        return 0
+    released = 0
+    for key, context in list(_idle_contexts.items()):
+        if context.supi == identity or context.supi_or_suci == identity:
+            _release_idle_context(context)
+            released += 1
+    return released
 
 
 def _allocate_amf_ue_ngap_id() -> int:
@@ -455,6 +494,7 @@ def _handle_deregistration_request(
     )
     for ref in refs:
         _release_sm_context(ref)
+    _release_idle_for_identity(context.supi or context.supi_or_suci)
     if not switch_off:
         accept = _protect_and_wrap_downlink(
             context, nas5g_codec.deregistration_accept()
@@ -765,6 +805,7 @@ def _handle_initial_ue_message(pdu: bytes, connection: wire.Connection) -> Optio
     global _registration_requests
     initial = ngap_codec.parse_initial_ue_message(pdu)
     registration = nas5g_codec.parse_registration_request(initial.nas_pdu)
+    _release_idle_for_identity(registration.supi_or_suci)
     peer = repr(getattr(connection, "peer", None))
     context = UeContext(
         ran_ue_ngap_id=initial.ran_ue_ngap_id,
@@ -1365,18 +1406,14 @@ def _handle_ue_context_release_request(
             )
             return None
         assert key is not None
-        del _ue_contexts[key]
-    refs = [
-        session["sm_context_ref"]
-        for session in context.pdu_sessions.values()
-        if isinstance(session.get("sm_context_ref"), str)
-    ]
+        _ue_contexts.pop(key, None)
+        idle_context = replace(context, cm_idle=True, updated_at=time.time())
+        _idle_contexts[_idle_key(idle_context)] = idle_context
     logger.info(
-        "UE context released for RAN UE NGAP ID %s (cause %s); releasing %d SMF session(s)",
-        context.ran_ue_ngap_id, request.cause, len(refs),
+        "UE context retained for CM-IDLE for RAN UE NGAP ID %s (cause %s); "
+        "keeping %d SMF session(s) keyed by GUTI/S-TMSI",
+        context.ran_ue_ngap_id, request.cause, len(context.pdu_sessions),
     )
-    for ref in refs:
-        _release_sm_context(ref)
     cause = request.cause
     if cause is None:
         cause = ("nas", "deregister")
