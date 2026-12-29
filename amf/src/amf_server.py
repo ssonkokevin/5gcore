@@ -595,11 +595,23 @@ def _handle_pdu_session_establishment(
         )
         return reject(111, "SMF returned an incomplete session description")
 
+    # Session-AMBR from the SMF's N2 info (bps strings); UL and DL separate.
+    ambr = n2_sm_info.get("sessionAmbr") or {}
+    try:
+        ambr_ul_bps = int(ambr.get("uplink"))
+        ambr_dl_bps = int(ambr.get("downlink"))
+    except (TypeError, ValueError):
+        ambr_ul_bps = ambr_dl_bps = 1_000_000_000
+    ul_unit, ul_value = nas5g_codec.ambr_from_bps(ambr_ul_bps)
+    dl_unit, dl_value = nas5g_codec.ambr_from_bps(ambr_dl_bps)
+
     sst, sd = _slice_sst_sd()
     try:
         plain_accept = nas5g_codec.pdu_session_establishment_accept(
             psi, request.pti, ue_ipv4, qfi=qfi, sst=sst, sd=sd,
             ssc_mode=request.ssc_mode or nas5g_codec.SSC_MODE_1,
+            ambr_ul_unit=ul_unit, ambr_ul_value=ul_value,
+            ambr_dl_unit=dl_unit, ambr_dl_value=dl_value,
         )
         protected_accept = nas5g_codec.protect_downlink(
             nas5g_codec.dl_nas_transport(psi, plain_accept),
@@ -619,6 +631,8 @@ def _handle_pdu_session_establishment(
             sd=sd,
             qfi=qfi,
             five_qi=five_qi,
+            ambr_ul_bps=ambr_ul_bps,
+            ambr_dl_bps=ambr_dl_bps,
         )
     except (nas5g_codec.Nas5gError, ngap_codec.NgapError) as exc:
         logger.warning(

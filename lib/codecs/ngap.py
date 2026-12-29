@@ -561,17 +561,19 @@ def _encode_session_transfer(
     *,
     qfi: int = 9,
     five_qi: int = 9,
-    ambr_bps: int = 1_000_000_000,
+    ambr_ul_bps: int = 1_000_000_000,
+    ambr_dl_bps: int = 1_000_000_000,
 ) -> bytes:
     """APER-encode one PDUSessionResourceSetupRequestTransfer container."""
     _check_id(cn_teid, 0xFFFFFFFF, "a CN tunnel TEID")
     _check_id(qfi, 63, "a QFI")
     _check_id(five_qi, 63, "a 5QI")
-    _check_id(ambr_bps, (1 << 40) - 1, "an aggregate maximum bit rate")
+    _check_id(ambr_ul_bps, (1 << 40) - 1, "an UL aggregate maximum bit rate")
+    _check_id(ambr_dl_bps, (1 << 40) - 1, "a DL aggregate maximum bit rate")
     ies = [
         _ie(_TRANSFER_IE_AMBR, "ignore", "PDUSessionAggregateMaximumBitRate", {
-            "pDUSessionAggregateMaximumBitRateDL": ambr_bps,
-            "pDUSessionAggregateMaximumBitRateUL": ambr_bps,
+            "pDUSessionAggregateMaximumBitRateDL": ambr_dl_bps,
+            "pDUSessionAggregateMaximumBitRateUL": ambr_ul_bps,
         }),
         _ie(_TRANSFER_IE_SESSION_TYPE, "ignore", "PDUSessionType", "ipv4"),
         _ie(_TRANSFER_IE_QOS_FLOW_SETUP_LIST, "ignore", "QosFlowSetupRequestList", [{
@@ -613,7 +615,8 @@ def pdu_session_resource_setup_request(
     sd: bytes = b"\x01\x02\x03",
     qfi: int = 9,
     five_qi: int = 9,
-    ambr_bps: int = 1_000_000_000,
+    ambr_ul_bps: int = 1_000_000_000,
+    ambr_dl_bps: int = 1_000_000_000,
 ) -> bytes:
     """Encode NGAP PDUSessionResourceSetupRequest (initiating, proc 29).
 
@@ -634,7 +637,8 @@ def pdu_session_resource_setup_request(
         "pDUSessionNAS-PDU": bytes(nas_pdu),
         "s-NSSAI": {"sST": bytes([sst]), "sD": bytes(sd)},
         "pDUSessionResourceSetupRequestTransfer": _encode_session_transfer(
-            cn_ipv4, cn_teid, qfi=qfi, five_qi=five_qi, ambr_bps=ambr_bps,
+            cn_ipv4, cn_teid, qfi=qfi, five_qi=five_qi,
+            ambr_ul_bps=ambr_ul_bps, ambr_dl_bps=ambr_dl_bps,
         ),
     }
     return _encode(

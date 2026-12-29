@@ -685,6 +685,35 @@ def _session_ambr(unit: int, value: int) -> bytes:
     return bytes([len(body)]) + body
 
 
+def _session_ambr_pairs(ul_unit: int, ul_value: int, dl_unit: int, dl_value: int) -> bytes:
+    """Session-AMBR with independent UL and DL (TS 24.501: UL then DL)."""
+    for unit, value in ((ul_unit, ul_value), (dl_unit, dl_value)):
+        if not 0 <= unit <= 0xFF or not 0 <= value <= 0xFFFF:
+            raise Nas5gError("session-AMBR unit/value out of range")
+    body = (bytes([ul_unit]) + ul_value.to_bytes(2, "big")
+            + bytes([dl_unit]) + dl_value.to_bytes(2, "big"))
+    return bytes([len(body)]) + body
+
+
+def ambr_from_bps(bps: int):
+    """Convert a bit rate to a NAS session-AMBR (unit, value) pair.
+
+    Mirrors the existing default convention (1 Gbps == unit 11, value 1)
+    where bit rate = value * 10 ** (unit - 2), choosing the largest
+    power-of-ten divisor that keeps the value in range.
+    """
+    bps = int(bps)
+    if bps <= 0:
+        return 11, 1
+    for e in range(9, -1, -1):
+        step = 10 ** e
+        if bps % step == 0:
+            value = bps // step
+            if 1 <= value <= 0xFFFF:
+                return e + 2, value
+    return 11, max(1, bps // 1_000_000_000)
+
+
 def pdu_session_establishment_accept(
     psi: int,
     pti: int,
@@ -695,8 +724,10 @@ def pdu_session_establishment_accept(
     sd: bytes = b"\x01\x02\x03",
     ssc_mode: int = SSC_MODE_1,
     pdu_session_type: int = PDU_SESSION_TYPE_IPV4,
-    ambr_unit: int = 11,
-    ambr_value: int = 1,
+    ambr_ul_unit: int = 11,
+    ambr_ul_value: int = 1,
+    ambr_dl_unit: int = 11,
+    ambr_dl_value: int = 1,
 ) -> bytes:
     """Build a plain 5GSM PDU Session Establishment Accept (TS 24.501 §8.2.2).
 
@@ -722,7 +753,7 @@ def pdu_session_establishment_accept(
         header
         + selected
         + _authorized_qos_rules(qfi)
-        + _session_ambr(ambr_unit, ambr_value)
+        + _session_ambr_pairs(ambr_ul_unit, ambr_ul_value, ambr_dl_unit, ambr_dl_value)
         + pdu_address
         + snssai
     )

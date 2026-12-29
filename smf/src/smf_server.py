@@ -894,6 +894,19 @@ class PFCPClient:
         except ValueError:
             return default
 
+    def _session_ambr_qers(self, sm_context: SmContext) -> Dict:
+        """QER dicts carrying the session AMBR as UL/DL MBR (PFCP IE 26)."""
+        qfi = sm_context.qos_flows[0].qfi if sm_context.qos_flows else 9
+        ambr = (
+            {
+                "ul": int(sm_context.session_ambr.get("uplink", 0)),
+                "dl": int(sm_context.session_ambr.get("downlink", 0)),
+            }
+            if sm_context.session_ambr
+            else {}
+        )
+        return {"qfi": qfi, "mbr": ambr}
+
     def session_establishment(self, upf_ip: str, upf_port: int, sm_context: SmContext) -> Tuple[bool, Dict]:
         sock = self._get_socket(upf_ip, upf_port)
 
@@ -946,18 +959,9 @@ class PFCPClient:
             "apply_action": 1,
         })
 
-        ambr = {
-            "ul": int(sm_context.session_ambr.get("uplink", 0)),
-            "dl": int(sm_context.session_ambr.get("downlink", 0)),
-        } if sm_context.session_ambr else {}
-        msg += self._encode_qer(
-            {"qfi": qfi, "mbr": ambr},
-            ul_qer_id,
-        )
-        msg += self._encode_qer(
-            {"qfi": qfi, "mbr": ambr},
-            dl_qer_id,
-        )
+        qer = self._session_ambr_qers(sm_context)
+        msg += self._encode_qer(qer, ul_qer_id)
+        msg += self._encode_qer(qer, dl_qer_id)
         msg += self._encode_urr(
             {
                 "reporting_triggers": 0x06,
@@ -1668,8 +1672,10 @@ class SMFEngine:
         )
         
         # Apply subscription data
+        ambr_source = "default"
         if subs_data:
             ctx.session_ambr = subs_data.get("subsSessAmbr", {"uplink": "1000000000", "downlink": "1000000000"})
+            ambr_source = "UDM" if subs_data.get("subsSessAmbr") else "default"
             default_qos = subs_data.get("subsDefQos", {})
             ctx.default_qos = QosFlowProfile(
                 five_qi=default_qos.get("5qi", 9),
@@ -1731,20 +1737,15 @@ class SMFEngine:
                 self.upf_selector.release_upf(ctx.upf_node_id)
                 return {"cause": "PFCP_ASSOCIATION_SETUP_FAILED"}, 502, {}
         
-        # Establish PFCP session
-        success, pfcp_resp = self.pfcp_client.session_establishment(ctx.upf_ipv4, ctx.upf_n4_port, ctx)
-        if not success:
-            self.ip_pools.release(ip_pools[0], ctx.ue_ipv4)
-            self.upf_selector.release_upf(ctx.upf_node_id)
-            return {"cause": "PFCP_SESSION_ESTABLISHMENT_FAILED"}, 500, {}
-
-        # Create policy association with PCF — must run before CHF so the
-        # PCF-provisioned ratingGroup (per-APN charging profile) can be
-        # passed to the CHF charging session.
+        # Create policy association with PCF before the PFCP session so the
+        # effective session-AMBR (sessRules authSessAmbr, else the request's
+        # subsSessAmbr) is in place before the N2 info and the PFCP QER MBR.
         pcf_resp = self._create_pcf_policy(ctx)
         if pcf_resp:
             ctx.pcf_smpolicy_id = pcf_resp.get("smPolicyId")
             ctx.pcc_rules = pcf_resp.get("pccRules", {})
+            # Apply session AMBR (PCF rule value else request/subs value)
+            self._apply_policy_session_ambr(ctx, pcf_resp, ambr_source)
             # Apply QoS from policy
             self._apply_policy_qos(ctx, pcf_resp)
             # Extract charging profile (ratingGroup) from PCF chgDecs
@@ -1754,6 +1755,13 @@ class SMFEngine:
                 "SM context %s: no PCF policy created, using default QoS flows",
                 sm_context_ref,
             )
+        # Establish PFCP session
+        success, pfcp_resp = self.pfcp_client.session_establishment(ctx.upf_ipv4, ctx.upf_n4_port, ctx)
+        if not success:
+            self.ip_pools.release(ip_pools[0], ctx.ue_ipv4)
+            self.upf_selector.release_upf(ctx.upf_node_id)
+            return {"cause": "PFCP_SESSION_ESTABLISHMENT_FAILED"}, 500, {}
+
 
         # Converged charging (Option B): create charging session at CHF.
         # On failure the session still comes up without charging (graceful
@@ -1966,6 +1974,33 @@ class SMFEngine:
             log.warning("Failed to create PCF policy at %s: %s, using defaults", pcf_endpoint, e)
         return None
     
+    def _apply_policy_session_ambr(self, ctx: SmContext, policy: Dict, ambr_source: str):
+        """Effective session-AMBR from PCF sessRules[].authSessAmbr.
+
+        The PCF sets each applicable session rule's authSessAmbr to the
+        rule's own value when present, else the request's subsSessAmbr
+        (SMF-supplied, UDM-derived or default). If no rule carries one,
+        keep the current UDM/default value and log the source.
+        """
+        sess_rules = policy.get("sessRules") or {}
+        for sid, rule in sess_rules.items():
+            ambr = rule.get("authSessAmbr")
+            if (isinstance(ambr, dict)
+                    and ambr.get("uplink") is not None
+                    and ambr.get("downlink") is not None):
+                ul, dl = str(ambr["uplink"]), str(ambr["downlink"])
+                ctx.session_ambr = {"uplink": ul, "downlink": dl}
+                log.info(
+                    "session AMBR from PCF rule %s for %s PSI %s: UL=%s DL=%s",
+                    sid, ctx.supi, ctx.pdu_session_id, ul, dl,
+                )
+                return
+        log.info(
+            "session AMBR from %s for %s PSI %s: UL=%s DL=%s",
+            ambr_source, ctx.supi, ctx.pdu_session_id,
+            ctx.session_ambr.get("uplink"), ctx.session_ambr.get("downlink"),
+        )
+
     def _apply_policy_qos(self, ctx: SmContext, policy: Dict):
         qos_decs = policy.get("qosDecs", {})
         for qos_id, qos in qos_decs.items():

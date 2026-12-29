@@ -12,7 +12,7 @@ import signal
 import threading
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -521,7 +521,12 @@ class PCFEngine:
     def _apply_session_rules(self, decision: SmPolicyDecision, context: SmPolicyContextData):
         for rule in self.session_rules.values():
             if self._evaluate_conditions(rule, context):
-                decision.sess_rules[rule.sess_rule_id] = rule
+                # Effective session-AMBR: the rule's own value when it sets
+                # one, otherwise the request's subsSessAmbr (SMF-supplied,
+                # UDM-derived or default). Never force a static value over
+                # the subscriber.
+                ambr = rule.auth_sess_ambr or dict(context.subs_sess_ambr or {})
+                decision.sess_rules[rule.sess_rule_id] = replace(rule, auth_sess_ambr=ambr)
 
     def _apply_pcc_rules(self, decision: SmPolicyDecision, context: SmPolicyContextData):
         dnn = context.dnn or "internet"
