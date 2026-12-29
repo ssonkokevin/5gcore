@@ -805,7 +805,10 @@ def _handle_initial_ue_message(pdu: bytes, connection: wire.Connection) -> Optio
     global _registration_requests
     initial = ngap_codec.parse_initial_ue_message(pdu)
     registration = nas5g_codec.parse_registration_request(initial.nas_pdu)
-    _release_idle_for_identity(registration.supi_or_suci)
+    # Do NOT release retained CM-IDLE sessions here: the Registration Request
+    # is unauthenticated (it may carry a GUTI, SUCI, or a SUPI that has not
+    # yet been confirmed by the AUSF). Release happens after authentication
+    # succeeds, matched by the confirmed SUPI (see _handle_uplink_nas_transport).
     peer = repr(getattr(connection, "peer", None))
     context = UeContext(
         ran_ue_ngap_id=initial.ran_ue_ngap_id,
@@ -1293,6 +1296,14 @@ def _handle_uplink_nas_transport(pdu: bytes, connection: wire.Connection) -> Opt
             or not 6 <= len(supi[5:]) <= 15 or len(kseaf_value) != 32):
         _mark_authentication_failed(context, "AUSF returned invalid SUPI or KSEAF")
         return
+
+    # Authentication succeeded: the AUSF confirmed a valid SUPI + KSEAF.
+    # Release any retained CM-IDLE sessions owned by this subscriber so that
+    # re-registration (plain IMSI, GUTI with Identity Request/SUCI, or ECIES
+    # SUCI) does not leak the retained IP/PDU sessions. Match by the confirmed
+    # SUPI, not by the possibly-unauthenticated supi_or_suci from the initial
+    # NAS message.
+    _release_idle_for_identity(supi)
 
     # Derive KAMF and K_NAS keys from KSEAF (ABBA is all-zero, matching
     # the Authentication Request sent above).

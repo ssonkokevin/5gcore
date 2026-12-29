@@ -878,6 +878,116 @@ class AMF(unittest.TestCase):
         finally:
             self.mod._idle_contexts.pop(guti.hex(), None)
 
+    def test_idle_sessions_not_released_on_unauthenticated_registration(self):
+        # Parse the fixed Registration Request only to confirm it routes to
+        # authentication (identity_type == 1). The idle context is keyed by a
+        # confirmed SUPI that the test chooses; the not-yet-authenticated
+        # SUCI in the Initial UE Message must not match it.
+        initial = ngap_codec.parse_initial_ue_message(INITIAL_UE_MESSAGE)
+        registration = nas5g_codec.parse_registration_request(initial.nas_pdu)
+        self.assertEqual(registration.identity_type, 1)
+        supi = "imsi-001010000000999"
+        guti = bytes(range(90, 101))
+        idle = replace(
+            self._registered_context(("192.0.2.50", 38412)),
+            guti=guti,
+            supi=supi,
+            supi_or_suci=supi,
+            pdu_sessions={1: {"state": "active", "sm_context_ref": "idle-ref",
+                              "ue_ipv4": "10.60.0.50"}},
+        )
+        self.mod._idle_contexts[guti.hex()] = idle
+        calls = []
+
+        def fake_request_json(method, url, body=None, timeout=None):
+            calls.append((method, url, body))
+            return 200, {"auth_context_id": "auth-1", "rand": "11" * 16,
+                         "autn": "22" * 16, "hxres_star": "33" * 16}
+
+        peer = ("192.0.2.50", 38412)
+        connection = type("TestConnection", (), {"peer": peer})()
+        try:
+            with mock.patch.object(self.mod, "_discover_ausf_url",
+                                   return_value="http://ausf.test"), \
+                    mock.patch.object(
+                        self.mod, "request_json", side_effect=fake_request_json
+                    ):
+                # Authentication is only started (challenge), never completed.
+                self.mod.handle_n2_pdu(INITIAL_UE_MESSAGE, connection)
+            # Unauthenticated registration must not release retained sessions.
+            self.assertIn(guti.hex(), self.mod._idle_contexts)
+            self.assertFalse(
+                any(c[1].endswith(
+                    "/nsmf-pdusession/v1/sm-contexts/idle-ref/release") for c in calls)
+            )
+        finally:
+            self.mod._idle_contexts.pop(guti.hex(), None)
+            self.mod._ue_contexts.pop((repr(peer), 1), None)
+
+    def test_idle_sessions_released_after_authentication_by_supi(self):
+        supi = "imsi-001010000000999"
+        guti = bytes(range(101, 112))
+        idle = replace(
+            self._registered_context(("192.0.2.52", 38412)),
+            guti=guti,
+            supi=supi,
+            supi_or_suci=supi,
+            pdu_sessions={1: {"state": "active", "sm_context_ref": "idle-ref",
+                              "ue_ipv4": "10.60.0.52"}},
+        )
+        self.mod._idle_contexts[guti.hex()] = idle
+
+        rand = bytes.fromhex("23553cbe9637a89d218ae64dae47bf35")
+        autn = bytes.fromhex("ffeeddccbbaa99887766554433221100")
+        res_star = bytes.fromhex("11" * 16)
+        challenge = {
+            "auth_context_id": "auth-9",
+            "rand": rand.hex(),
+            "autn": autn.hex(),
+            "hxres_star": hxres_star(rand, res_star).hex(),
+        }
+        confirmation = {"supi": supi, "kseaf": "22" * 32}
+        calls = []
+
+        def fake_request_json(method, url, body=None, timeout=None):
+            calls.append((method, url, body))
+            if url.endswith("/5g-aka-confirmation"):
+                return 200, confirmation
+            if url.endswith("/ue-authentications"):
+                return 200, challenge
+            return 200, {"cause": "SUCCESS"}
+
+        peer = ("192.0.2.52", 38412)
+        connection = type("TestConnection", (), {"peer": peer})()
+        auth_response = FGMMAuthenticationResponse()
+        auth_response["RES"].set_val([0x2D, 16, res_star])
+        auth_response["RES"].set_trans(False)
+
+        try:
+            with mock.patch.object(self.mod, "_discover_ausf_url",
+                                   return_value="http://ausf.test"), \
+                    mock.patch.object(
+                        self.mod, "request_json", side_effect=fake_request_json
+                    ):
+                self.mod.handle_n2_pdu(INITIAL_UE_MESSAGE, connection)
+                context = self.mod._ue_contexts[(repr(peer), 1)]
+                self.mod.handle_n2_pdu(
+                    uplink_nas_transport(
+                        context.amf_ue_ngap_id, context.ran_ue_ngap_id,
+                        auth_response.to_bytes(),
+                    ),
+                    connection,
+                )
+            # Authentication succeeded: retained sessions released by confirmed SUPI.
+            self.assertNotIn(guti.hex(), self.mod._idle_contexts)
+            self.assertTrue(
+                any(c[1].endswith(
+                    "/nsmf-pdusession/v1/sm-contexts/idle-ref/release") for c in calls)
+            )
+        finally:
+            self.mod._idle_contexts.pop(guti.hex(), None)
+            self.mod._ue_contexts.pop((repr(peer), 1), None)
+
 
     def test_registration_complete_sends_initial_context_setup(self):
         peer = ("192.0.2.24", 38412)
