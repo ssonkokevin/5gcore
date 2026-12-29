@@ -30,6 +30,7 @@ PROC_DOWNLINK_NAS_TRANSPORT = 4
 PROC_INITIAL_UE_MESSAGE = 15
 PROC_UPLINK_NAS_TRANSPORT = 46
 PROC_PDU_SESSION_RESOURCE_SETUP = 29
+PROC_PDU_SESSION_RESOURCE_RELEASE = 28
 PROC_INITIAL_CONTEXT_SETUP = 14
 PROC_UE_CONTEXT_RELEASE_REQUEST = 42
 PROC_UE_CONTEXT_RELEASE = 41
@@ -48,6 +49,7 @@ IE_SUPPORTED_TA_LIST = 102
 IE_RRC_ESTABLISHMENT_CAUSE = 90
 IE_USER_LOCATION_INFORMATION = 121
 IE_UE_NGAP_IDS = 114
+IE_PDU_SESSION_RESOURCE_TO_RELEASE_LIST = 79
 IE_PDU_SESSION_RESOURCE_SETUP_LIST_SUREQ = 74
 IE_PDU_SESSION_RESOURCE_SETUP_LIST_SURES = 75
 IE_UE_AGGREGATE_MAXIMUM_BIT_RATE = 110
@@ -645,6 +647,41 @@ def pdu_session_resource_setup_request(
                 "PDUSessionResourceSetupListSUReq", [item]),
         ],
         procedure=PROC_PDU_SESSION_RESOURCE_SETUP,
+        criticality="reject",
+    )
+
+
+def pdu_session_resource_release_command(
+    amf_ue_ngap_id: int,
+    ran_ue_ngap_id: int,
+    pdu_session_id: int,
+    nas_pdu: bytes,
+) -> bytes:
+    """Encode NGAP PDUSessionResourceReleaseCommand (TS 38.413 §8.2.2, proc 28)."""
+    _check_id(amf_ue_ngap_id, (1 << 40) - 1, "an AMF UE NGAP ID")
+    _check_id(ran_ue_ngap_id, (1 << 32) - 1, "a RAN UE NGAP ID")
+    _check_id(pdu_session_id, 255, "a PDU session ID")
+    try:
+        with _CODEC_LOCK:
+            transfer = NGAP_IEs.PDUSessionResourceReleaseCommandTransfer
+            transfer.set_val({"cause": ("nas", "normal-release")})
+            encoded = transfer.to_aper()
+    except Exception as exc:
+        raise NgapError(f"release command transfer could not be encoded: {exc}") from exc
+    return _encode(
+        INITIATING,
+        "PDUSessionResourceReleaseCommand",
+        [
+            _ie(IE_AMF_UE_NGAP_ID, "reject", "AMF-UE-NGAP-ID", amf_ue_ngap_id),
+            _ie(IE_RAN_UE_NGAP_ID, "reject", "RAN-UE-NGAP-ID", ran_ue_ngap_id),
+            _ie(IE_NAS_PDU, "ignore", "NAS-PDU", bytes(nas_pdu)),
+            _ie(IE_PDU_SESSION_RESOURCE_TO_RELEASE_LIST, "reject",
+                "PDUSessionResourceToReleaseListRelCmd", [{
+                    "pDUSessionID": pdu_session_id,
+                    "pDUSessionResourceReleaseCommandTransfer": encoded,
+                }]),
+        ],
+        procedure=PROC_PDU_SESSION_RESOURCE_RELEASE,
         criticality="reject",
     )
 

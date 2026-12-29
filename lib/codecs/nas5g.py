@@ -38,6 +38,10 @@ FIVE_GSM_EPD_UERANSIM = 0x2E
 PDU_SESSION_ESTABLISHMENT_REQUEST = 0xC1  # 193 TS 24.501 §8.2.1
 PDU_SESSION_ESTABLISHMENT_ACCEPT = 0xC2   # 194 TS 24.501 §8.2.2
 PDU_SESSION_ESTABLISHMENT_REJECT = 0xC3   # 195 TS 24.501 §8.2.3
+PDU_SESSION_RELEASE_REQUEST = 0xD1        # 209 TS 24.501 §8.3.12
+PDU_SESSION_RELEASE_REJECT = 0xD2         # 210 TS 24.501 §8.3.13
+PDU_SESSION_RELEASE_COMMAND = 0xD3        # 211 TS 24.501 §8.3.14
+PDU_SESSION_RELEASE_COMPLETE = 0xD4       # 212 TS 24.501 §8.3.15
 SECURITY_HEADER_PLAIN = 0
 MAX_NAS_PDU_LENGTH = 65535
 
@@ -739,6 +743,29 @@ def pdu_session_establishment_reject(psi: int, pti: int, sm_cause: int) -> bytes
     ])
 
 
+def pdu_session_release_command(psi: int, pti: int, sm_cause: int = 36) -> bytes:
+    """Plain 5GSM PDU Session Release Command; 36 = regular deactivation."""
+    _check_sm_header(psi, pti)
+    return bytes([FIVE_GSM_EPD_UERANSIM, psi, pti, PDU_SESSION_RELEASE_COMMAND, sm_cause])
+
+
+def pdu_session_release_reject(psi: int, pti: int, sm_cause: int) -> bytes:
+    """Plain 5GSM PDU Session Release Reject (TS 24.501 §8.3.13)."""
+    _check_sm_header(psi, pti)
+    return bytes([FIVE_GSM_EPD_UERANSIM, psi, pti, PDU_SESSION_RELEASE_REJECT, sm_cause])
+
+
+def dl_nas_transport(psi: int, sm_message: bytes) -> bytes:
+    """Carry a 5GSM message to the UE (TS 24.501 §8.2.11).
+
+    Payload container type 1 (N1 SM information), the container as LV-E,
+    then the PDU session ID (IEI 0x12).
+    """
+    return (bytes([FIVE_GMM_EPD, SECURITY_HEADER_PLAIN, DL_NAS_TRANSPORT, 0x01])
+            + len(sm_message).to_bytes(2, "big") + sm_message
+            + bytes([0x12, psi]))
+
+
 def parse_ul_nas_transport(data: bytes) -> Tuple[int, bytes, Optional[int]]:
     """Parse a plain (already security-unwrapped) UL NAS TRANSPORT PDU.
 
@@ -788,6 +815,8 @@ def parse_nas_pdu(data: bytes) -> Tuple[int, Any]:
         sm_type = data[3]
         if sm_type == PDU_SESSION_ESTABLISHMENT_REQUEST:
             return sm_type, parse_pdu_session_establishment_request(data)
+        if sm_type in (PDU_SESSION_RELEASE_REQUEST, PDU_SESSION_RELEASE_COMPLETE):
+            return sm_type, (data[1], data[2])  # PDU session ID, PTI
         return sm_type, data[4:]
     if data[0] != FIVE_GMM_EPD:
         raise Nas5gError("expected 5GMM Extended Protocol Discriminator")

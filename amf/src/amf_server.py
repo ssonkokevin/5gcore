@@ -470,6 +470,62 @@ def _handle_deregistration_request(
     )
 
 
+def _handle_pdu_session_release(context: UeContext, psi: int, pti: int) -> Optional[bytes]:
+    """UE-requested PDU session release (TS 23.502 §4.3.4.2).
+
+    The SMF releases the user plane first; then the gNB gets the release
+    with the NAS command for the UE. The UE stays registered.
+    """
+    session = context.pdu_sessions.get(psi)
+    reject_cause = None
+    if session is None:
+        reject_cause = 43  # invalid PDU session identity
+    elif not (isinstance(session.get("sm_context_ref"), str)
+              and _release_sm_context(session["sm_context_ref"])):
+        reject_cause = 31  # request rejected, unspecified
+    try:
+        if reject_cause is None:
+            sm_message = nas5g_codec.pdu_session_release_command(psi, pti)
+        else:
+            sm_message = nas5g_codec.pdu_session_release_reject(psi, pti, reject_cause)
+        nas_pdu = nas5g_codec.protect_downlink(
+            nas5g_codec.dl_nas_transport(psi, sm_message),
+            knas_int=context.knas_int,
+            knas_enc=context.knas_enc,
+            count=context.dl_count,
+            ciphered=True,
+        )
+        if reject_cause is None:
+            downlink = ngap_codec.pdu_session_resource_release_command(
+                context.amf_ue_ngap_id, context.ran_ue_ngap_id, psi, nas_pdu
+            )
+        else:
+            downlink = ngap_codec.downlink_nas_transport(
+                context.amf_ue_ngap_id, context.ran_ue_ngap_id, nas_pdu
+            )
+    except (nas5g_codec.Nas5gError, ngap_codec.NgapError) as exc:
+        logger.warning(
+            "could not build PDU session release for RAN UE NGAP ID %s: %s",
+            context.ran_ue_ngap_id, exc,
+        )
+        return None
+    sessions = dict(context.pdu_sessions)
+    if reject_cause is None:
+        del sessions[psi]
+    _set_ue_context(
+        replace(context, pdu_sessions=sessions,
+                dl_count=(context.dl_count + 1) & 0xFFFFFF, updated_at=time.time()),
+        expected=context,
+    )
+    logger.info(
+        "PDU Session Release Request (PSI %s) from RAN UE NGAP ID %s: %s",
+        psi, context.ran_ue_ngap_id,
+        "released, sent Release Command" if reject_cause is None
+        else f"rejected with 5GSM cause {reject_cause}",
+    )
+    return downlink
+
+
 def _handle_pdu_session_establishment(
     context: UeContext,
     request: nas5g_codec.PduSessionEstablishmentRequest,
@@ -985,6 +1041,24 @@ def _handle_uplink_nas_transport(pdu: bytes, connection: wire.Connection) -> Opt
             return
         return _start_authentication(updated, suci)
 
+    if msg_type in (nas5g_codec.PDU_SESSION_RELEASE_REQUEST,
+                    nas5g_codec.PDU_SESSION_RELEASE_COMPLETE):
+        if context.state != "registered" or sht == nas5g_codec.SECURITY_HEADER_PLAIN:
+            logger.warning(
+                "discarded PDU session release message (unprotected or not "
+                "registered) for RAN UE NGAP ID %s",
+                uplink.ran_ue_ngap_id,
+            )
+            return
+        psi, pti = body
+        if msg_type == nas5g_codec.PDU_SESSION_RELEASE_COMPLETE:
+            logger.info(
+                "PDU Session Release Complete (PSI %s) from RAN UE NGAP ID %s",
+                psi, uplink.ran_ue_ngap_id,
+            )
+            return
+        return _handle_pdu_session_release(context, psi, pti)
+
     if msg_type == nas5g_codec.DEREGISTRATION_REQUEST:
         if context.state != "registered" or sht == nas5g_codec.SECURITY_HEADER_PLAIN:
             logger.warning(
@@ -1330,6 +1404,16 @@ def handle_n2_pdu(pdu: bytes, connection: wire.Connection) -> Optional[bytes]:
                 message.name,
                 message.ie("RAN-UE-NGAP-ID"),
                 getattr(connection, "peer", None),
+            )
+            return None
+        elif (message.kind, message.procedure, message.name) == (
+            ngap_codec.SUCCESSFUL,
+            ngap_codec.PROC_PDU_SESSION_RESOURCE_RELEASE,
+            "PDUSessionResourceReleaseResponse",
+        ):
+            logger.info(
+                "received PDUSessionResourceReleaseResponse for RAN UE NGAP ID %s",
+                message.ie("RAN-UE-NGAP-ID"),
             )
             return None
         elif (message.kind, message.procedure, message.name) == (
