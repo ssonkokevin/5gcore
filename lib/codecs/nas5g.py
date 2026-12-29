@@ -686,32 +686,47 @@ def _session_ambr(unit: int, value: int) -> bytes:
 
 
 def _session_ambr_pairs(ul_unit: int, ul_value: int, dl_unit: int, dl_value: int) -> bytes:
-    """Session-AMBR with independent UL and DL (TS 24.501: UL then DL)."""
+    """Session-AMBR with independent UL and DL (TS 24.501 9.11.4.14: DL then UL)."""
     for unit, value in ((ul_unit, ul_value), (dl_unit, dl_value)):
         if not 0 <= unit <= 0xFF or not 0 <= value <= 0xFFFF:
             raise Nas5gError("session-AMBR unit/value out of range")
-    body = (bytes([ul_unit]) + ul_value.to_bytes(2, "big")
-            + bytes([dl_unit]) + dl_value.to_bytes(2, "big"))
+    body = (bytes([dl_unit]) + dl_value.to_bytes(2, "big")
+            + bytes([ul_unit]) + ul_value.to_bytes(2, "big"))
     return bytes([len(body)]) + body
 
 
-def ambr_from_bps(bps: int):
-    """Convert a bit rate to a NAS session-AMBR (unit, value) pair.
+def ambr_unit_bps(unit: int) -> int:
+    """Bit rate of one step of a Session-AMBR unit (TS 24.501 9.11.4.14).
 
-    Mirrors the existing default convention (1 Gbps == unit 11, value 1)
-    where bit rate = value * 10 ** (unit - 2), choosing the largest
-    power-of-ten divisor that keeps the value in range.
+    1..5 are 1, 4, 16, 64, 256 kbps; 6..10 the same in Mbps, 11..15 in
+    Gbps, and so on up to 25 (256 Pbps).
+    """
+    if not 1 <= unit <= 25:
+        raise Nas5gError("session-AMBR unit out of range")
+    decade, power = divmod(unit - 1, 5)
+    return 1000 ** (decade + 1) * 4 ** power
+
+
+def ambr_from_bps(bps: int):
+    """Convert a bit rate in bit/s to a Session-AMBR (unit, value) pair.
+
+    Uses 1 Gbps, 1 Mbps or 1 kbps steps when the rate is exact in one of
+    them; otherwise the finest unit whose 16-bit value holds it, rounded
+    up. A non-positive rate gives the 1 Gbps default.
     """
     bps = int(bps)
     if bps <= 0:
         return 11, 1
-    for e in range(9, -1, -1):
-        step = 10 ** e
-        if bps % step == 0:
-            value = bps // step
-            if 1 <= value <= 0xFFFF:
-                return e + 2, value
-    return 11, max(1, bps // 1_000_000_000)
+    for unit in (11, 6, 1):
+        value, rest = divmod(bps, ambr_unit_bps(unit))
+        if not rest and value <= 0xFFFF:
+            return unit, value
+    for unit in range(1, 26):
+        step = ambr_unit_bps(unit)
+        value = (bps + step - 1) // step
+        if value <= 0xFFFF:
+            return unit, value
+    return 25, 0xFFFF
 
 
 def pdu_session_establishment_accept(

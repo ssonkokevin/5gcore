@@ -13,6 +13,9 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+from pycrate_mobile.NAS5G import parse_NAS5G  # noqa: E402
+from pycrate_mobile.TS24501_IE import SessAMBR  # noqa: E402
+
 from lib.codecs import nas5g, ngap  # noqa: E402
 from smf.src.smf_server import PFCPClient, SMFEngine  # noqa: E402
 
@@ -25,28 +28,53 @@ def _bare_pfcp_client():
     return object.__new__(PFCPClient)
 
 
+def _decode_session_ambr(accept: bytes) -> dict:
+    """Decode the Session-AMBR with pycrate, not with our own byte layout."""
+    msg, err = parse_NAS5G(accept)
+    assert err == 0, err
+    field = msg["SessAMBR"]["SessAMBR"]
+    return {name: field[name].get_val() for name in ("DLUnit", "DL", "ULUnit", "UL")}
+
+
 class NasAmbrTest(unittest.TestCase):
-    def test_establishment_accept_separates_ul_dl(self):
-        # UL 5 Mbps (unit 8, value 5), DL 20 Mbps (unit 9, value 2);
-        # UL pair must precede DL pair (TS 24.501 Session-AMBR order).
+    def test_establishment_accept_ul_dl_as_a_peer_reads_them(self):
+        ul_unit, ul_value = nas5g.ambr_from_bps(5_000_000)
+        dl_unit, dl_value = nas5g.ambr_from_bps(20_000_000)
         accept = nas5g.pdu_session_establishment_accept(
             5, 1, "10.60.0.7",
-            ambr_ul_unit=8, ambr_ul_value=5,
-            ambr_dl_unit=9, ambr_dl_value=2,
+            ambr_ul_unit=ul_unit, ambr_ul_value=ul_value,
+            ambr_dl_unit=dl_unit, ambr_dl_value=dl_value,
         )
-        self.assertIn("080005090002", accept.hex())
-        swapped = nas5g.pdu_session_establishment_accept(
-            5, 1, "10.60.0.7",
-            ambr_ul_unit=9, ambr_ul_value=2,
-            ambr_dl_unit=8, ambr_dl_value=5,
+        self.assertEqual(
+            _decode_session_ambr(accept),
+            {"DLUnit": 6, "DL": 20, "ULUnit": 6, "UL": 5},
         )
-        self.assertIn("090002080005", swapped.hex())
-        self.assertNotEqual(accept, swapped)
+
+    def test_unit_steps_match_pycrate(self):
+        names = {"Kbps": 10 ** 3, "Mbps": 10 ** 6, "Gbps": 10 ** 9,
+                 "Tbps": 10 ** 12, "Pbps": 10 ** 15}
+        field = SessAMBR()
+        for unit in range(1, 26):
+            field.from_bytes(bytes([unit, 0, 1, unit, 0, 1]))
+            label = field["DLUnit"].repr().split("(")[1].rstrip(")>")
+            number, name = label.split()
+            scale = {k.lower(): v for k, v in names.items()}[name.lower()]
+            self.assertEqual(nas5g.ambr_unit_bps(unit), int(number) * scale, unit)
 
     def test_ambr_from_bps(self):
         self.assertEqual(nas5g.ambr_from_bps(1_000_000_000), (11, 1))
-        self.assertEqual(nas5g.ambr_from_bps(5_000_000), (8, 5))
-        self.assertEqual(nas5g.ambr_from_bps(20_000_000), (9, 2))
+        self.assertEqual(nas5g.ambr_from_bps(5_000_000), (6, 5))
+        self.assertEqual(nas5g.ambr_from_bps(20_000_000), (6, 20))
+        self.assertEqual(nas5g.ambr_from_bps(100_000_000), (6, 100))
+        self.assertEqual(nas5g.ambr_from_bps(1500), (1, 2))
+
+    def test_ambr_from_bps_never_under_grants(self):
+        for bps in (1, 999_999, 65_536_000, 100_000_500, 10 ** 12 + 1):
+            unit, value = nas5g.ambr_from_bps(bps)
+            granted = value * nas5g.ambr_unit_bps(unit)
+            self.assertLessEqual(value, 0xFFFF)
+            self.assertGreaterEqual(granted, bps)
+            self.assertLess(granted - bps, nas5g.ambr_unit_bps(unit))
 
 
 class NgapAmbrTest(unittest.TestCase):
