@@ -559,6 +559,33 @@ class AmfSmfUpfServiceRequestTests(unittest.TestCase):
         self.assertEqual(teid, SR_GNB_TEID_NEW)
         self.assertEqual(ipv4, SR_GNB_IP_NEW)
 
+    def test_integrity_protected_initial_service_request_unwraps_outer_layer(self):
+        # UERANSIM carries the cleartext initial Service Request inside an
+        # integrity-protected outer NAS envelope. Its NAS message container
+        # carries the independently protected full Service Request.
+        initial = self._build_protected_service_request(66)
+        wrapped = nas5g_codec.protect_uplink(
+            initial,
+            knas_int=SR_K_INT,
+            knas_enc=SR_K_ENC,
+            count=3,
+            ciphered=False,
+        )
+        ium = self._initial_ue_message(wrapped)
+        connection = type("TestConnection", (), {"peer": SR_PEER})()
+
+        reply = amf_server.handle_n2_pdu(ium, connection)
+
+        self.assertIsInstance(reply, list)
+        self.assertEqual(ngap_codec.parse(reply[0]).name, "DownlinkNASTransport")
+        self.assertEqual(ngap_codec.parse(reply[1]).name, "InitialContextSetupRequest")
+        self.assertNotIn(SR_GUTI.hex(), amf_server._idle_contexts)
+        restored = amf_server._ue_contexts.get((repr(SR_PEER), SR_RAN_ID))
+        self.assertIsNotNone(restored)
+        # The nested container uses UL COUNT 66; retain the newer of the two
+        # independently protected layers (outer COUNT 3, container COUNT 66).
+        self.assertEqual(restored.ul_count, 67)
+
     def test_service_request_without_retained_context_is_dropped(self):
         # Garbage NAS-PDU: not a Registration Request, and no retained
         # context can validate it. Nothing restored, no SMF call, PFCP stays DROP.

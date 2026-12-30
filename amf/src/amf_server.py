@@ -974,6 +974,46 @@ def _handle_service_request(
         candidates = list(_idle_contexts.items())
 
     matched = None
+    outer_unwrapped = None
+    outer_next_ul_count = None
+
+    # TS 24.501 initial NAS protection: when a Service Request carries a
+    # NAS message container, the InitialUEMessage NAS-PDU is itself integrity
+    # protected (SHT=1). Its cleartext portion contains the outer Service
+    # Request and the container holds the protected full request. Verify and
+    # unwrap this envelope against retained contexts before parsing the
+    # cleartext Service Request fields below.
+    if (len(nas_pdu) >= 2
+            and nas_pdu[0] == nas5g_codec.FIVE_GMM_EPD
+            and nas5g_codec.security_header_type(nas_pdu) != nas5g_codec.SECURITY_HEADER_PLAIN):
+        for key, context in candidates:
+            if context.knas_int is None or context.knas_enc is None:
+                continue
+            try:
+                initial_nas, next_count = nas5g_codec.unprotect_uplink(
+                    nas_pdu,
+                    knas_int=context.knas_int,
+                    knas_enc=context.knas_enc,
+                    ul_count=context.ul_count,
+                )
+                identity, _container = nas5g_codec.parse_initial_service_request(initial_nas)
+            except nas5g_codec.Nas5gError:
+                continue
+            if not context.guti or identity[1:] != context.guti[-6:]:
+                continue
+            outer_unwrapped = (key, context, initial_nas)
+            outer_next_ul_count = next_count
+            break
+
+        if outer_unwrapped is None:
+            logger.warning(
+                "integrity-protected initial Service Request from %s did not match a retained UE context",
+                peer,
+            )
+            return None
+
+        _outer_key, _outer_context, nas_pdu = outer_unwrapped
+
     try:
         service_identity, protected_container = nas5g_codec.parse_initial_service_request(nas_pdu)
     except nas5g_codec.Nas5gError as exc:
@@ -1012,6 +1052,11 @@ def _handle_service_request(
             continue
         if msg_type != nas5g_codec.SERVICE_REQUEST:
             continue
+        if outer_unwrapped is not None:
+            # Both protected layers authenticate the initial request. Keep
+            # the UL COUNT beyond whichever layer carried the newer sequence
+            # number, so a replay cannot move the NAS context backwards.
+            next_ul_count = max(next_ul_count, outer_next_ul_count or 0)
         matched = (key, context, next_ul_count)
         break
 
