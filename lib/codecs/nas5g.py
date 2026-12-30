@@ -357,10 +357,12 @@ def parse_service_request(data: bytes) -> ServiceRequest:
 
 
 def parse_initial_service_request(data: bytes) -> Tuple[bytes, bytes]:
-    """Return (5G-S-TMSI mobile identity, protected NAS container contents).
+    """Return the 5G-S-TMSI identity and NAS message container value.
 
-    TS 24.501 initial NAS protection places MAC || sequence || ciphered NAS
-    message in the NAS message container of the plain outer Service Request.
+    For a standards-conformant protected initial message, the container value
+    is ciphertext for the complete initial NAS message; it is deciphered with
+    the COUNT from the integrity-protected enclosing NAS message. The AMF also
+    supports older peers that put a separately protected NAS PDU in the value.
     """
     request = parse_service_request(data)
     identity = request.s_tmsi
@@ -1153,6 +1155,36 @@ def unprotect_uplink(
         inner = payload
 
     return inner, (count + 1) & 0xFFFFFF
+
+
+def decrypt_initial_nas_container(
+    container: bytes, *, knas_enc: bytes, count: int
+) -> bytes:
+    """Decipher the value of a protected initial NAS message container.
+
+    TS 24.501 §4.4.6 / TS 33.501 §6.4.6 protect the complete initial NAS
+    message by ciphering the container value and integrity-protecting the
+    enclosing initial NAS message. The container value is ciphertext, not a
+    second NAS MAC/sequence-number envelope; it uses the enclosing message's
+    uplink NAS COUNT.
+    """
+    if not isinstance(container, (bytes, bytearray)) or not container:
+        raise Nas5gError("initial NAS message container is empty")
+    if knas_enc is None or len(knas_enc) != 16:
+        raise Nas5gError("K_NAS_enc must contain 16 octets for initial NAS container")
+    if not 0 <= int(count) <= 0xFFFFFF:
+        raise Nas5gError("initial NAS container COUNT is out of range")
+    try:
+        from corelib.milenage import nea2_decrypt
+
+        return nea2_decrypt(
+            knas_enc, int(count), NAS_BEARER_3GPP, _DIRECTION_UPLINK,
+            bytes(container),
+        )
+    except Nas5gError:
+        raise
+    except Exception as exc:
+        raise Nas5gError(f"initial NAS container deciphering failed: {exc}") from exc
 
 
 if __name__ == "__main__":

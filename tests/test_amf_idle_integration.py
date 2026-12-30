@@ -30,6 +30,7 @@ for _src in ("amf", "smf", "upf"):
         sys.path.insert(0, _p)
 
 import amf_server  # noqa: E402
+from corelib.milenage import nea2_encrypt  # noqa: E402
 from smf_server import PFCPClient, SMFEngine, SMFHandler, SmContext, UpCnxState  # noqa: E402
 from pfcp_server import PFCPServer  # noqa: E402
 from lib.codecs import ngap as ngap_codec  # noqa: E402
@@ -560,10 +561,24 @@ class AmfSmfUpfServiceRequestTests(unittest.TestCase):
         self.assertEqual(ipv4, SR_GNB_IP_NEW)
 
     def test_integrity_protected_initial_service_request_unwraps_outer_layer(self):
-        # UERANSIM carries the cleartext initial Service Request inside an
-        # integrity-protected outer NAS envelope. Its NAS message container
-        # carries the independently protected full Service Request.
-        initial = self._build_protected_service_request(66)
+        # The entire initial NAS Service Request is ciphered in the container;
+        # the enclosing cleartext request is integrity-protected as a whole.
+        identity = b"\xf4" + SR_GUTI[-6:]
+        complete_request = (
+            bytes((nas5g_codec.FIVE_GMM_EPD, nas5g_codec.SECURITY_HEADER_PLAIN,
+                   nas5g_codec.SERVICE_REQUEST, (1 << 4) | 2))
+            + len(identity).to_bytes(2, "big") + identity
+        )
+        ciphered_container = nea2_encrypt(
+            SR_K_ENC, 3, 1, 0, complete_request
+        )
+        initial = (
+            bytes((nas5g_codec.FIVE_GMM_EPD, nas5g_codec.SECURITY_HEADER_PLAIN,
+                   nas5g_codec.SERVICE_REQUEST, (1 << 4) | 2))
+            + len(identity).to_bytes(2, "big") + identity
+            + b"\x71" + len(ciphered_container).to_bytes(2, "big")
+            + ciphered_container
+        )
         wrapped = nas5g_codec.protect_uplink(
             initial,
             knas_int=SR_K_INT,
@@ -582,9 +597,7 @@ class AmfSmfUpfServiceRequestTests(unittest.TestCase):
         self.assertNotIn(SR_GUTI.hex(), amf_server._idle_contexts)
         restored = amf_server._ue_contexts.get((repr(SR_PEER), SR_RAN_ID))
         self.assertIsNotNone(restored)
-        # The nested container uses UL COUNT 66; retain the newer of the two
-        # independently protected layers (outer COUNT 3, container COUNT 66).
-        self.assertEqual(restored.ul_count, 67)
+        self.assertEqual(restored.ul_count, 4)
 
     def test_service_request_without_retained_context_is_dropped(self):
         # Garbage NAS-PDU: not a Registration Request, and no retained

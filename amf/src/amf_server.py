@@ -976,6 +976,7 @@ def _handle_service_request(
     matched = None
     outer_unwrapped = None
     outer_next_ul_count = None
+    outer_nas_count = None
 
     # TS 24.501 initial NAS protection: when a Service Request carries a
     # NAS message container, the InitialUEMessage NAS-PDU is itself integrity
@@ -1003,6 +1004,7 @@ def _handle_service_request(
                 continue
             outer_unwrapped = (key, context, initial_nas)
             outer_next_ul_count = next_count
+            outer_nas_count = (next_count - 1) & 0xFFFFFF
             break
 
         if outer_unwrapped is None:
@@ -1035,28 +1037,65 @@ def _handle_service_request(
             logger.debug("Service Request S-TMSI did not match retained GUTI %s",
                          context.guti.hex() if context.guti else None)
             continue
-        try:
-            inner, next_ul_count = nas5g_codec.unprotect_uplink(
-                bytes((nas5g_codec.FIVE_GMM_EPD,
-                       nas5g_codec.SECURITY_HEADER_INTEGRITY_CIPHERED))
-                + protected_container,
-                knas_int=context.knas_int,
-                knas_enc=context.knas_enc,
-                ul_count=context.ul_count,
-            )
-        except nas5g_codec.Nas5gError:
-            continue  # wrong key or tampered message
+        if outer_unwrapped is not None:
+            if key != outer_unwrapped[0]:
+                continue
+            try:
+                # The outer NAS envelope has already passed NIA2 verification.
+                # Decrypt the container value with that same NAS COUNT; it is
+                # ciphertext for the full initial NAS message, not a second
+                # MAC/sequence-number protected NAS PDU.
+                inner = nas5g_codec.decrypt_initial_nas_container(
+                    protected_container,
+                    knas_enc=context.knas_enc,
+                    count=outer_nas_count if outer_nas_count is not None else 0,
+                )
+                next_ul_count = outer_next_ul_count or context.ul_count
+            except nas5g_codec.Nas5gError as exc:
+                logger.warning(
+                    "could not decipher initial Service Request container for %s: %s",
+                    context.supi or service_identity.hex(), exc,
+                )
+                continue
+        else:
+            # Compatibility for peers that carry a separately protected
+            # request inside a cleartext container. Standards-conformant
+            # integrity-protected initial messages use the branch above.
+            try:
+                inner, next_ul_count = nas5g_codec.unprotect_uplink(
+                    bytes((nas5g_codec.FIVE_GMM_EPD,
+                           nas5g_codec.SECURITY_HEADER_INTEGRITY_CIPHERED))
+                    + protected_container,
+                    knas_int=context.knas_int,
+                    knas_enc=context.knas_enc,
+                    ul_count=context.ul_count,
+                )
+            except nas5g_codec.Nas5gError as exc:
+                logger.warning(
+                    "initial Service Request protected container failed for %s "
+                    "(request KSI=%s context KSI=%s): %s",
+                    context.supi or service_identity.hex(),
+                    (nas_pdu[3] >> 4) & 0x07 if len(nas_pdu) > 3 else None,
+                    context.nas_ksi,
+                    exc,
+                )
+                continue  # wrong key or tampered message
         try:
             msg_type, _body = nas5g_codec.parse_nas_pdu(inner)
         except nas5g_codec.Nas5gError:
             continue
         if msg_type != nas5g_codec.SERVICE_REQUEST:
             continue
-        if outer_unwrapped is not None:
-            # Both protected layers authenticate the initial request. Keep
-            # the UL COUNT beyond whichever layer carried the newer sequence
-            # number, so a replay cannot move the NAS context backwards.
-            next_ul_count = max(next_ul_count, outer_next_ul_count or 0)
+        if outer_unwrapped is not None and (
+                len(inner) < 13
+                or inner[4:6] != b"\x00\x07"
+                or inner[6:13] != service_identity):
+            logger.warning(
+                "decrypted initial Service Request identity did not match "
+                "the cleartext S-TMSI for %s",
+                context.supi or service_identity.hex(),
+            )
+            continue
         matched = (key, context, next_ul_count)
         break
 
