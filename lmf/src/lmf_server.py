@@ -137,18 +137,28 @@ def determine_location(req: DetermineLocationRequest):
             detail={"cause": "PROVIDER_INVALID_RESPONSE", "detail": "coordinate out of range"},
         )
 
+    uncertainty = result.get("accuracy", 100)
+    if not isinstance(uncertainty, (int, float)):
+        uncertainty = 100
+    method = result.get("method", "CELLID")
+    timestamp = result.get("timestamp")
+    if not timestamp:
+        from datetime import datetime, timezone
+        timestamp = datetime.now(timezone.utc).isoformat()
+    age = result.get("age_seconds", 0)
+    if not isinstance(age, (int, float)):
+        age = 0
     return {
         "supi": req.supi,
         "locationEstimate": {
-            "geographicArea": {
-                "shape": "POINT",
-                "point": {"lat": latitude, "lon": longitude},
-                "accuracy": result.get("accuracy"),
-            }
+            "shape": "POINT_UNCERTAINTY_CIRCLE",
+            "point": {"lat": latitude, "lon": longitude},
+            "uncertainty": int(uncertainty),
         },
-        "ageOfLocationEstimate": result.get("age_seconds"),
-        "timestamp": result.get("timestamp"),
-        "provider": result.get("provider", "configured"),
+        "positioningDataList": [{"method": method}],
+        "timestampOfLocationEstimate": timestamp,
+        "ageOfLocationEstimate": int(age),
+        "accuracyFulfilmentIndicator": "REQUESTED_ACCURACY_FULFILLED",
     }
 
 

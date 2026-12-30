@@ -64,6 +64,25 @@ compose() {
   fi
 }
 
+reference_services=(mongo nrf amf smf upf ausf udm pcf chf)
+
+assert_reference_isolated() {
+  # Services without a Compose profile belong to the custom stack.  Do not
+  # rely on `docker compose --profile free5gc up -d` to exclude them: Compose
+  # always includes services without a profile when a project is started.
+  local custom=(core-db core-hssdb core-redis core-custom-nrf core-custom-amf
+    core-custom-mme core-custom-smf core-custom-upf core-custom-udm
+    core-custom-pcf core-gmlc core-hss)
+  local running
+  for name in "${custom[@]}"; do
+    running="$(docker ps --filter "name=^${name}$" --format '{{.Names}}')"
+    if [ "$running" = "$name" ]; then
+      echo "[bootstrap] custom container $name is running; stop the custom stack before --reference" >&2
+      exit 1
+    fi
+  done
+}
+
 wait_healthy() {
   local timeout="${HEALTH_TIMEOUT:-180}"
   local deadline=$((SECONDS + timeout))
@@ -96,17 +115,22 @@ if [ "$BUILD" -eq 1 ]; then
   compose build
 fi
 
-# --- data layer first ------------------------------------------------------
-echo "[bootstrap] starting data layer"
-compose up -d db hssdb redis
-wait_healthy core-db core-hssdb core-redis
-
-# --- application layer -----------------------------------------------------
 if [ "$MODE" = "reference" ]; then
+  assert_reference_isolated
   echo "[bootstrap] starting free5GC reference profile"
-  compose up -d
+  # Start only explicitly profiled services.  Starting the project without a
+  # service list would also start every unprofiled custom-core service.
+  compose up -d "${reference_services[@]}"
+  wait_healthy core-mongo core-nrf-free5gc core-amf-free5gc core-smf-free5gc \
+    core-ausf-free5gc core-udm-free5gc core-pcf-free5gc core-chf-free5gc
   echo "[bootstrap] reference stack published on 18xxx; custom stack is NOT running"
 else
+  # --- data layer first ----------------------------------------------------
+  echo "[bootstrap] starting data layer"
+  compose up -d db hssdb redis
+  wait_healthy core-db core-hssdb core-redis
+
+  # --- application layer ---------------------------------------------------
   echo "[bootstrap] starting custom core"
   compose up -d
   wait_healthy core-nrf-custom core-hss core-custom-udm core-custom-pcf core-custom-smf \

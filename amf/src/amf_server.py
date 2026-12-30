@@ -143,6 +143,7 @@ def n2_status():
     }
 
 
+@app.post("/namf-loc/v1/{supi}/provide-pos-info")
 @app.post("/namf-loc/v1/{supi}/provide-loc-info")
 def provide_loc_info(supi: str, req: ProvideLocInfoRequest):
     """TS 29.518 §5.2.2.2: the AMF asks the LMF and relays the answer."""
