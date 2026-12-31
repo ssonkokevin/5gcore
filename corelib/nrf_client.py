@@ -49,7 +49,7 @@ class NrfClient:
     # -- profile ------------------------------------------------------------
     def profile(self) -> Dict[str, Any]:
         profile: Dict[str, Any] = {
-            "nfInstanceID": self.nf_instance_id,
+            "nfInstanceId": self.nf_instance_id,
             "nfType": self.nf_type,
             "nfStatus": "REGISTERED",
             "nfServices": self.nf_services,

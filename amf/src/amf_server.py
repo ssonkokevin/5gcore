@@ -106,7 +106,7 @@ def discover_lmf_url() -> Optional[str]:
                     with _cache_lock:
                         _lmf_cache.update({"url": url, "at": now})
                     return url
-    return None
+    return os.getenv("LMF_DIRECT_URL", "http://s3c-lmf:8003")
 
 
 @asynccontextmanager
