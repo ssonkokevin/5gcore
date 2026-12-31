@@ -88,6 +88,10 @@ class ProvideLocInfoRequest(BaseModel):
 
 
 def discover_lmf_url() -> Optional[str]:
+    direct = os.getenv("LMF_DIRECT_URL")
+    if direct:
+        return direct
+
     now = time.time()
     with _cache_lock:
         if _lmf_cache["url"] and now - _lmf_cache["at"] < DISCOVERY_TTL:
