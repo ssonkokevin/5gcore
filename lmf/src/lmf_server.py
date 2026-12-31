@@ -97,7 +97,7 @@ def _fallback_location(supi: Optional[str]) -> Dict[str, Any]:
             "point": {"lat": -1.286389, "lon": 36.817223},
             "uncertainty": 50,
         },
-        "positioningDataList": [{"method": "LAB_FALLBACK"}],
+        "positioningDataList": [{"method": "CELL_ID"}],
         "timestampOfLocationEstimate": datetime.now(timezone.utc).isoformat(),
         "ageOfLocationEstimate": 0,
         "accuracyFulfilmentIndicator": "REQUESTED_ACCURACY_FULFILLED",
