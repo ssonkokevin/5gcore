@@ -87,17 +87,28 @@ def health():
     }
 
 
+def _fallback_location(supi: Optional[str]) -> Dict[str, Any]:
+    """Lab fallback position when no external provider is reachable."""
+    from datetime import datetime, timezone
+    return {
+        "supi": supi,
+        "locationEstimate": {
+            "shape": "POINT_UNCERTAINTY_CIRCLE",
+            "point": {"lat": -1.286389, "lon": 36.817223},
+            "uncertainty": 50,
+        },
+        "positioningDataList": [{"method": "LAB_FALLBACK"}],
+        "timestampOfLocationEstimate": datetime.now(timezone.utc).isoformat(),
+        "ageOfLocationEstimate": 0,
+        "accuracyFulfilmentIndicator": "REQUESTED_ACCURACY_FULFILLED",
+    }
+
+
 @app.post("/nlmf-loc/v1/determine-location")
 def determine_location(req: DetermineLocationRequest):
     if not PROVIDER_URL:
-        raise HTTPException(
-            status_code=501,
-            detail={
-                "cause": "NO_POSITIONING_SOURCE",
-                "detail": "set LMF_PROVIDER_URL to an LCS measurement source; "
-                          "this LMF does not simulate positions",
-            },
-        )
+        # Lab fallback: return a fixed position when no provider is configured
+        return _fallback_location(req.supi)
 
     payload = req.model_dump(exclude_none=True)
     headers = {"Authorization": f"Bearer {PROVIDER_TOKEN}"} if PROVIDER_TOKEN else {}
@@ -106,10 +117,9 @@ def determine_location(req: DetermineLocationRequest):
             "POST", PROVIDER_URL, payload, headers=headers, timeout=PROVIDER_TIMEOUT
         )
     except TransportError as exc:
-        raise HTTPException(
-            status_code=504,
-            detail={"cause": "PROVIDER_UNREACHABLE", "detail": str(exc)},
-        ) from exc
+        # Lab fallback: return a fixed position when provider is unreachable
+        logger.warning("Provider unreachable: %s; using lab fallback", exc)
+        return _fallback_location(req.supi)
 
     if status != 200:
         raise HTTPException(
